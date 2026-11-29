@@ -20,6 +20,7 @@ import logging
 
 import cloudinary
 import dj_database_url
+from corsheaders.defaults import default_headers
 
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -73,6 +74,7 @@ AUTH_USER_MODEL = 'accounts.User'
 
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
+    'core.middleware.RequestContextMiddleware',
     "django.middleware.security.SecurityMiddleware",
     'whitenoise.middleware.WhiteNoiseMiddleware',
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -80,6 +82,7 @@ MIDDLEWARE = [
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
+    'core.middleware.AuditMiddleware',
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
@@ -202,6 +205,14 @@ CORS_ALLOWED_ORIGINS = config(
     cast=Csv(),
 )
 CORS_ALLOW_CREDENTIALS = True
+# Cabeçalhos de correlação: o frontend os envia em toda requisição (preflight)
+# e precisa lê-los na resposta.
+CORS_ALLOW_HEADERS = [
+    *default_headers,
+    'x-request-id',
+    'traceparent',
+]
+CORS_EXPOSE_HEADERS = ['X-Request-ID', 'traceparent']
 
 # Segurança de produção (Heroku/container): termina HTTPS no proxy e liga cookies seguros.
 if not DEBUG:
@@ -215,7 +226,8 @@ if not DEBUG:
 # DRF & JWT
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        # A subclasse expõe o ator autenticado ao middleware de auditoria.
+        'core.authentication.CorrelationJWTAuthentication',
     ),
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
@@ -245,19 +257,38 @@ SIMPLE_JWT = {
 # Gunicorn). O modulo de serviços do Chordify loga cada etapa da coleta com
 # tempo decorrido, essencial para diagnóstico de lentidão/bloqueio (Cloudflare).
 _log_level = os.environ.get('LOG_LEVEL', 'INFO').upper()
+# Produção usa uma linha JSON por evento (correlação + redação); o
+# desenvolvimento mantém o formato legível, também com redação.
+_log_format = os.environ.get(
+    'LOG_FORMAT', 'json' if not DEBUG else 'text',
+).lower()
 LOGGING = {
     'version': 1,
     'disable_existing_loggers': False,
+    'filters': {
+        'request_context': {
+            '()': 'core.logging.RequestContextLogFilter',
+        },
+    },
     'formatters': {
+        'json': {
+            '()': 'core.logging.JsonLogFormatter',
+        },
         'verbose': {
-            'format': '[%(asctime)s] %(levelname)s %(name)s %(message)s',
+            '()': 'core.logging.RedactingFormatter',
+            'format': (
+                '[%(asctime)s] %(levelname)s %(name)s '
+                '[req=%(request_id)s trace=%(trace_id)s span=%(span_id)s] '
+                '%(message)s'
+            ),
             'datefmt': '%Y-%m-%d %H:%M:%S',
         },
     },
     'handlers': {
         'console': {
             'class': 'logging.StreamHandler',
-            'formatter': 'verbose',
+            'formatter': 'json' if _log_format == 'json' else 'verbose',
+            'filters': ['request_context'],
         },
     },
     'loggers': {
@@ -294,6 +325,81 @@ LOGGING = {
 }
 
 
+
+# Auditoria: leituras sensíveis de membros e finanças (todos os papéis).
+# A allowlist usa os `url_name` resolvidos pelo Django, cobrindo listagens,
+# detalhes, relatórios, exportações e fechamentos.
+AUDIT_SENSITIVE_READ_URL_NAMES = frozenset({
+    # Membros
+    'church-members-list',
+    'church-members-detail',
+    'member-self-list',
+    'member-self-detail',
+    'member-report',
+    'member-locations',
+    'birthday-members',
+    'member-submissions',
+    # Finanças (igreja ativa)
+    'entry-list',
+    'entry-retrieve',
+    'exit-list',
+    'exit-retrieve',
+    'tither-list',
+    'tither-retrieve',
+    'receipt-list',
+    'receipt-retrieve',
+    'tither-tithe-records',
+    'tithers-reconciliation',
+    'tithers-matrix',
+    'tither-repeat-audit',
+    'dashboard-summary',
+    'dre-summary',
+    'monthly-validation',
+    'monthly-closings',
+    'reports-regional',
+    'reports-regional-pdf',
+    'reports-regional-xls',
+    'reports-national-xlsx',
+    'reports-caixa-download',
+    'export-entries',
+    'export-exits',
+    'export-closings',
+    # Finanças (administração por igreja)
+    'admin-church-dashboard',
+    'admin-church-dre-summary',
+    'admin-church-entries-list',
+    'admin-church-entries-retrieve',
+    'admin-church-exits-list',
+    'admin-church-exits-retrieve',
+    'admin-church-tithers-list',
+    'admin-church-tithers-retrieve',
+    'admin-church-monthly-closings',
+    'admin-church-monthly-validation',
+    'admin-church-reports-regional',
+    'admin-church-reports-regional-pdf',
+    'admin-church-reports-national-xlsx',
+    'admin-church-reports-caixa-download',
+    'admin-church-export-entries',
+    'admin-church-export-exits',
+    'admin-church-export-closings',
+})
+
+# Rotas de gestão de usuários: os viewsets emitem eventos detalhados; o
+# middleware só registra negações da camada de permissão (que não chegam lá).
+AUDIT_DETAILED_USER_MANAGEMENT_ROUTES = frozenset({
+    'church-users',
+    'church-user-detail',
+})
+
+# Rotas de infraestrutura que não representam ação de negócio.
+AUDIT_GENERIC_SKIP_ROUTES = frozenset({
+    'login',
+    'token-refresh',
+    'switch-church',
+})
+
+# Retenção mínima de 12 meses (constituição), configurável por ambiente.
+AUDIT_RETENTION_DAYS = int(os.environ.get('AUDIT_RETENTION_DAYS', '365'))
 
 EMAIL_BACKEND = os.environ.get(
     'EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend'

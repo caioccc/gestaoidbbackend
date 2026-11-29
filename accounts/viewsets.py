@@ -39,6 +39,7 @@ from rest_framework_simplejwt.views import TokenObtainPairView
 from . import services
 from .models import (
     AccountingCategory,
+    AuditEvent,
     CertificateTemplate,
     Church,
     ChurchMembership,
@@ -625,11 +626,69 @@ class ChurchViewSet(viewsets.ModelViewSet):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class ChurchUsersView(APIView):
-    """Usuários (Pastor(a)/Tesoureiro(a)/Secretário(a)) da igreja da rota.
+USER_MANAGEMENT_DENIED_MESSAGE = (
+    'Você não pode criar ou alterar este usuário.'
+)
 
-    GET: leitura para PASTOR e SECRETARIA (a Secretária apenas vê a lista).
-    Criação (POST) continua restrita a PASTOR/ADMIN.
+
+def _record_user_management_event(
+    request,
+    church,
+    action,
+    result,
+    *,
+    membership=None,
+    target_user=None,
+    entity_type=None,
+    entity_id=None,
+    role_before='',
+    role_after='',
+    requested_role='',
+    status_code=None,
+    metadata=None,
+):
+    """Grava evento detalhado e sinaliza ao middleware que já houve auditoria."""
+    if entity_type is None:
+        entity_type = AuditEvent.EntityType.NONE
+        if membership is not None:
+            entity_type = AuditEvent.EntityType.MEMBERSHIP
+        elif target_user is not None:
+            entity_type = AuditEvent.EntityType.USER
+    if entity_id is None:
+        if membership is not None:
+            entity_id = membership.pk
+        elif target_user is not None:
+            entity_id = target_user.pk
+
+    route = ''
+    if request.resolver_match is not None:
+        route = request.resolver_match.url_name or ''
+
+    services.record_audit_event(
+        action=action,
+        result=result,
+        actor=request.user,
+        church=church,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        role_before=role_before,
+        role_after=role_after,
+        requested_role=requested_role,
+        method=request.method,
+        route=route,
+        status_code=status_code,
+        metadata=metadata,
+        request=request._request,
+    )
+    request._request.audit_event_recorded = True
+
+
+class ChurchUsersView(APIView):
+    """Usuários da igreja da rota.
+
+    GET: leitura para Pastor(a), Admin Técnico e Secretaria (somente leitura).
+    POST: Pastor(a), Pastor(a) de Sede, Admin geral e Admin Técnico, com
+    restrições de alvo e papel para o Admin Técnico.
     """
 
     permission_classes = [IsChurchRole('PASTOR')]
@@ -652,7 +711,10 @@ class ChurchUsersView(APIView):
             .select_related('user')
             .order_by('user__name')
         )
-        return Response(ChurchMembershipSerializer(memberships, many=True).data)
+        serializer = ChurchMembershipSerializer(
+            memberships, many=True, context={'request': request},
+        )
+        return Response(serializer.data)
 
     @transaction.atomic
     def post(self, request, church_pk):
@@ -665,7 +727,31 @@ class ChurchUsersView(APIView):
         name = serializer.validated_data.get('name', '')
         password = serializer.validated_data['password']
 
+        if not services.can_assign_role(request.user, church, role):
+            _record_user_management_event(
+                request, church,
+                AuditEvent.Action.USER_MANAGEMENT_DENIED,
+                AuditEvent.Result.DENIED,
+                requested_role=role,
+                status_code=status.HTTP_403_FORBIDDEN,
+                metadata={'reason_code': 'protected_role'},
+            )
+            raise PermissionDenied('Você não pode atribuir este papel.')
+
         user = UserModel.objects.filter(email__iexact=email).first()
+        if not services.can_manage_user_account(request.user, church, user):
+            _record_user_management_event(
+                request, church,
+                AuditEvent.Action.USER_MANAGEMENT_DENIED,
+                AuditEvent.Result.DENIED,
+                target_user=user,
+                requested_role=role,
+                status_code=status.HTTP_403_FORBIDDEN,
+                metadata={'reason_code': 'protected_target'},
+            )
+            raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+
+        password_reset = user is not None
         if user is None:
             user = UserModel.objects.create_user(
                 email=email,
@@ -692,14 +778,34 @@ class ChurchUsersView(APIView):
             user.is_active = True
             user.save(update_fields=['church', 'is_active'])
 
-        return Response(
-            ChurchMembershipSerializer(membership).data,
-            status=status.HTTP_201_CREATED,
+        _record_user_management_event(
+            request, church,
+            AuditEvent.Action.USER_CREATED,
+            AuditEvent.Result.SUCCESS,
+            membership=membership,
+            target_user=user,
+            role_after=membership.role,
+            requested_role=role,
+            status_code=status.HTTP_201_CREATED,
         )
+        if password_reset:
+            _record_user_management_event(
+                request, church,
+                AuditEvent.Action.USER_PASSWORD_RESET,
+                AuditEvent.Result.SUCCESS,
+                membership=membership,
+                target_user=user,
+                status_code=status.HTTP_201_CREATED,
+            )
+
+        response_serializer = ChurchMembershipSerializer(
+            membership, context={'request': request},
+        )
+        return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
 
 class ChurchUserDetailView(APIView):
-    """Edita o papel ou remove o vínculo de um usuário na igreja (PASTOR/ADMIN)."""
+    """Edita o papel ou remove o vínculo de um usuário (regras por ator/alvo)."""
 
     permission_classes = [IsChurchRole('PASTOR')]
 
@@ -719,18 +825,82 @@ class ChurchUserDetailView(APIView):
             return Response(
                 {'detail': 'Papel inválido.'}, status=status.HTTP_400_BAD_REQUEST,
             )
+
+        if not services.can_manage_membership(request.user, membership):
+            _record_user_management_event(
+                request, membership.church,
+                AuditEvent.Action.USER_MANAGEMENT_DENIED,
+                AuditEvent.Result.DENIED,
+                membership=membership,
+                requested_role=role,
+                status_code=status.HTTP_403_FORBIDDEN,
+                metadata={'reason_code': 'protected_membership'},
+            )
+            raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+
+        if not services.can_assign_role(request.user, membership.church, role):
+            _record_user_management_event(
+                request, membership.church,
+                AuditEvent.Action.USER_MANAGEMENT_DENIED,
+                AuditEvent.Result.DENIED,
+                membership=membership,
+                requested_role=role,
+                status_code=status.HTTP_403_FORBIDDEN,
+                metadata={'reason_code': 'protected_role'},
+            )
+            raise PermissionDenied('Você não pode atribuir este papel.')
+
+        role_before = membership.role
         membership.role = role
         membership.save(update_fields=['role'])
-        return Response(ChurchMembershipSerializer(membership).data)
+        _record_user_management_event(
+            request, membership.church,
+            AuditEvent.Action.USER_ROLE_CHANGED,
+            AuditEvent.Result.SUCCESS,
+            membership=membership,
+            role_before=role_before,
+            role_after=role,
+            requested_role=role,
+            status_code=status.HTTP_200_OK,
+        )
+        serializer = ChurchMembershipSerializer(
+            membership, context={'request': request},
+        )
+        return Response(serializer.data)
 
     def delete(self, request, church_pk, membership_pk):
         membership = self._target(request, church_pk, membership_pk)
+        if not services.can_manage_membership(request.user, membership):
+            _record_user_management_event(
+                request, membership.church,
+                AuditEvent.Action.USER_MANAGEMENT_DENIED,
+                AuditEvent.Result.DENIED,
+                membership=membership,
+                role_before=membership.role,
+                status_code=status.HTTP_403_FORBIDDEN,
+                metadata={'reason_code': 'protected_membership'},
+            )
+            raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+
+        role_before = membership.role
+        membership_id = membership.pk
         user = membership.user
+        church = membership.church
         membership.delete()
-        if user.church_id == membership.church_id and user.church_memberships.exists():
+        if user.church_id == church.id and user.church_memberships.exists():
             first = user.church_memberships.first()
             user.church = first.church
         user.save(update_fields=['church'])
+
+        _record_user_management_event(
+            request, church,
+            AuditEvent.Action.USER_REMOVED,
+            AuditEvent.Result.SUCCESS,
+            entity_type=AuditEvent.EntityType.MEMBERSHIP,
+            entity_id=membership_id,
+            role_before=role_before,
+            status_code=status.HTTP_204_NO_CONTENT,
+        )
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -3068,7 +3238,10 @@ class AlertsView(APIView):
             })
 
         role = request.user.get_role_for(church)
-        include_loans = request.user.is_staff or role in ('PASTOR', 'SECRETARIA')
+        include_loans = (
+            request.user.is_staff
+            or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
+        )
         # A secretaria acompanha todos os visitantes da igreja; o membro comum
         # recebe SLA crítico e "sem responsável" só dos próprios visitantes,
         # para não ser inundado por redistribuições alheias.

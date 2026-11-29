@@ -61,11 +61,11 @@ from .services import youtube as youtube_service
 
 logger = logging.getLogger(__name__)
 
-MANAGER_ROLES = ('LOUVOR', 'PASTOR', 'SECRETARIA')
+MANAGER_ROLES = ('LOUVOR', 'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
 VIEW_ROLES = ('MUSICO',) + MANAGER_ROLES
 
-# Editar/excluir setlists (de banda e a do culto): apenas PASTOR/ADMIN.
-SETLIST_GOVERNANCE_ROLES = ('PASTOR',)
+# Editar/excluir setlists: PASTOR, Admin Técnico local e ADMIN.
+SETLIST_GOVERNANCE_ROLES = ('PASTOR', 'ADMIN_TECNICO')
 
 # Ordenações aceitas no list de músicas (repertório). A "chave" é enviada
 # via `?ordering=` pelo frontend; o valor é o alvo do `order_by`.

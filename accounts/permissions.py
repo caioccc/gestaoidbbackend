@@ -5,6 +5,7 @@ from .models import Church, ChurchMembership
 
 MEMBER_OPS_ROLES = (
     ChurchMembership.Role.PASTOR,
+    ChurchMembership.Role.ADMIN_TECNICO,
     ChurchMembership.Role.SECRETARIA,
     ChurchMembership.Role.TESOUREIRO,
     ChurchMembership.Role.INTERCESSAO,
@@ -26,6 +27,7 @@ def can_edit_member_coordinates(user, church=None) -> bool:
         return False
     return user.get_role_for(church) in (
         ChurchMembership.Role.PASTOR,
+        ChurchMembership.Role.ADMIN_TECNICO,
         ChurchMembership.Role.TESOUREIRO,
     )
 
@@ -38,6 +40,7 @@ def can_edit_member_card_delivery(user, church=None) -> bool:
         return False
     return user.get_role_for(church) in (
         ChurchMembership.Role.PASTOR,
+        ChurchMembership.Role.ADMIN_TECNICO,
         ChurchMembership.Role.SECRETARIA,
         ChurchMembership.Role.TESOUREIRO,
     )
@@ -81,11 +84,22 @@ def is_own_member(user, member) -> bool:
     return member.discipler_id == own.id
 
 
+def is_active_admin_tecnico(user) -> bool:
+    """Se o papel do usuário na igreja ativa é Administrador(a) Técnico(a)."""
+    return (
+        user is not None
+        and user.church is not None
+        and user.get_role_for(user.church) == ChurchMembership.Role.ADMIN_TECNICO
+    )
+
+
 def can_manage_church(user, church) -> bool:
     """Se o usuário pode operar a igreja informada.
 
     Regras:
     - ADMIN (staff/superuser) opera qualquer igreja.
+    - Admin Técnico opera apenas igrejas em que possui vínculo local; não
+      enxerga a Sede governante nem congregações irmãs.
     - A igreja ativa (user.church) é sempre operável.
     - Pastor de Sede opera suas congregações aprovadas.
     - Congregação ativa: opera a própria congregação e a sua Sede; sendo
@@ -96,6 +110,8 @@ def can_manage_church(user, church) -> bool:
         return True
     if user is None or user.church is None:
         return False
+    if is_active_admin_tecnico(user):
+        return user.church_memberships.filter(church=church).exists()
     active = user.church
     if church.id == active.id:
         return True
@@ -130,6 +146,9 @@ def accessible_churches(user):
         return qs
     if user.church is None:
         return qs.none()
+    if is_active_admin_tecnico(user):
+        # Estritamente local: só igrejas com vínculo do próprio usuário.
+        return Church.objects.filter(members__user=user).distinct()
     if user.church.is_sede():
         return Church.objects.filter(
             parent_church=user.church
@@ -163,6 +182,14 @@ def IsChurchRole(*roles) -> permissions.BasePermission:
                 return False
             role = user.get_role_for(user.church)
             if role in roles:
+                return True
+            # Paridade local: o Administrador(a) Técnico(a) satisfaz as
+            # checagens que exigem o Pastor na igreja ativa. A lógica de Sede
+            # permanece exclusiva de PASTOR (ver herança abaixo).
+            if (
+                role == ChurchMembership.Role.ADMIN_TECNICO
+                and ChurchMembership.Role.PASTOR in roles
+            ):
                 return True
             # Pastor de Sede operando a congregação como igreja ativa herda o
             # papel requerido (equivale a gerenciar a própria congregação).
@@ -236,9 +263,9 @@ class GrowthGroupPermission(permissions.BasePermission):
     `IsChurchRole`. O ADMIN (staff/superuser) sempre passa.
     """
 
-    MANAGE_ROLES = ('PASTOR', 'SECRETARIA', 'TESOUREIRO')
+    MANAGE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO')
     # O tesoureiro pode criar/editar, mas não excluir.
-    DELETE_ROLES = ('PASTOR', 'SECRETARIA')
+    DELETE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
 
     message = 'Ação não permitida para o seu perfil.'
 

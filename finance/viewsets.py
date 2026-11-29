@@ -1398,17 +1398,17 @@ def _role(user) -> Optional[str]:
 
 
 def _can_manage_finance(user) -> bool:
-    """TESOUREIRO, PASTOR ou ADMIN controlam eventos FINANCE."""
+    """TESOUREIRO, PASTOR, ADMIN_TECNICO ou ADMIN controlam eventos FINANCE."""
     if is_admin(user):
         return True
-    return _role(user) in ('TESOUREIRO', 'PASTOR')
+    return _role(user) in ('TESOUREIRO', 'PASTOR', 'ADMIN_TECNICO')
 
 
 def _can_manage_general(user) -> bool:
-    """SECRETARIA, PASTOR ou ADMIN controlam eventos GENERAL (agenda)."""
+    """SECRETARIA, PASTOR, ADMIN_TECNICO ou ADMIN controlam eventos GENERAL."""
     if is_admin(user):
         return True
-    return _role(user) in ('SECRETARIA', 'PASTOR')
+    return _role(user) in ('SECRETARIA', 'PASTOR', 'ADMIN_TECNICO')
 
 
 def _can_edit_event(user, event) -> bool:

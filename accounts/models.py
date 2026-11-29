@@ -295,6 +295,7 @@ class ChurchMembership(models.Model):
         LOUVOR = 'LOUVOR', 'Líder de Louvor & Música'
         MUSICO = 'MUSICO', 'Músico / Voluntário'
         PROFESSOR_EBD = 'PROFESSOR_EBD', 'Professor(a) de EBD'
+        ADMIN_TECNICO = 'ADMIN_TECNICO', 'Administrador(a) Técnico(a)'
 
     user = models.ForeignKey(
         'User',
@@ -2527,3 +2528,162 @@ class ChurchMinutes(models.Model):
     def regenerate_public_hash(self):
         self.public_hash = secrets.token_urlsafe(32)
         self.save(update_fields=['public_hash', 'updated_at'])
+
+class AuditEventQuerySet(models.QuerySet):
+    """Impede alteração/exclusão em massa da trilha de auditoria.
+
+    A única exclusão permitida é o expurgo por retenção, feito pelo comando
+    `purge_audit_events` através de `hard_delete()`.
+    """
+
+    def update(self, **kwargs):
+        raise TypeError('AuditEvent é append-only: update() não é permitido.')
+
+    def delete(self):
+        raise TypeError('AuditEvent é append-only: delete() não é permitido.')
+
+    def hard_delete(self):
+        """Exclusão física usada apenas pelo expurgo por retenção."""
+        return super().delete()
+
+
+class AuditEventManager(models.Manager.from_queryset(AuditEventQuerySet)):
+    def purge_older_than(self, cutoff):
+        """Remove eventos anteriores ao corte (retenção configurada)."""
+        return self.get_queryset().filter(created_at__lt=cutoff).hard_delete()
+
+
+class AuditEvent(models.Model):
+    """Trilha append-only das ações de negócio e leituras sensíveis.
+
+    Não armazena corpo de requisição, query string, credenciais nem dados
+    pessoais: apenas identificadores internos, papéis, rota e correlação.
+    """
+
+    class Action(models.TextChoices):
+        USER_CREATED = 'USER_CREATED', 'Usuário criado'
+        USER_ROLE_CHANGED = 'USER_ROLE_CHANGED', 'Papel alterado'
+        USER_REMOVED = 'USER_REMOVED', 'Vínculo removido'
+        USER_PASSWORD_RESET = 'USER_PASSWORD_RESET', 'Senha redefinida'
+        USER_MANAGEMENT_DENIED = 'USER_MANAGEMENT_DENIED', 'Gestão negada'
+        ACTION_PERFORMED = 'ACTION_PERFORMED', 'Ação realizada'
+        SENSITIVE_READ = 'SENSITIVE_READ', 'Leitura sensível'
+
+    class Result(models.TextChoices):
+        SUCCESS = 'SUCCESS', 'Sucesso'
+        DENIED = 'DENIED', 'Negado'
+        ERROR = 'ERROR', 'Erro'
+
+    class EntityType(models.TextChoices):
+        USER = 'USER', 'Usuário'
+        MEMBERSHIP = 'MEMBERSHIP', 'Vínculo'
+        CHURCH = 'CHURCH', 'Igreja'
+        NONE = 'NONE', 'Nenhum'
+
+    created_at = models.DateTimeField(
+        'Criado em', auto_now_add=True, db_index=True,
+    )
+    actor = models.ForeignKey(
+        'User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='audit_events',
+        verbose_name='Ator',
+    )
+    actor_ref = models.PositiveBigIntegerField(
+        'ID do ator (snapshot)', null=True, blank=True,
+    )
+    actor_role = models.CharField(
+        'Papel do ator', max_length=20, choices=ChurchMembership.Role.choices,
+        blank=True, default='',
+    )
+    church = models.ForeignKey(
+        Church,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='audit_events',
+        verbose_name='Igreja',
+    )
+    church_ref = models.PositiveBigIntegerField(
+        'ID da igreja (snapshot)', null=True, blank=True,
+    )
+    action = models.CharField(
+        'Ação', max_length=40, choices=Action.choices,
+    )
+    result = models.CharField(
+        'Resultado', max_length=10, choices=Result.choices,
+    )
+    entity_type = models.CharField(
+        'Tipo do alvo', max_length=20, choices=EntityType.choices,
+        blank=True, default=EntityType.NONE,
+    )
+    entity_id = models.PositiveBigIntegerField(
+        'ID do alvo', null=True, blank=True,
+    )
+    role_before = models.CharField(
+        'Papel anterior', max_length=20, choices=ChurchMembership.Role.choices,
+        blank=True, default='',
+    )
+    role_after = models.CharField(
+        'Papel resultante', max_length=20, choices=ChurchMembership.Role.choices,
+        blank=True, default='',
+    )
+    requested_role = models.CharField(
+        'Papel solicitado', max_length=20, choices=ChurchMembership.Role.choices,
+        blank=True, default='',
+    )
+    method = models.CharField('Método HTTP', max_length=10, blank=True, default='')
+    route = models.CharField('Rota', max_length=255, blank=True, default='')
+    status_code = models.PositiveSmallIntegerField(
+        'Status HTTP', null=True, blank=True,
+    )
+    metadata = models.JSONField('Metadados', default=dict, blank=True)
+    request_id = models.CharField(
+        'Request ID', max_length=64, blank=True, default='', db_index=True,
+    )
+    trace_id = models.CharField(
+        'Trace ID', max_length=32, blank=True, default='', db_index=True,
+    )
+    span_id = models.CharField(
+        'Span ID', max_length=16, blank=True, default='',
+    )
+    ip_address = models.GenericIPAddressField(
+        'Endereço IP', null=True, blank=True,
+    )
+    user_agent = models.CharField(
+        'User-Agent', max_length=255, blank=True, default='',
+    )
+
+    objects = AuditEventManager()
+
+    class Meta:
+        verbose_name = 'Evento de Auditoria'
+        verbose_name_plural = 'Eventos de Auditoria'
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(
+                fields=['church', 'created_at'],
+                name='audit_event_church_created_idx',
+            ),
+            models.Index(
+                fields=['actor', 'created_at'],
+                name='audit_event_actor_created_idx',
+            ),
+            models.Index(
+                fields=['entity_type', 'entity_id'],
+                name='audit_event_entity_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.action} ({self.result}) em {self.created_at:%Y-%m-%d %H:%M:%S}'
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise TypeError('AuditEvent é append-only: não pode ser alterado.')
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise TypeError('AuditEvent é append-only: não pode ser excluído.')

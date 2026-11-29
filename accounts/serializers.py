@@ -309,7 +309,13 @@ class RegisterSerializer(serializers.Serializer):
     church_name = serializers.CharField(max_length=200)
     church_type = serializers.ChoiceField(choices=CHURCH_TYPE_CHOICES, required=True)
     parent_church = serializers.IntegerField(required=False, allow_null=True)
-    role = serializers.ChoiceField(choices=ROLE_CHOICES, required=True)
+    role = serializers.ChoiceField(
+        choices=ROLE_CHOICES,
+        required=True,
+        error_messages={
+            'invalid_choice': 'Papel inválido para o cadastro público.',
+        },
+    )
     pastor_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     treasurer_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True)
@@ -421,12 +427,15 @@ class UserSerializer(serializers.ModelSerializer):
     role_display = serializers.SerializerMethodField()
     can_manage_churches = serializers.BooleanField(read_only=True)
     can_approve_congregations = serializers.BooleanField(read_only=True)
+    can_manage_church_users = serializers.SerializerMethodField()
+    assignable_roles = serializers.SerializerMethodField()
 
     class Meta:
         model = User
         fields = [
             'id', 'email', 'name', 'is_staff', 'is_active', 'church', 'role',
             'role_display', 'can_manage_churches', 'can_approve_congregations',
+            'can_manage_church_users', 'assignable_roles',
         ]
 
     def get_role_display(self, instance):
@@ -435,6 +444,12 @@ class UserSerializer(serializers.ModelSerializer):
             return 'Admin' if (instance.is_staff or instance.is_superuser) else ''
         choices = dict(ChurchMembership.Role.choices)
         return choices.get(role, role)
+
+    def get_can_manage_church_users(self, instance):
+        return services.can_manage_church_users(instance, instance.church)
+
+    def get_assignable_roles(self, instance):
+        return services.assignable_roles(instance, instance.church)
 
 
 class PendingChurchSerializer(serializers.ModelSerializer):
@@ -489,14 +504,30 @@ class ChurchMembershipSerializer(serializers.ModelSerializer):
     user_name = serializers.CharField(source='user.name', read_only=True)
     user_is_active = serializers.BooleanField(source='user.is_active', read_only=True)
     role_display = serializers.CharField(source='get_role_display', read_only=True)
+    can_change_role = serializers.SerializerMethodField()
+    can_remove = serializers.SerializerMethodField()
 
     class Meta:
         model = ChurchMembership
         fields = [
             'id', 'user_id', 'user_email', 'user_name', 'user_is_active',
             'role', 'role_display', 'created_at',
+            'can_change_role', 'can_remove',
         ]
         read_only_fields = ['id', 'created_at']
+
+    def _actor(self):
+        request = self.context.get('request')
+        return getattr(request, 'user', None)
+
+    def get_can_change_role(self, instance):
+        actor = self._actor()
+        if actor is None or not actor.is_authenticated:
+            return False
+        return services.can_manage_membership(actor, instance)
+
+    def get_can_remove(self, instance):
+        return self.get_can_change_role(instance)
 
 
 def is_strong_password(password) -> bool:
