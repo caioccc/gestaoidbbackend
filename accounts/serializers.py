@@ -429,6 +429,7 @@ class UserSerializer(serializers.ModelSerializer):
     can_approve_congregations = serializers.BooleanField(read_only=True)
     can_manage_church_users = serializers.SerializerMethodField()
     assignable_roles = serializers.SerializerMethodField()
+    can_access_sede_congregations = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = User
@@ -436,6 +437,7 @@ class UserSerializer(serializers.ModelSerializer):
             'id', 'email', 'name', 'is_staff', 'is_active', 'church', 'role',
             'role_display', 'can_manage_churches', 'can_approve_congregations',
             'can_manage_church_users', 'assignable_roles',
+            'can_access_sede_congregations',
         ]
 
     def get_role_display(self, instance):

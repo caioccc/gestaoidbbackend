@@ -20,7 +20,7 @@ def is_admin(user) -> bool:
 
 
 def can_edit_member_coordinates(user, church=None) -> bool:
-    """ADMIN, PASTOR e TESOUREIRO podem definir coordenadas manualmente."""
+    """ADMIN, PASTOR, ADMIN_TECNICO e TESOUREIRO definem coordenadas."""
     if is_admin(user):
         return True
     if user is None or not user.is_authenticated or church is None:
@@ -33,7 +33,7 @@ def can_edit_member_coordinates(user, church=None) -> bool:
 
 
 def can_edit_member_card_delivery(user, church=None) -> bool:
-    """Admin, PASTOR, SECRETARIA e TESOUREIRO registram a entrega da carteirinha."""
+    """ADMIN, PASTOR, ADMIN_TECNICO, SECRETARIA e TESOUREIRO registram entrega."""
     if is_admin(user):
         return True
     if user is None or not user.is_authenticated or church is None:
@@ -93,24 +93,45 @@ def is_active_admin_tecnico(user) -> bool:
     )
 
 
+def is_sede_admin_tecnico(user) -> bool:
+    """Se o usuário é Admin Técnico de alguma Sede (opera a rede de filhas)."""
+    if user is None or not user.is_authenticated:
+        return False
+    return user.church_memberships.filter(
+        church__church_type=Church.ChurchType.INDEPENDENT,
+        role=ChurchMembership.Role.ADMIN_TECNICO,
+    ).exists()
+
+
+def is_strict_local_admin_tecnico(user) -> bool:
+    """Admin Técnico restrito à própria igreja.
+
+    Vale para quem foi vinculado a uma congregação e não possui vínculo de
+    Admin Técnico em Sede alguma. O Admin Técnico de Sede opera as filhas.
+    """
+    return is_active_admin_tecnico(user) and not is_sede_admin_tecnico(user)
+
+
 def can_manage_church(user, church) -> bool:
     """Se o usuário pode operar a igreja informada.
 
     Regras:
     - ADMIN (staff/superuser) opera qualquer igreja.
-    - Admin Técnico opera apenas igrejas em que possui vínculo local; não
-      enxerga a Sede governante nem congregações irmãs.
+    - Admin Técnico vinculado a uma congregação opera apenas igrejas em que
+      possui vínculo local; não enxerga a Sede governante nem as irmãs.
+    - Admin Técnico vinculado a uma Sede opera a Sede e as congregações
+      aprovadas, como o Pastor de Sede, mas sem governança de Sede.
     - A igreja ativa (user.church) é sempre operável.
     - Pastor de Sede opera suas congregações aprovadas.
     - Congregação ativa: opera a própria congregação e a sua Sede; sendo
-      Pastor da Sede, também as demais congregações da mesma Sede, podendo
-      trocar diretamente entre elas.
+      Pastor ou Admin Técnico da Sede, também as demais congregações
+      aprovadas da mesma Sede, podendo trocar diretamente entre elas.
     """
     if is_admin(user):
         return True
     if user is None or user.church is None:
         return False
-    if is_active_admin_tecnico(user):
+    if is_strict_local_admin_tecnico(user):
         return user.church_memberships.filter(church=church).exists()
     active = user.church
     if church.id == active.id:
@@ -128,7 +149,10 @@ def can_manage_church(user, church) -> bool:
     if church.id == parent.id:
         return True
     return (
-        user.get_role_for(parent) == ChurchMembership.Role.PASTOR
+        user.get_role_for(parent) in (
+            ChurchMembership.Role.PASTOR,
+            ChurchMembership.Role.ADMIN_TECNICO,
+        )
         and church.church_type == Church.ChurchType.CONGREGATION
         and church.parent_church_id == parent.id
         and church.is_approved
@@ -146,20 +170,27 @@ def accessible_churches(user):
         return qs
     if user.church is None:
         return qs.none()
-    if is_active_admin_tecnico(user):
+    if is_strict_local_admin_tecnico(user):
         # Estritamente local: só igrejas com vínculo do próprio usuário.
         return Church.objects.filter(members__user=user).distinct()
     if user.church.is_sede():
-        return Church.objects.filter(
-            parent_church=user.church
-        ) | Church.objects.filter(pk=user.church.pk)
+        children = Church.objects.filter(parent_church=user.church)
+        if is_sede_admin_tecnico(user):
+            # O Admin Técnico opera apenas congregações aprovadas; a fila de
+            # aprovação continua sendo governança do Pastor de Sede.
+            children = children.filter(is_approved=True)
+        return children | Church.objects.filter(pk=user.church.pk)
     # Congregação ativa: a própria congregação e a Sede governante; o Pastor
-    # da Sede também enxerga as demais congregações aprovadas dessa Sede.
+    # ou Admin Técnico da Sede também enxerga as demais congregações
+    # aprovadas dessa Sede.
     qs = Church.objects.filter(pk=user.church.pk)
     parent_id = user.church.parent_church_id
     if parent_id:
         qs = qs | Church.objects.filter(pk=parent_id)
-        if user.get_role_for(user.church.parent_church) == ChurchMembership.Role.PASTOR:
+        if user.get_role_for(user.church.parent_church) in (
+            ChurchMembership.Role.PASTOR,
+            ChurchMembership.Role.ADMIN_TECNICO,
+        ):
             qs = qs | Church.objects.filter(
                 parent_church_id=parent_id,
                 church_type=Church.ChurchType.CONGREGATION,

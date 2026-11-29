@@ -43,7 +43,7 @@ class IsChurchRoleParityTests(TestCase):
         self.assertFalse(self._can(tecnico, 'TESOUREIRO'))
         self.assertFalse(self._can(tecnico, 'INTERCESSAO'))
 
-    def test_admin_tecnico_in_sede_does_not_inherit_pastor_for_congregation(self):
+    def test_admin_tecnico_in_sede_operates_daughters_with_local_parity(self):
         tecnico = make_user_with_membership(
             'tecnico-sede@exemplo.invalid',
             self.sede,
@@ -52,7 +52,11 @@ class IsChurchRoleParityTests(TestCase):
         tecnico.church = self.congregation
         tecnico.save(update_fields=['church'])
 
-        self.assertFalse(self._can(tecnico, 'PASTOR'))
+        self.assertEqual(
+            tecnico.get_role_for(self.congregation),
+            ChurchMembership.Role.ADMIN_TECNICO,
+        )
+        self.assertTrue(self._can(tecnico, 'PASTOR'))
 
     def test_pastor_behavior_is_unchanged(self):
         pastor = make_user_with_membership(

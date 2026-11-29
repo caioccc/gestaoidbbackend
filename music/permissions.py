@@ -12,10 +12,10 @@ from accounts.permissions import is_admin
 from accounts.models import ChurchMembership
 
 
-# Governança do repertório: PASTOR e Admin Técnico local (ADMIN sempre passa).
+# Governança do repertório: PASTOR e Admin Técnico (ADMIN sempre passa).
 SONG_GOVERNANCE_ROLES = ('PASTOR', 'ADMIN_TECNICO')
 
-# Editar/excluir setlists: PASTOR, Admin Técnico local e ADMIN.
+# Editar/excluir setlists: PASTOR, Admin Técnico e ADMIN.
 SETLIST_GOVERNANCE_ROLES = ('PASTOR', 'ADMIN_TECNICO')
 
 _FORBIDDEN_MESSAGE = (

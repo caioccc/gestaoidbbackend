@@ -80,7 +80,7 @@ class AdminTecnicoVisibilityTests(TestCase):
         self.assertNotIn('ADMIN_TECNICO', user['assignable_roles'])
         self.assertIn('SECRETARIA', user['assignable_roles'])
 
-    def test_admin_tecnico_in_sede_sees_only_the_sede(self):
+    def test_admin_tecnico_in_sede_sees_the_sede_and_approved_daughters(self):
         tecnico_sede = make_user_with_membership(
             'tecnico-sede@exemplo.invalid',
             self.sede,
@@ -89,8 +89,12 @@ class AdminTecnicoVisibilityTests(TestCase):
 
         churches = set(accessible_churches(tecnico_sede))
 
-        self.assertEqual(churches, {self.sede})
-        self.assertFalse(can_manage_church(tecnico_sede, self.congregation))
+        self.assertEqual(
+            churches, {self.sede, self.congregation, self.sibling},
+        )
+        self.assertTrue(can_manage_church(tecnico_sede, self.congregation))
+        self.assertTrue(can_manage_church(tecnico_sede, self.sibling))
+        self.assertFalse(can_manage_church(tecnico_sede, self.unrelated))
 
     def test_memberships_in_multiple_local_churches_are_visible(self):
         add_membership(self.tecnico, self.unrelated, ChurchMembership.Role.MEMBRO)

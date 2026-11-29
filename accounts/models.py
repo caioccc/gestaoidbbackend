@@ -282,8 +282,9 @@ class ChurchMembership(models.Model):
     """Vínculo de um usuário a uma igreja com um papel operacional.
 
     O ADMIN (superadmin nacional) é representado por is_staff/is_superuser e
-    não possui linha aqui. Este vínculo autoriza PASTOR/SECRETARIA/TESOUREIRO
-    a operar determinada igreja. `User.church` continua sendo a igreja ativa.
+    não possui linha aqui. Este vínculo autoriza PASTOR, ADMIN_TECNICO,
+    SECRETARIA e TESOUREIRO a operar determinada igreja. `User.church` continua
+    sendo a igreja ativa.
     """
 
     class Role(models.TextChoices):
@@ -2094,8 +2095,11 @@ class User(AbstractBaseUser, PermissionsMixin):
         admin são avaliadas à parte e permitem acesso a tudo.
 
         Pastor de Sede operando uma de suas congregações sem vínculo local herda
-        o papel de Pastor — ele é o responsável pela igreja. Um vínculo local
-        (ex.: Tesoureiro da congregação) tem precedência sobre a herança.
+        o papel de Pastor — ele é o responsável pela igreja. O Administrador(a)
+        Técnico(a) vinculado à Sede herda o próprio papel nas congregações
+        aprovadas, para operar os módulos locais (sem governança de Sede). Um
+        vínculo local (ex.: Tesoureiro da congregação) tem precedência sobre a
+        herança.
         """
         if self.is_staff or self.is_superuser:
             return None
@@ -2103,14 +2107,15 @@ class User(AbstractBaseUser, PermissionsMixin):
         if membership:
             return membership.role
         parent = church.parent_church
-        if (
-            parent is not None
-            and parent.is_sede()
-            and self.church_memberships.filter(
+        if parent is not None and parent.is_sede():
+            if self.church_memberships.filter(
                 church=parent, role=ChurchMembership.Role.PASTOR
-            ).exists()
-        ):
-            return ChurchMembership.Role.PASTOR
+            ).exists():
+                return ChurchMembership.Role.PASTOR
+            if self.church_memberships.filter(
+                church=parent, role=ChurchMembership.Role.ADMIN_TECNICO
+            ).exists():
+                return ChurchMembership.Role.ADMIN_TECNICO
         return None
 
     @property
@@ -2130,6 +2135,20 @@ class User(AbstractBaseUser, PermissionsMixin):
                 ChurchMembership.Role.PASTOR,
                 ChurchMembership.Role.TESOUREIRO,
             ],
+        ).exists()
+
+    @property
+    def can_access_sede_congregations(self) -> bool:
+        """Se o Admin Técnico está vinculado a uma Sede.
+
+        Habilita o seletor de igreja e a operação dos módulos locais nas
+        congregações aprovadas. Não concede governança de Sede.
+        """
+        if self.is_staff or self.is_superuser:
+            return True
+        return self.church_memberships.filter(
+            church__church_type=Church.ChurchType.INDEPENDENT,
+            role=ChurchMembership.Role.ADMIN_TECNICO,
         ).exists()
 
     @property

@@ -39,7 +39,7 @@ class AdminTecnicoMusicParityTests(TestCase):
         self.assertTrue(can_govern_setlist(self.tecnico))
         self.assertTrue(can_edit_setlist(self.tecnico, self.setlist_de_outro))
 
-    def test_admin_tecnico_in_sede_does_not_inherit_pastor(self):
+    def test_admin_tecnico_in_sede_does_not_inherit_pastor_governance(self):
         tecnico_sede = make_user_with_membership(
             'tecnico-sede@exemplo.invalid',
             self.sede,
