@@ -22,6 +22,7 @@ from django.db.models import (
     Value,
     When,
 )
+from django.db.models.functions import Replace
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -923,14 +924,31 @@ def apply_member_filters(qs, params, request=None):
 
     search = params.get('search', '').strip()
     if search:
+        terms = search.split()
+        if any(term.isdigit() for term in terms):
+            for field, alias in (
+                ('cpf', 'member_search_cpf_digits'),
+                ('phone', 'member_search_phone_digits'),
+            ):
+                expression = F(field)
+                for char in ('.', '-', '(', ')', ' ', '+'):
+                    expression = Replace(expression, Value(char), Value(''))
+                qs = qs.annotate(**{alias: expression})
         query = Q()
-        for term in search.split():
-            query &= (
+        for term in terms:
+            term_query = (
                 Q(name__icontains=term)
+                | Q(cpf__icontains=term)
                 | Q(phone__icontains=term)
                 | Q(email__icontains=term)
                 | Q(card_number__icontains=term)
             )
+            if term.isdigit():
+                term_query |= (
+                    Q(member_search_cpf_digits__icontains=term)
+                    | Q(member_search_phone_digits__icontains=term)
+                )
+            query &= term_query
         qs = qs.filter(query)
 
     status = params.get('status')
@@ -1009,6 +1027,14 @@ class MemberListPagination(PageNumberPagination):
     max_page_size = 200
 
 
+class MemberAlertsPagination(PageNumberPagination):
+    """Paginação fixa da lista de membros com pendências de cadastro."""
+
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
 class WorshipServicePagination(PageNumberPagination):
     """Paginação do registro de cultos (ativa com `?paginate=1`)."""
 
@@ -1073,6 +1099,8 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         `disciplers`, `prepare-whatsapp`) mantêm as prórpias regras; o MEMBRO
         é liberado nelas de forma pontual nos respectivos decorators.
         """
+        if self.action == 'alerts':
+            return [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')()]
         if self.action in ('create', 'update', 'partial_update', 'destroy'):
             return [IsChurchRole(
                 'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'MEMBRO',
@@ -1087,9 +1115,12 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         context = super().get_serializer_context()
         context['church'] = self.request.user.church
         if self.request.method in SAFE_METHODS:
-            context['member_analysis_index'] = services.build_member_analysis_index(
-                self.get_member_analysis_scope()
-            )
+            index = getattr(self, '_member_analysis_index', None)
+            if index is None:
+                index = services.build_member_analysis_index(
+                    self.get_member_analysis_scope()
+                )
+            context['member_analysis_index'] = index
         return context
 
     def get_member_analysis_scope(self):
@@ -1100,7 +1131,8 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         qs = (
             Member.objects.filter(church=church)
             .exclude(is_sentinel=True)
-            .prefetch_related('relatives')
+            .prefetch_related('relatives', 'ministry_areas')
+            .order_by('name')
         )
         if not can_view_all_members(user, church):
             own = resolve_own_member(user)
@@ -1123,6 +1155,27 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
             return super().list(request, *args, **kwargs)
         self.pagination_class = MemberListPagination
         return super().list(request, *args, **kwargs)
+
+    @action(detail=False, methods=['get'], url_path='alerts')
+    def alerts(self, request, *args, **kwargs):
+        scope = (
+            self.get_member_analysis_scope()
+            .select_related('church', 'discipler')
+            .prefetch_related('ministry_areas', 'relatives')
+            .order_by('name')
+        )
+        index = services.build_member_analysis_index(scope)
+        self._member_analysis_index = index
+        filtered = apply_member_filters(scope, request.query_params, request)
+        members_with_issues = [
+            member
+            for member in filtered
+            if services.member_analysis(member, index)['has_issues']
+        ]
+        paginator = MemberAlertsPagination()
+        page = paginator.paginate_queryset(members_with_issues, request, view=self)
+        serializer = self.get_serializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
 
     def get_queryset(self):
         user = self.request.user

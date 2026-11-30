@@ -2186,6 +2186,19 @@ def member_analysis(member, index=None):
     if not _analysis_digits(member.phone):
         issues.append(_analysis_issue('phone_missing', 'critical', fields=['phone']))
 
+    if not member.photo:
+        issues.append(_analysis_issue('photo_missing', 'alert', fields=['photo']))
+
+    if member.latitude is None or member.longitude is None:
+        issues.append(_analysis_issue(
+            'location_missing', 'alert', fields=['latitude', 'longitude'],
+        ))
+
+    if not member.ministry_areas.all():
+        issues.append(_analysis_issue(
+            'ministry_area_missing', 'alert', fields=['ministry_areas'],
+        ))
+
     father = str(member.father_name or '').strip()
     if father and not _analysis_matches(index, 'name', father, member.pk):
         issues.append(_analysis_issue(

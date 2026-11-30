@@ -1651,6 +1651,25 @@ class PublicMemberFormPrefillSerializer(serializers.ModelSerializer):
         ]
 
 
+class PublicCardConfigSerializer(serializers.Serializer):
+    card_primary_color = serializers.CharField()
+    card_secondary_color = serializers.CharField()
+    card_valid_until = serializers.DateField(allow_null=True)
+    card_front_phrase = serializers.CharField(allow_blank=True)
+    card_back_phrase = serializers.CharField(allow_blank=True)
+    card_theme = serializers.CharField()
+
+
+class PublicChurchContactSerializer(serializers.Serializer):
+    pastor_name = serializers.CharField(allow_blank=True)
+    phone = serializers.CharField(allow_blank=True)
+    street = serializers.CharField(allow_blank=True)
+    number = serializers.CharField(allow_blank=True)
+    neighborhood = serializers.CharField(allow_blank=True)
+    city = serializers.CharField(allow_blank=True)
+    state = serializers.CharField(allow_blank=True)
+
+
 class PublicMemberFormSerializer(serializers.Serializer):
     """Metadados públicos do formulário (cartão, conclusão ou link genérico).
 
@@ -1665,8 +1684,11 @@ class PublicMemberFormSerializer(serializers.Serializer):
     church_city = serializers.CharField()
     church_state = serializers.CharField()
     church_phone = serializers.CharField()
+    card_config = PublicCardConfigSerializer()
+    church_contact = PublicChurchContactSerializer()
     member_name = serializers.CharField(read_only=True, default=None)
     card_number = serializers.CharField(read_only=True, default=None)
+    qr_hash = serializers.CharField(read_only=True, allow_null=True, default=None)
     prefill = PublicMemberFormPrefillSerializer(
         read_only=True, required=False, allow_null=True,
     )
