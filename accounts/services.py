@@ -404,6 +404,54 @@ def normalize_qr_code(value):
     return text.replace(' ', '').upper()
 
 
+_PUBLIC_NAME_PARTICLES = frozenset({'de', 'da', 'do', 'das', 'dos', 'e'})
+_PUBLIC_NAME_SUFFIXES = frozenset({'junior', 'filho', 'neto', 'neta'})
+
+
+def _fold_name_token(token):
+    """Compara partículas/sufixos sem acento e sem diferenciar maiúsculas."""
+    decomposed = unicodedata.normalize('NFKD', token)
+    return ''.join(
+        char for char in decomposed if not unicodedata.combining(char)
+    ).lower()
+
+
+def format_public_display_name(name):
+    """Retorna primeiro nome + inicial do último sobrenome.
+
+    A regra nunca devolve o nome completo: partículas (de/da/do/das/dos/e)
+    não contam como sobrenome e sufixos (Júnior/Filho/Neto/Neta) só são
+    usados quando não há sobrenome anterior. Nome de um único token é
+    devolvido inteiro; nome vazio devolve string vazia.
+    """
+    tokens = str(name or '').split()
+    if not tokens:
+        return ''
+
+    meaningful = [
+        token for token in tokens
+        if _fold_name_token(token) not in _PUBLIC_NAME_PARTICLES
+    ]
+    if not meaningful:
+        return ''
+
+    first_name = meaningful[0]
+    if len(meaningful) == 1:
+        return first_name
+
+    surnames = meaningful[1:]
+    surname = surnames[-1]
+    if _fold_name_token(surname) in _PUBLIC_NAME_SUFFIXES and len(surnames) > 1:
+        for candidate in reversed(surnames[:-1]):
+            if _fold_name_token(candidate) not in _PUBLIC_NAME_SUFFIXES:
+                surname = candidate
+                break
+        else:
+            surname = surnames[-2]
+
+    return f'{first_name} {surname[0].upper()}.'
+
+
 def resolve_qr_code(code, context=None):
     from .models import Member
 

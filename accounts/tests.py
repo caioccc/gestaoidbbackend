@@ -4099,8 +4099,12 @@ class ChurchMinutesTests(BaseChurchTestCase):
         self.assertEqual(resp.status_code, status.HTTP_401_UNAUTHORIZED)
 
 
-class PublicMemberCardAndFormTests(BaseChurchTestCase):
-    """Cartão público, formulário público de membros e pendências de revisão."""
+class PublicMemberFormAndQrTests(BaseChurchTestCase):
+    """Formulário público, validação por QR e pendências de revisão.
+
+    As páginas/endpoints públicos de cartão e perfil foram removidos; a
+    validação por QR e o formulário público continuam ativos.
+    """
 
     def setUp(self):
         super().setUp()
@@ -4156,18 +4160,14 @@ class PublicMemberCardAndFormTests(BaseChurchTestCase):
             format='json',
         )
 
-    def test_public_link_returns_url(self):
-        client = self._client(self.pastor)
-        resp = client.get(reverse('member-self-public-link', args=[self.member.pk]))
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertIn('/cartao/', resp.data['public_url'])
-        self.assertTrue(resp.data['public_url'].endswith(self.card_hash))
-
-    def test_public_link_regenerate_invalidates_old(self):
-        client = self._client(self.pastor)
-        resp = client.post(reverse('member-self-public-link-regenerate', args=[self.member.pk]))
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertNotIn(self.card_hash, resp.data['public_url'])
+    def test_public_card_and_profile_routes_are_not_exposed(self):
+        for path in (
+            f'/api/accounts/public/card/{self.card_hash}/',
+            f'/api/accounts/public/profile/{self.card_hash}/',
+        ):
+            with self.subTest(path=path):
+                resp = APIClient().get(path)
+                self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_member_qr_hash_generated(self):
         self.assertEqual(len(self.member.qr_hash), 8)
@@ -4187,25 +4187,24 @@ class PublicMemberCardAndFormTests(BaseChurchTestCase):
         )
         self.assertEqual(old_resp.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_public_card_exposes_qr_hash(self):
-        resp = APIClient().get(reverse('public-member-card', args=[self.card_hash]))
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data['qr_hash'], self.member.qr_hash)
-
-    def test_public_qr_validation_returns_member_data(self):
+    def test_public_qr_validation_returns_minimal_member_data(self):
         resp = APIClient().get(
             reverse('public-qr-validation', args=[self.member.qr_hash.lower()])
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data['kind'], 'member')
+        self.assertEqual(set(resp.data), {'valid', 'subject'})
         self.assertTrue(resp.data['valid'])
-        self.assertEqual(resp.data['code'], self.member.qr_hash)
         subject = resp.data['subject']
-        self.assertEqual(subject['name'], 'Maria da Silva')
+        self.assertEqual(
+            set(subject),
+            {'display_name', 'status', 'church_name', 'card_number', 'valid_until'},
+        )
+        self.assertEqual(subject['display_name'], 'Maria S.')
+        self.assertEqual(subject['status'], Member.Status.ACTIVE)
         self.assertEqual(subject['card_number'], self.member.card_number or '')
         self.assertEqual(subject['church_name'], self.sede.name)
-        self.assertEqual(subject['cpf'], '12345678901')
-        self.assertEqual(subject['phone'], '(83) 99999-1111')
+        self.assertNotIn('cpf', subject)
+        self.assertNotIn('phone', subject)
         self.assertNotIn('form_completion_hash', str(resp.data))
 
     def test_public_qr_validation_rejects_inactive_member(self):
@@ -4229,56 +4228,6 @@ class PublicMemberCardAndFormTests(BaseChurchTestCase):
         self.assertEqual(Church.objects.get(pk=self.sede.pk).member_form_hash, hash1)
         resp2 = client.post(reverse('member-form-public-link'))
         self.assertNotEqual(resp2.data['hash'], hash1)
-
-    def test_public_card_by_hash(self):
-        resp = APIClient().get(reverse('public-member-card', args=[self.card_hash]))
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data['name'], 'Maria da Silva')
-        self.assertEqual(resp.data['card_number'], '')
-        self.assertEqual(resp.data['church_name'], self.sede.name)
-        self.assertEqual(resp.data['public_hash'], self.card_hash)
-        self.assertEqual(resp.data['card_theme'], self.sede.card_theme)
-        self.assertNotIn('form_completion_hash', resp.data)
-
-    def test_public_card_exposes_profile_and_address_fields(self):
-        self.member.profession = 'Secretária'
-        self.member.marital_status = Member.MaritalStatus.CASADO
-        self.member.baptism_date = '2012-03-09'
-        self.member.street = 'Rua do Membro'
-        self.member.number = '55'
-        self.member.neighborhood = 'Bairro Novo'
-        self.member.city = 'Campina Grande'
-        self.member.state = 'PB'
-        self.member.save(update_fields=[
-            'profession', 'marital_status', 'baptism_date', 'street', 'number',
-            'neighborhood', 'city', 'state',
-        ])
-
-        resp = APIClient().get(reverse('public-member-card', args=[self.card_hash]))
-
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data['cpf'], '12345678901')
-        self.assertEqual(resp.data['profession'], 'Secretária')
-        self.assertEqual(resp.data['marital_status'], Member.MaritalStatus.CASADO)
-        self.assertEqual(resp.data['marital_status_display'], 'Casado(a)')
-        self.assertEqual(resp.data['phone'], '(83) 99999-1111')
-        self.assertEqual(resp.data['baptism_date'], '09/03/2012')
-        self.assertEqual(resp.data['street'], 'Rua do Membro')
-        self.assertEqual(resp.data['number'], '55')
-        self.assertEqual(resp.data['neighborhood'], 'Bairro Novo')
-        self.assertEqual(resp.data['city'], 'Campina Grande')
-        self.assertEqual(resp.data['state'], 'PB')
-        self.assertEqual(resp.data['church_street'], '')
-
-    def test_public_card_unknown_hash_404(self):
-        resp = APIClient().get(reverse('public-member-card', args=['hash-invalido']))
-        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
-
-    def test_public_card_inactive_member_404(self):
-        self.member.status = Member.Status.INACTIVE
-        self.member.save(update_fields=['status'])
-        resp = APIClient().get(reverse('public-member-card', args=[self.card_hash]))
-        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_public_form_get_member_type(self):
         resp = APIClient().get(self.form_url)
@@ -4647,78 +4596,6 @@ class PublicMemberCardAndFormTests(BaseChurchTestCase):
             format='json',
         )
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
-
-    def test_public_profile_with_whatsapp_and_ministries(self):
-        area = MinistryArea.objects.create(church=self.sede, name='Louvor')
-        self.member.ministry_areas.add(area)
-        self.member.whatsapp_public = True
-        self.member.profession = 'Secretário'
-        self.member.save(update_fields=['whatsapp_public', 'profession'])
-        resp = APIClient().get(reverse('public-member-profile', args=[self.card_hash]))
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data['name'], 'Maria da Silva')
-        self.assertEqual(resp.data['whatsapp'], '+5583999991111')
-        self.assertEqual(resp.data['card_theme'], self.sede.card_theme)
-        self.assertEqual(resp.data['ministry_areas'], ['Louvor'])
-        self.assertEqual(resp.data['role_title'], 'Secretário')
-        self.assertEqual(resp.data['status'], 'ACTIVE')
-        self.assertEqual(resp.data['status_label'], 'Ativo')
-        self.assertEqual(resp.data['church']['name'], self.sede.name)
-        self.assertEqual(resp.data['church']['city'], 'Campina Grande')
-        self.assertEqual(resp.data['church']['state'], 'PB')
-        self.assertNotIn('cpf', resp.data)
-        self.assertNotIn('phone', resp.data)
-
-    def test_public_profile_whatsapp_hidden_by_default(self):
-        resp = APIClient().get(reverse('public-member-profile', args=[self.card_hash]))
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertIsNone(resp.data['whatsapp'])
-
-    def test_public_profile_unknown_hash_404(self):
-        resp = APIClient().get(reverse('public-member-profile', args=['hash-invalido']))
-        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
-
-    def test_public_profile_church_not_public_404(self):
-        other = Member.objects.create(
-            church=self.pending_congregation,
-            name='Fora Daqui',
-            status=Member.Status.ACTIVE,
-        )
-        other.ensure_public_hash()
-        other.save(update_fields=['public_hash'])
-        resp = APIClient().get(
-            reverse('public-member-profile', args=[other.public_hash])
-        )
-        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
-
-    def test_public_profile_card_theme_roundtrip(self):
-        patch = self._client(self.pastor).patch(
-            reverse('church-manage-profile', args=[self.sede.pk]),
-            {
-                'name': self.sede.name,
-                'city': self.sede.city,
-                'state': self.sede.state,
-                'card_theme': 'BLACK_PREMIUM',
-            },
-            format='json',
-        )
-        self.assertEqual(patch.status_code, status.HTTP_200_OK)
-        resp = APIClient().get(reverse('public-member-profile', args=[self.card_hash]))
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data['card_theme'], 'BLACK_PREMIUM')
-
-    def test_public_profile_whatsapp_public_roundtrip(self):
-        client = self._client(self.pastor)
-        member_url = reverse('church-members-detail', args=[self.sede.pk, self.member.pk])
-        resp = client.patch(member_url, {'whatsapp_public': True}, format='json')
-        self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        profile = APIClient().get(reverse('public-member-profile', args=[self.card_hash]))
-        self.assertEqual(profile.data['whatsapp'], '+5583999991111')
-        resp2 = client.patch(member_url, {'whatsapp_public': False}, format='json')
-        self.assertEqual(resp2.status_code, status.HTTP_200_OK)
-        profile2 = APIClient().get(reverse('public-member-profile', args=[self.card_hash]))
-        self.assertIsNone(profile2.data['whatsapp'])
-
 
 class ChurchPublicLinkTests(BaseChurchTestCase):
     """Agregador de links público por igreja (painel + página pública)."""
@@ -8914,7 +8791,7 @@ class MemberRegistrationAnalysisTests(BaseChurchTestCase):
         self.assertEqual(self.member.email, 'jose.novo@teste.com')
 
 
-class SubmissionRegistrationAnalysisTests(PublicMemberCardAndFormTests):
+class SubmissionRegistrationAnalysisTests(PublicMemberFormAndQrTests):
     def test_submission_analysis_flags_duplicates_and_missing_relatives(self):
         Member.objects.create(
             church=self.sede,

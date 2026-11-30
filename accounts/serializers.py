@@ -1607,159 +1607,26 @@ class ChurchMinutesSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class PublicMemberCardSerializer(serializers.Serializer):
-    """Dados públicos do cartão de membro (frente e verso)."""
-
-    name = serializers.CharField()
-    card_number = serializers.SerializerMethodField()
-    photo = serializers.SerializerMethodField()
-    birth_date = serializers.DateField(format='%d/%m/%Y', required=False, allow_null=True)
-    baptism_date = serializers.DateField(format='%d/%m/%Y', required=False, allow_null=True)
-    cpf = serializers.CharField(required=False, allow_blank=True)
-    profession = serializers.CharField(required=False, allow_blank=True)
-    marital_status = serializers.CharField(required=False, allow_blank=True)
-    marital_status_display = serializers.CharField(
-        source='get_marital_status_display', required=False, allow_blank=True,
-    )
-    phone = serializers.CharField(required=False, allow_blank=True)
-    street = serializers.CharField(required=False, allow_blank=True)
-    number = serializers.CharField(required=False, allow_blank=True)
-    neighborhood = serializers.CharField(required=False, allow_blank=True)
-    city = serializers.CharField(required=False, allow_blank=True)
-    state = serializers.CharField(required=False, allow_blank=True)
-    status = serializers.CharField()
-    public_hash = serializers.CharField(required=False, allow_null=True)
-    qr_hash = serializers.CharField(required=False, allow_null=True)
-    church_name = serializers.CharField(source='church.name')
-    church_city = serializers.CharField(source='church.city')
-    church_state = serializers.CharField(source='church.state')
-    church_phone = serializers.CharField(source='church.phone')
-    church_street = serializers.CharField(source='church.street', required=False, allow_blank=True)
-    church_number = serializers.CharField(source='church.number', required=False, allow_blank=True)
-    church_neighborhood = serializers.CharField(
-        source='church.neighborhood', required=False, allow_blank=True,
-    )
-    card_primary_color = serializers.CharField(source='church.card_primary_color')
-    card_secondary_color = serializers.CharField(source='church.card_secondary_color')
-    card_valid_until = serializers.DateField(
-        format='%d/%m/%Y', source='church.card_valid_until', required=False, allow_null=True,
-    )
-    card_front_phrase = serializers.CharField(source='church.card_front_phrase')
-    card_back_phrase = serializers.CharField(source='church.card_back_phrase')
-    card_theme = serializers.CharField(source='church.card_theme', required=False)
-
-    def get_card_number(self, obj):
-        return obj.card_number or ''
-
-    def get_photo(self, obj):
-        if obj.photo and getattr(obj.photo, 'url', None):
-            try:
-                return obj.photo.url
-            except Exception:
-                return None
-        return None
-
-
 class PublicQrValidationSerializer(serializers.Serializer):
-    """Resultado público da validação de um QR code."""
+    """Resultado público mínimo da validação de um QR code.
 
-    kind = serializers.CharField()
-    code = serializers.CharField()
+    Allowlist fechada: apenas nome parcial, situação, igreja emissora,
+    número do cartão e validade. Foto, nome completo, CPF, endereço,
+    telefone e demais dados pessoais nunca entram neste payload.
+    """
+
     valid = serializers.BooleanField()
-    context = serializers.CharField(required=False, allow_null=True)
-    checked_at = serializers.DateTimeField()
-    qr_url = serializers.CharField()
     subject = serializers.SerializerMethodField()
 
     def get_subject(self, obj):
         member = obj['member']
         valid_until = member.church.card_valid_until
         return {
-            'name': member.name,
-            'photo': services.cloudinary_url(member.photo),
-            'church_name': member.church.name,
-            'church_city': member.church.city,
-            'church_state': member.church.state,
-            'card_number': member.card_number or '',
+            'display_name': services.format_public_display_name(member.name),
             'status': member.status,
-            'status_display': member.get_status_display(),
-            'role_title': member.profession or '',
+            'church_name': member.church.name,
+            'card_number': member.card_number or '',
             'valid_until': valid_until.strftime('%d/%m/%Y') if valid_until else None,
-            'cpf': member.cpf or '',
-            'street': member.street or '',
-            'number': member.number or '',
-            'complement': member.complement or '',
-            'neighborhood': member.neighborhood or '',
-            'city': member.city or '',
-            'state': member.state or '',
-            'phone': member.phone or '',
-        }
-
-
-class PublicMemberProfileSerializer(serializers.Serializer):
-    """Perfil público do membro (https://.../perfil/{hash}).
-
-    Sem endereço/CPF/telefone interno. O WhatsApp só aparece quando o
-    próprio membro opta por exibi-lo (``whatsapp_public``).
-    """
-
-    name = serializers.CharField()
-    photo = serializers.SerializerMethodField()
-    birth_date = serializers.DateField(format='%d/%m/%Y', required=False, allow_null=True)
-    status = serializers.CharField()
-    status_label = serializers.SerializerMethodField()
-    member_since = serializers.SerializerMethodField()
-    ministry_areas = serializers.SerializerMethodField()
-    role_title = serializers.SerializerMethodField()
-    whatsapp = serializers.SerializerMethodField()
-    church = serializers.SerializerMethodField()
-    card_theme = serializers.CharField(source='church.card_theme')
-    valid_until = serializers.DateField(
-        format='%d/%m/%Y', source='church.card_valid_until',
-        required=False, allow_null=True,
-    )
-
-    def get_photo(self, obj):
-        if obj.photo and getattr(obj.photo, 'url', None):
-            try:
-                return obj.photo.url
-            except Exception:
-                return None
-        return None
-
-    def get_status_label(self, obj):
-        return obj.get_status_display()
-
-    def get_member_since(self, obj):
-        return None
-
-    def get_ministry_areas(self, obj):
-        return [area.name for area in obj.ministry_areas.order_by('id')]
-
-    def get_role_title(self, obj):
-        return obj.profession or None
-
-    def get_whatsapp(self, obj):
-        if not obj.whatsapp_public or not obj.phone:
-            return None
-        digits = re.sub(r'\D', '', obj.phone)
-        if len(digits) in (10, 11):
-            return f'+55{digits}'
-        return None
-
-    def get_church(self, obj):
-        church = obj.church
-        logo = None
-        if church.logo and getattr(church.logo, 'url', None):
-            try:
-                logo = church.logo.url
-            except Exception:
-                logo = None
-        return {
-            'name': church.name,
-            'city': church.city,
-            'state': church.state,
-            'logo': logo,
         }
 
 

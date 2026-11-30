@@ -1,7 +1,10 @@
 """Views de autenticação, cadastro e moderação (app accounts)."""
+import json
+import logging
 import mimetypes
 import os
 import secrets
+import time
 import uuid
 
 from django.conf import settings
@@ -108,10 +111,8 @@ from .serializers import (
     PendingChurchSerializer,
     PendingCongregationSerializer,
     PublicChurchLinksSerializer,
-    PublicMemberCardSerializer,
     PublicMemberFormPrefillSerializer,
     PublicMemberFormSerializer,
-    PublicMemberProfileSerializer,
     PublicQrValidationSerializer,
     PublicSubmissionSerializer,
     RegisterSerializer,
@@ -132,8 +133,16 @@ from .serializers import (
     SundaySchoolSessionSerializer,
 )
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_DOC_EXTENSIONS = {'.pdf', '.png', '.jpg', '.jpeg', '.webp'}
 MAX_MEMBER_GEOCODES_PER_REQUEST = 12
+
+PUBLIC_QR_ROBOTS_HEADERS = {
+    'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+}
 
 
 def _geocode_force(value):
@@ -1264,25 +1273,6 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
                 return Response([])
             members = members.filter(pk=own.pk)
         return Response(DiscipleOptionSerializer(members, many=True).data)
-
-    @action(detail=True, methods=['get'], url_path='public-link')
-    def public_link(self, request, pk=None):
-        member = self.get_object()
-        member.ensure_public_hash()
-        member.save(update_fields=['public_hash', 'updated_at'])
-        return Response({
-            'id': member.id,
-            'public_url': f'{settings.FRONTEND_URL}/cartao/{member.public_hash}',
-        })
-
-    @action(detail=True, methods=['post'], url_path='public-link/regenerate')
-    def public_link_regenerate(self, request, pk=None):
-        member = self.get_object()
-        member.regenerate_public_hash()
-        return Response({
-            'id': member.id,
-            'public_url': f'{settings.FRONTEND_URL}/cartao/{member.public_hash}',
-        })
 
     @action(
         detail=True, methods=['post'], url_path='prepare-whatsapp',
@@ -2758,64 +2748,54 @@ class MemberLocationsGeocodeView(APIView):
 
 
 class PublicQrValidationView(APIView):
-    """Validação pública de QR codes (atualmente: membros)."""
+    """Validação pública mínima de QR codes (atualmente: membros).
+
+    Devolve somente nome parcial, situação, igreja emissora, número do
+    cartão e validade. Respostas 200 e 404 recebem os mesmos headers de
+    não indexação e não cache. Nenhum código, token ou dado pessoal vai
+    para os logs.
+    """
 
     authentication_classes = []
     permission_classes = [permissions.AllowAny]
+
+    def _response(self, data, status_code):
+        response = Response(data, status=status_code)
+        for header, value in PUBLIC_QR_ROBOTS_HEADERS.items():
+            response[header] = value
+        return response
 
     def get(self, request, code):
         context = request.query_params.get('context') or None
-        resolved = services.resolve_qr_code(code, context=context)
-        if resolved is None:
-            raise NotFound('QR code inválido.')
-        payload = {
-            'kind': resolved['kind'],
-            'code': resolved['code'],
-            'valid': True,
-            'context': resolved['context'],
-            'checked_at': timezone.now(),
-            'qr_url': resolved['url'],
-            'member': resolved['member'],
-        }
-        return Response(PublicQrValidationSerializer(payload).data)
-
-
-class PublicMemberCardView(APIView):
-    """Cartão público de um membro pelo hash (https://.../cartao/{hash})."""
-
-    authentication_classes = []
-    permission_classes = [permissions.AllowAny]
-
-    def get(self, request, hash):
+        started_at = time.monotonic()
+        result = 'error'
         try:
-            member = Member.objects.select_related('church').get(
-                public_hash=hash,
-                status=Member.Status.ACTIVE,
+            resolved = services.resolve_qr_code(code, context=context)
+            if resolved is None:
+                result = 'invalid'
+                return self._response(
+                    {'detail': 'QR code inválido.'},
+                    status.HTTP_404_NOT_FOUND,
+                )
+            result = 'valid'
+            payload = {'valid': True, 'member': resolved['member']}
+            return self._response(
+                PublicQrValidationSerializer(payload).data,
+                status.HTTP_200_OK,
             )
-        except Member.DoesNotExist:
-            raise NotFound('Cartão não encontrado.')
-        return Response(PublicMemberCardSerializer(member).data)
-
-
-class PublicMemberProfileView(APIView):
-    """Perfil público do membro (https://.../perfil/{hash})."""
-
-    authentication_classes = []
-    permission_classes = [permissions.AllowAny]
-
-    def get(self, request, hash):
-        member = (
-            Member.objects.select_related('church')
-            .filter(
-                public_hash=hash,
-                status=Member.Status.ACTIVE,
-                church__status='ACTIVE',
+        finally:
+            duration_ms = round((time.monotonic() - started_at) * 1000, 1)
+            logger.info(
+                'public_qr_validation %s',
+                json.dumps(
+                    {
+                        'event': 'public_qr_validation',
+                        'result': result,
+                        'duration_ms': duration_ms,
+                    },
+                    ensure_ascii=False,
+                ),
             )
-            .first()
-        )
-        if member is None:
-            raise NotFound('Perfil não encontrado.')
-        return Response(PublicMemberProfileSerializer(member).data)
 
 
 class PublicMemberFormView(APIView):
