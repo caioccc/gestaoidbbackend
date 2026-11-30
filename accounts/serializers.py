@@ -1684,8 +1684,6 @@ class PublicMemberFormSerializer(serializers.Serializer):
     church_city = serializers.CharField()
     church_state = serializers.CharField()
     church_phone = serializers.CharField()
-    card_config = PublicCardConfigSerializer()
-    church_contact = PublicChurchContactSerializer()
     member_name = serializers.CharField(read_only=True, default=None)
     card_number = serializers.CharField(read_only=True, default=None)
     qr_hash = serializers.CharField(read_only=True, allow_null=True, default=None)
