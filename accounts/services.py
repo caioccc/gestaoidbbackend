@@ -2585,3 +2585,203 @@ def geocode_church(church, force=False):
         })
         return result
     return result
+
+
+# Chaves permitidas em `AuditEvent.metadata`. Qualquer outra chave é
+# descartada para impedir PII acidental (data-model.md §2.4).
+AUDIT_METADATA_ALLOWED_KEYS = frozenset({
+    'source',
+    'reason_code',
+    'channel',
+    'count',
+})
+
+
+def _audit_metadata(metadata) -> dict:
+    """Filtra os metadados pelas chaves pré-aprovadas."""
+    if not isinstance(metadata, dict):
+        return {}
+    return {
+        key: value
+        for key, value in metadata.items()
+        if key in AUDIT_METADATA_ALLOWED_KEYS
+    }
+
+
+def _audit_ip_address(request):
+    if request is None:
+        return None
+    return request.META.get('REMOTE_ADDR') or None
+
+
+def _audit_user_agent(request) -> str:
+    if request is None:
+        return ''
+    return (request.META.get('HTTP_USER_AGENT') or '')[:255]
+
+
+def record_audit_event(
+    *,
+    action,
+    result,
+    actor=None,
+    church=None,
+    entity_type='NONE',
+    entity_id=None,
+    role_before='',
+    role_after='',
+    requested_role='',
+    method='',
+    route='',
+    status_code=None,
+    metadata=None,
+    request=None,
+):
+    """Registra um evento de auditoria sem nunca interromper a ação original.
+
+    A gravação é append-only. Falhas de auditoria são logadas e engolidas:
+    o usuário não pode perder a resposta por causa da trilha.
+    """
+    from core.logging import request_id_var, span_id_var, trace_id_var
+
+    from .models import AuditEvent
+
+    request_id = ''
+    trace_id = ''
+    span_id = ''
+    if request is not None:
+        request_id = getattr(request, 'request_id', '') or ''
+        trace_id = getattr(request, 'trace_id', '') or ''
+        span_id = getattr(request, 'span_id', '') or ''
+    request_id = request_id or request_id_var.get()
+    trace_id = trace_id or trace_id_var.get()
+    span_id = span_id or span_id_var.get()
+
+    actor_role = ''
+    if actor is not None:
+        actor_role = (
+            actor.get_role_for(church) if church is not None else None
+        ) or actor.active_role or ''
+
+    try:
+        return AuditEvent.objects.create(
+            actor=actor,
+            actor_ref=getattr(actor, 'pk', None),
+            actor_role=actor_role or '',
+            church=church,
+            church_ref=getattr(church, 'pk', None),
+            action=action,
+            result=result,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            role_before=role_before or '',
+            role_after=role_after or '',
+            requested_role=requested_role or '',
+            method=method or '',
+            route=route or '',
+            status_code=status_code,
+            metadata=_audit_metadata(metadata),
+            request_id=request_id[:64],
+            trace_id=trace_id[:32],
+            span_id=span_id[:16],
+            ip_address=_audit_ip_address(request),
+            user_agent=_audit_user_agent(request),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception('Falha ao registrar evento de auditoria.')
+        return None
+
+
+# Papéis que um Administrador(a) Técnico(a) não pode conceder nem gerenciar.
+PROTECTED_MEMBERSHIP_ROLES = frozenset({
+    'PASTOR',
+    'ADMIN_TECNICO',
+})
+
+
+def can_manage_church_users(actor, church) -> bool:
+    """Quem gerencia usuários da igreja: Admin geral, Pastor local e Admin Técnico."""
+    from .permissions import is_admin
+
+    if is_admin(actor):
+        return True
+    if actor is None or not actor.is_authenticated or church is None:
+        return False
+    role = actor.get_role_for(church)
+    return role in ('PASTOR', 'ADMIN_TECNICO')
+
+
+def assignable_roles(actor, church) -> list[str]:
+    """Papéis que o ator pode atribuir na igreja informada."""
+    from .models import ChurchMembership
+    from .permissions import is_admin
+
+    if is_admin(actor):
+        return list(ChurchMembership.Role.values)
+    if actor is None or not actor.is_authenticated or church is None:
+        return []
+    role = actor.get_role_for(church)
+    if role == ChurchMembership.Role.PASTOR:
+        return list(ChurchMembership.Role.values)
+    if role == ChurchMembership.Role.ADMIN_TECNICO:
+        return [
+            value
+            for value in ChurchMembership.Role.values
+            if value not in PROTECTED_MEMBERSHIP_ROLES
+        ]
+    return []
+
+
+def can_assign_role(actor, church, role) -> bool:
+    """Se o ator pode atribuir o papel solicitado na igreja."""
+    return role in assignable_roles(actor, church)
+
+
+def can_manage_membership(actor, membership) -> bool:
+    """Regras por alvo: Admin Técnico não gerencia pastor, par nem a si."""
+    from .permissions import is_admin
+
+    if membership is None or not can_manage_church_users(
+        actor, membership.church,
+    ):
+        return False
+    if is_admin(actor):
+        return True
+    role = actor.get_role_for(membership.church)
+    if role == 'PASTOR':
+        return True
+    if role != 'ADMIN_TECNICO':
+        return False
+    if membership.user_id == actor.id:
+        return False
+    return membership.role not in PROTECTED_MEMBERSHIP_ROLES
+
+
+def can_manage_user_account(actor, church, target_user) -> bool:
+    """Se o ator pode criar/alterar a conta alvo (inclui redefinir senha).
+
+    Admin Técnico não age sobre staff/superuser nem sobre quem tem vínculo
+    pastoral/técnico na igreja. Pastor local e Admin geral mantêm o
+    comportamento atual.
+    """
+    from .models import ChurchMembership
+    from .permissions import is_admin
+
+    if not can_manage_church_users(actor, church):
+        return False
+    if is_admin(actor):
+        return True
+    role = actor.get_role_for(church)
+    if role == 'PASTOR':
+        return True
+    if role != 'ADMIN_TECNICO':
+        return False
+    if target_user is None:
+        return True
+    if target_user.is_staff or target_user.is_superuser:
+        return False
+    return not ChurchMembership.objects.filter(
+        user=target_user,
+        church=church,
+        role__in=PROTECTED_MEMBERSHIP_ROLES,
+    ).exists()

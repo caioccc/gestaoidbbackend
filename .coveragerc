@@ -1,0 +1,30 @@
+[run]
+source =
+    accounts
+    core
+    finance
+    music
+    events
+    boletim
+branch = False
+omit =
+    */migrations/*
+    */tests.py
+    */test_*.py
+    */tests/*
+    # Artefatos não produtivos: seeds de demonstração, helpers de teste e
+    # entrypoints de deploy. Nenhum código de negócio é omitido.
+    accounts/management/commands/seed_demo_data.py
+    accounts/management/commands/seed_sede_central.py
+    accounts/factories.py
+    core/asgi.py
+    core/wsgi.py
+
+[report]
+fail_under = 80
+show_missing = True
+skip_covered = True
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    raise NotImplementedError

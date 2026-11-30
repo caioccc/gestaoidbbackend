@@ -27,3 +27,8 @@ local_settings.py
 .idea/
 .vscode/
 .DS_Store
+
+# Cobertura de testes
+.coverage
+.coverage.*
+htmlcov/

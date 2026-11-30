@@ -3,6 +3,7 @@ from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
 from .models import (
     AccountingCategory,
+    AuditEvent,
     CertificateTemplate,
     Church,
     EcclesiasticalCertificate,
@@ -14,6 +15,36 @@ from .models import (
     SundaySchoolSession,
     User,
 )
+
+
+@admin.register(AuditEvent)
+class AuditEventAdmin(admin.ModelAdmin):
+    """Consulta somente leitura da trilha de auditoria (append-only)."""
+
+    list_display = [
+        'created_at', 'action', 'result', 'actor_ref', 'actor_role',
+        'church_ref', 'method', 'route', 'status_code', 'request_id',
+    ]
+    list_filter = ['action', 'result', 'actor_role', 'method', 'created_at']
+    search_fields = ['request_id', 'trace_id', 'route']
+    date_hierarchy = 'created_at'
+    ordering = ['-created_at', '-id']
+    readonly_fields = [
+        'created_at', 'actor', 'actor_ref', 'actor_role', 'church',
+        'church_ref', 'action', 'result', 'entity_type', 'entity_id',
+        'role_before', 'role_after', 'requested_role', 'method', 'route',
+        'status_code', 'metadata', 'request_id', 'trace_id', 'span_id',
+        'ip_address', 'user_agent',
+    ]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(SundaySchoolClass)
