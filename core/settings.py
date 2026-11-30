@@ -392,10 +392,13 @@ AUDIT_DETAILED_USER_MANAGEMENT_ROUTES = frozenset({
 })
 
 # Rotas de infraestrutura que não representam ação de negócio.
+# A validação pública anônima de carteirinha é leitura sem mutação:
+# não gera evento de auditoria de negócio (constituição, Princípio III).
 AUDIT_GENERIC_SKIP_ROUTES = frozenset({
     'login',
     'token-refresh',
     'switch-church',
+    'public-qr-validation',
 })
 
 # Retenção mínima de 12 meses (constituição), configurável por ambiente.

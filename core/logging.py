@@ -27,6 +27,13 @@ _SECRET_PATTERN = re.compile(
     r'(?i)\b(password|senha|token|authorization|secret|api_key)'
     r'\s*[=:]\s*\S+'
 )
+# Códigos de QR e hashes públicos aparecem no caminho de rotas de
+# identidade. Eles são credenciais de acesso e não podem ir para logs.
+_PUBLIC_TOKEN_PATH_PATTERN = re.compile(
+    r'(/(?:api/accounts/public/qr|validar|cartao|perfil|formulario)/)'
+    r'[A-Za-z0-9_%\-]{4,128}(?=/|[\s?#]|$)',
+    re.IGNORECASE,
+)
 
 
 def redact_sensitive_data(value: str) -> str:
@@ -36,6 +43,7 @@ def redact_sensitive_data(value: str) -> str:
     value = _SECRET_PATTERN.sub(r'\1=***', value)
     value = _EMAIL_PATTERN.sub('***', value)
     value = _CPF_PATTERN.sub('***', value)
+    value = _PUBLIC_TOKEN_PATH_PATTERN.sub(r'\1***', value)
     return value
 
 

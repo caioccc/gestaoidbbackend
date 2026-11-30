@@ -200,11 +200,6 @@ urlpatterns = [
         name='secretary-actions',
     ),
     path(
-        'public/card/<str:hash>/',
-        viewsets.PublicMemberCardView.as_view(),
-        name='public-member-card',
-    ),
-    path(
         'public/qr/<str:code>/validate/',
         viewsets.PublicQrValidationView.as_view(),
         name='public-qr-validation',
@@ -213,11 +208,6 @@ urlpatterns = [
         'public/forms/<str:hash>/',
         viewsets.PublicMemberFormView.as_view(),
         name='public-member-form',
-    ),
-    path(
-        'public/profile/<str:hash>/',
-        viewsets.PublicMemberProfileView.as_view(),
-        name='public-member-profile',
     ),
     path(
         'members/form/public-link/',
