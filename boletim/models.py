@@ -51,7 +51,15 @@ class FolderCulto(models.Model):
     )
     cover_font = models.CharField(
         'Fonte', max_length=20, blank=True, default='',
-        help_text='Chave da família tipográfica (ex.: sans, serif, mono, condensed).',
+        help_text='Chave da fam��lia tipogrǭfica (ex.: sans, serif, mono, condensed).',
+    )
+    cover_show_time = models.BooleanField(
+        'Mostrar horário na capa', default=True,
+        help_text='Exibe o horário na capa (apenas folders mensais).',
+    )
+    cover_time = models.CharField(
+        'Horário da capa', max_length=5, blank=True, default='',
+        help_text='Horário exibido na capa (HH:MM). Vazio usa o primeiro culto.',
     )
     mensagem_pastoral = models.TextField('Mensagem pastoral (HTML)', blank=True)
     article_title = models.CharField(

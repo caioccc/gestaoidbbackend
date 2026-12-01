@@ -61,12 +61,14 @@ class BaseFolderTestCase(TestCase):
             'subtitle': 'Domingo, 11 de outubro',
             'cover_template': 1,
             'theme_color': '#0f766e',
+            'cover_show_time': True,
+            'cover_time': '',
             'mensagem_pastoral': '<p>Paz!</p>',
             'versiculo': 'Filipenses 4:13',
             'reference_start': '2026-10-05',
             'reference_end': '2026-10-11',
             'programacao': [{'time': '19:00', 'label': 'Louvor'}],
-            'anuncios': [{'title': 'Culto de Ação', 'text': 'Dia 18/10.', 'highlight': False}],
+            'anuncios': [{'title': 'Culto de A��ǜo', 'text': 'Dia 18/10.', 'highlight': False}],
             'aniversariantes': [{'name': 'Ana', 'day': 8, 'month': 10, 'age': 30}],
             'qr': {},
         }
@@ -169,6 +171,42 @@ class FolderCrudTests(BaseFolderTestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
         self.assertEqual(resp.data['versiculo'], '')
+
+    def test_cover_time_roundtrip_monthly(self):
+        pastor = self._user('pastor@teste.com', ChurchMembership.Role.PASTOR)
+        client = self._client(pastor)
+        resp = client.post(
+            reverse('folder-list'),
+            self._folder_payload(
+                tipo='MENSAL',
+                reference_start='2026-10-01',
+                reference_end='2026-10-31',
+                cover_show_time=True,
+                cover_time='19:30',
+            ),
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp.data['cover_show_time'])
+        self.assertEqual(resp.data['cover_time'], '19:30')
+        upd = client.patch(
+            reverse('folder-detail', args=[resp.data['id']]),
+            {'cover_show_time': False, 'cover_time': ''},
+            format='json',
+        )
+        self.assertEqual(upd.status_code, status.HTTP_200_OK)
+        self.assertFalse(upd.data['cover_show_time'])
+        self.assertEqual(upd.data['cover_time'], '')
+
+    def test_cover_time_invalid_rejected(self):
+        pastor = self._user('pastor@teste.com', ChurchMembership.Role.PASTOR)
+        resp = self._client(pastor).post(
+            reverse('folder-list'),
+            self._folder_payload(cover_time='25:99'),
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('cover_time', resp.data)
 
     def test_custom_theme_template_and_colors(self):
         pastor = self._user('pastor@teste.com', ChurchMembership.Role.PASTOR)

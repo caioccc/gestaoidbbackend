@@ -47,7 +47,7 @@ class FolderCultoSerializer(serializers.ModelSerializer):
             'id', 'church', 'tipo', 'tipo_display', 'title', 'subtitle',
             'service_type', 'service_type_display',
             'cover_template', 'cover_template_display', 'theme_color',
-            'background_color', 'cover_font',
+            'background_color', 'cover_font', 'cover_show_time', 'cover_time',
             'mensagem_pastoral', 'article_title', 'versiculo',
             'reference_start', 'reference_end',
             'programacao', 'anuncios', 'aniversariantes', 'qr', 'social',
@@ -71,8 +71,21 @@ class FolderCultoSerializer(serializers.ModelSerializer):
         end = attrs.get('reference_end') or getattr(self.instance, 'reference_end', None)
         if start and end and end < start:
             raise serializers.ValidationError({
-                'reference_end': 'O fim do período deve ser igual ou posterior ao início.',
+                'reference_end': 'O fim do per��odo deve ser igual ou posterior ao in��cio.',
             })
+
+        cover_time = attrs.get('cover_time')
+        if cover_time is not None:
+            value = str(cover_time).strip()
+            if value:
+                import re
+                if not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', value):
+                    raise serializers.ValidationError({
+                        'cover_time': 'Horário da capa inválido. Use HH:MM.',
+                    })
+                attrs['cover_time'] = value
+            else:
+                attrs['cover_time'] = ''
 
         request = self.context.get('request')
         church = request.user.church if request and request.user else None
