@@ -1029,7 +1029,9 @@ def compute_church_alerts(church, today=None, include_loans=False, visitor_scope
       - loan_return_today / loan_return_soon / loan_return_overdue: um por
         empréstimo aberto (somente quando `include_loans` é True);
       - visitor_sla_critical / visitor_unassigned: um por visitante em SLA
-        crítico ou sem responsável (somente quando `visitor_scope` é True).
+        crítico ou sem responsável (somente quando `visitor_scope` é True);
+      - card_link_blocked: um por link de carteirinha bloqueado, sem repetir
+        a cada tentativa; um link novo para o mesmo telefone resolve o alerta.
 
     `today` pode ser passado (date) para testes determinísticos.
     `visitor_scope` habilita os alertas de visitante: a secretaria precisa ver
@@ -1038,7 +1040,8 @@ def compute_church_alerts(church, today=None, include_loans=False, visitor_scope
     import datetime  # noqa: PLC0415
     from django.utils import timezone  # noqa: PLC0415
 
-    from .models import Loan, Member
+    from .card_links import mask_phone  # noqa: PLC0415
+    from .models import CardAccessLink, Loan, Member
 
     if today is None:
         today = timezone.localdate()
@@ -1088,6 +1091,31 @@ def compute_church_alerts(church, today=None, include_loans=False, visitor_scope
                 'type': 'card_validity_soon',
                 'date': expiry.isoformat(),
             })
+
+    # Um link bloqueado por tentativas gera um alerta simples. Um link novo
+    # para o mesmo telefone resolve o alerta anterior (o mais recente manda).
+    blocked_links = (
+        CardAccessLink.objects.filter(
+            church=church,
+            state=CardAccessLink.State.BLOCKED,
+        )
+        .select_related('anchor_member')
+        .order_by('-blocked_at', '-created_at')
+    )
+    for link in blocked_links:
+        if link.recipient_phone and CardAccessLink.objects.filter(
+            church=church,
+            recipient_phone=link.recipient_phone,
+        ).exclude(pk=link.pk).filter(created_at__gt=link.created_at).exists():
+            continue
+        alerts.append({
+            'type': 'card_link_blocked',
+            'link_id': link.id,
+            'member_id': link.anchor_member_id,
+            'member_name': link.anchor_member.name,
+            'recipient_phone_masked': mask_phone(link.recipient_phone or ''),
+            'date': (link.blocked_at or link.created_at).date().isoformat(),
+        })
 
     if visitor_scope and church is not None:
         alerts.extend(compute_visitor_alerts(church, today=today))
@@ -2641,6 +2669,12 @@ AUDIT_METADATA_ALLOWED_KEYS = frozenset({
     'reason_code',
     'channel',
     'count',
+    # Link de carteirinha: apenas sinais operacionais, sem token nem PII.
+    'link_type',
+    'scope_type',
+    'recipient_phone_masked',
+    'attempts',
+    'max_attempts',
 })
 
 

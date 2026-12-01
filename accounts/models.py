@@ -484,6 +484,9 @@ class Member(models.Model):
     card_physical_received = models.BooleanField(
         'Carteirinha física recebida', default=False,
     )
+    card_digital_sent = models.BooleanField(
+        'Carteirinha digital enviada', default=False,
+    )
     card_digital_received = models.BooleanField(
         'Carteirinha digital recebida', default=False,
     )
@@ -1963,14 +1966,182 @@ class MemberRelative(models.Model):
     )
     birth_date = models.DateField('Data de Nascimento', null=True, blank=True)
     phone = models.CharField('Telefone', max_length=20, blank=True)
+    is_guardian = models.BooleanField(
+        'Responsável legal',
+        default=False,
+        db_index=True,
+        help_text='Marca o parente como responsável autorizado pelo menor.',
+    )
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
 
     class Meta:
         verbose_name = 'Parente do Membro'
         verbose_name_plural = 'Parentes dos Membros'
         ordering = ['name']
-def __str__(self):
+        indexes = [
+            models.Index(
+                fields=['is_guardian', 'phone'],
+                name='acct_rel_guardian_phone_idx',
+            ),
+        ]
+
+    def __str__(self):
         return f'{self.name} ({self.get_kinship_display()}) - {self.member.name}'
+
+
+class CardAccessLink(models.Model):
+    """Link de entrega da carteirinha digital; guarda só o hash do token."""
+
+    class LinkType(models.TextChoices):
+        ADULT = 'ADULT', 'Adulto'
+        MINOR_DIRECT = 'MINOR_DIRECT', 'Menor direto'
+        GUARDIAN = 'GUARDIAN', 'Responsável'
+        LEGACY = 'LEGACY', 'Legado'
+
+    class State(models.TextChoices):
+        ACTIVE = 'ACTIVE', 'Ativo'
+        CONFIRMED = 'CONFIRMED', 'Confirmado'
+        CONSUMED = 'CONSUMED', 'Consumido'
+        EXPIRED = 'EXPIRED', 'Expirado'
+        BLOCKED = 'BLOCKED', 'Bloqueado'
+        REVOKED = 'REVOKED', 'Revogado'
+
+    ACTIVE_STATES = (State.ACTIVE, State.CONFIRMED)
+    TERMINAL_STATES = (
+        State.CONSUMED, State.EXPIRED, State.BLOCKED, State.REVOKED,
+    )
+
+    church = models.ForeignKey(
+        Church,
+        on_delete=models.CASCADE,
+        related_name='card_access_links',
+        verbose_name='Igreja',
+    )
+    anchor_member = models.ForeignKey(
+        Member,
+        on_delete=models.CASCADE,
+        related_name='card_access_links',
+        verbose_name='Membro âncora',
+    )
+    guardian_relative = models.ForeignKey(
+        MemberRelative,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='card_access_links',
+        verbose_name='Responsável',
+    )
+    link_type = models.CharField(
+        'Tipo do link', max_length=20, choices=LinkType.choices,
+    )
+    include_family = models.BooleanField(
+        'Incluir família',
+        default=False,
+        help_text='Somente para link de adulto: inclui cônjuge e dependentes.',
+    )
+    recipient_phone = models.CharField(
+        'Telefone do destinatário', max_length=20, null=True, blank=True,
+    )
+    token_hash = models.CharField('Hash do token', max_length=64, unique=True)
+    state = models.CharField(
+        'Estado', max_length=16, choices=State.choices,
+        default=State.ACTIVE, db_index=True,
+    )
+    expires_at = models.DateTimeField('Expira em')
+    attempts = models.PositiveSmallIntegerField('Tentativas', default=0)
+    max_attempts = models.PositiveSmallIntegerField(
+        'Máximo de tentativas', default=5,
+    )
+    created_by = models.ForeignKey(
+        'User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='card_access_links_created',
+        verbose_name='Criado por',
+    )
+    created_at = models.DateTimeField(
+        'Criado em', auto_now_add=True, db_index=True,
+    )
+    sent_at = models.DateTimeField('Enviado em', null=True, blank=True)
+    confirmed_at = models.DateTimeField('Confirmado em', null=True, blank=True)
+    blocked_at = models.DateTimeField('Bloqueado em', null=True, blank=True)
+    consumed_at = models.DateTimeField('Consumido em', null=True, blank=True)
+    revoked_at = models.DateTimeField('Revogado em', null=True, blank=True)
+    revoke_reason = models.CharField(
+        'Motivo da revogação', max_length=32, blank=True, default='',
+    )
+
+    class Meta:
+        verbose_name = 'Link de Acesso da Carteirinha'
+        verbose_name_plural = 'Links de Acesso da Carteirinha'
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['church', 'recipient_phone'],
+                condition=models.Q(
+                    recipient_phone__isnull=False,
+                    state__in=('ACTIVE', 'CONFIRMED'),
+                ),
+                name='unique_active_card_link_per_phone',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['church', 'state'],
+                name='card_link_church_state_idx',
+            ),
+            models.Index(
+                fields=['recipient_phone', 'state'],
+                name='card_link_phone_state_idx',
+            ),
+            models.Index(
+                fields=['expires_at'],
+                name='card_link_expires_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f'Link {self.pk} ({self.link_type}/{self.state})'
+
+
+class CardViewSession(models.Model):
+    """Sessão de visualização confirmada, presa ao navegador."""
+
+    class State(models.TextChoices):
+        ACTIVE = 'ACTIVE', 'Ativa'
+        EXPIRED = 'EXPIRED', 'Expirada'
+        REVOKED = 'REVOKED', 'Revogada'
+
+    link = models.OneToOneField(
+        CardAccessLink,
+        on_delete=models.CASCADE,
+        related_name='session',
+        verbose_name='Link',
+    )
+    token_hash = models.CharField('Hash da sessão', max_length=64, unique=True)
+    state = models.CharField(
+        'Estado', max_length=12, choices=State.choices,
+        default=State.ACTIVE,
+    )
+    expires_at = models.DateTimeField('Expira em', db_index=True)
+    created_at = models.DateTimeField('Criada em', auto_now_add=True)
+    last_seen_at = models.DateTimeField('Vista em', null=True, blank=True)
+    revoked_at = models.DateTimeField('Revogada em', null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Sessão de Visualização'
+        verbose_name_plural = 'Sessões de Visualização'
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(
+                fields=['state', 'expires_at'],
+                name='card_view_state_exp_idx',
+            ),
+        ]
+
+    def __str__(self):
+        return f'Sessão {self.pk} ({self.state})'
 
 
 class MemberTransfer(models.Model):
@@ -2587,6 +2758,17 @@ class AuditEvent(models.Model):
         USER_MANAGEMENT_DENIED = 'USER_MANAGEMENT_DENIED', 'Gestão negada'
         ACTION_PERFORMED = 'ACTION_PERFORMED', 'Ação realizada'
         SENSITIVE_READ = 'SENSITIVE_READ', 'Leitura sensível'
+        CARD_LINK_CREATED = 'CARD_LINK_CREATED', 'Link de carteirinha criado'
+        CARD_LINK_SENT = 'CARD_LINK_SENT', 'Link de carteirinha enviado'
+        CARD_LINK_ACCESSED = 'CARD_LINK_ACCESSED', 'Link de carteirinha acessado'
+        CARD_LINK_CONFIRMATION_FAILED = (
+            'CARD_LINK_CONFIRMATION_FAILED',
+            'Confirmação de link falhou',
+        )
+        CARD_LINK_CONFIRMED = 'CARD_LINK_CONFIRMED', 'Link de carteirinha confirmado'
+        CARD_LINK_BLOCKED = 'CARD_LINK_BLOCKED', 'Link de carteirinha bloqueado'
+        CARD_LINK_REVOKED = 'CARD_LINK_REVOKED', 'Link de carteirinha revogado'
+        CARD_LINK_EXPIRED = 'CARD_LINK_EXPIRED', 'Link de carteirinha expirado'
 
     class Result(models.TextChoices):
         SUCCESS = 'SUCCESS', 'Sucesso'
@@ -2597,6 +2779,7 @@ class AuditEvent(models.Model):
         USER = 'USER', 'Usuário'
         MEMBERSHIP = 'MEMBERSHIP', 'Vínculo'
         CHURCH = 'CHURCH', 'Igreja'
+        CARD_LINK = 'CARD_LINK', 'Link de carteirinha'
         NONE = 'NONE', 'Nenhum'
 
     created_at = models.DateTimeField(

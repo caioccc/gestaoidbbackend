@@ -4,7 +4,7 @@ Somente dados fictícios. Nunca use dados reais de fiéis em testes.
 """
 from django.contrib.auth import get_user_model
 
-from .models import Church, ChurchMembership
+from .models import Church, ChurchMembership, Member
 
 User = get_user_model()
 
@@ -44,6 +44,30 @@ def make_congregation(parent_church, name='Congregação Teste', **kwargs):
     }
     defaults.update(kwargs)
     return make_church(name=name, **defaults)
+
+
+def make_member(
+    church,
+    name='Membro Teste',
+    *,
+    birth_date=None,
+    phone='',
+    email='',
+    cpf='',
+    card_number=None,
+    **extra,
+):
+    """Cria um membro fictício da igreja informada."""
+    return Member.objects.create(
+        church=church,
+        name=name,
+        birth_date=birth_date,
+        phone=phone,
+        email=email,
+        cpf=cpf,
+        card_number=card_number,
+        **extra,
+    )
 
 
 def make_user(

@@ -1992,6 +1992,58 @@ class MinistryAreaAndMemberTests(BaseChurchTestCase):
         self.assertIn('Bia Souza', names)
         self.assertEqual(MemberRelative.objects.filter(member_id=member_id).count(), 3)
 
+    def test_member_relative_guardian_flag_can_be_set_and_cleared(self):
+        client = self._client(self._pastor())
+        created = client.post(
+            reverse('member-self-list'),
+            {
+                'name': 'Ana Clara Souza',
+                'birth_date': '2012-09-03',
+                'relatives': [
+                    {
+                        'name': 'Maria Souza',
+                        'kinship': 'MAE',
+                        'birth_date': '1985-04-12',
+                        'phone': '(83) 99999-0000',
+                        'is_guardian': True,
+                    },
+                ],
+            },
+            format='json',
+        )
+
+        self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        relative = created.data['relatives'][0]
+        self.assertTrue(relative['is_guardian'])
+
+        updated = client.put(
+            reverse('member-self-detail', args=[created.data['id']]),
+            {
+                'name': 'Ana Clara Souza',
+                'birth_date': '2012-09-03',
+                'relatives': [
+                    {
+                        'id': relative['id'],
+                        'name': 'Maria Souza',
+                        'kinship': 'MAE',
+                        'birth_date': '1985-04-12',
+                        'phone': '(83) 99999-0000',
+                        'is_guardian': False,
+                    },
+                ],
+            },
+            format='json',
+        )
+
+        self.assertEqual(updated.status_code, status.HTTP_200_OK)
+        self.assertFalse(updated.data['relatives'][0]['is_guardian'])
+        self.assertFalse(
+            MemberRelative.objects.get(
+                member_id=created.data['id'],
+                name='Maria Souza',
+            ).is_guardian
+        )
+
     def test_member_card_number_sequential_per_church(self):
         client = self._client(self._pastor())
         r1 = client.post(reverse('member-self-list'), {'name': 'Ana'}, format='json')
