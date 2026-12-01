@@ -815,7 +815,7 @@ class LoanSerializer(serializers.ModelSerializer):
 class MemberRelativeSerializer(serializers.ModelSerializer):
     class Meta:
         model = MemberRelative
-        fields = ['id', 'name', 'kinship', 'birth_date', 'phone']
+        fields = ['id', 'name', 'kinship', 'birth_date', 'phone', 'is_guardian']
         read_only_fields = ['id']
 
     def validate_name(self, value):
@@ -838,6 +838,7 @@ class MemberSerializer(serializers.ModelSerializer):
         source='get_education_level_display', read_only=True,
     )
     card_number = serializers.CharField(read_only=True)
+    card_link_blocked = serializers.SerializerMethodField()
     photo = MemberPhotoField(required=False, allow_null=True)
     ministry_areas = serializers.PrimaryKeyRelatedField(
         queryset=MinistryArea.objects.all(),
@@ -875,7 +876,8 @@ class MemberSerializer(serializers.ModelSerializer):
             'profession', 'education_level', 'education_level_display',
             'marital_status', 'marital_status_display', 'marriage_date',
             'father_name', 'mother_name', 'card_number',
-            'card_physical_received', 'card_digital_received',
+            'card_physical_received', 'card_digital_sent', 'card_digital_received',
+            'card_link_blocked',
             'church_entry', 'church_entry_display', 'church_entry_other',
             'ministry_areas', 'ministry_areas_display', 'photo',
             'relatives',
@@ -900,6 +902,14 @@ class MemberSerializer(serializers.ModelSerializer):
             'stage_entered_at', 'sla_state', 'sla_days_waiting',
             'geocode_status', 'geocoded_at',
         ]
+
+    def get_card_link_blocked(self, obj):
+        annotated = getattr(obj, 'card_link_blocked', None)
+        if annotated is not None:
+            return annotated
+        from . import card_links
+
+        return card_links.member_has_blocked_card_link(obj)
 
     def get_analysis(self, obj):
         index = self.context.get('member_analysis_index')
@@ -1113,7 +1123,7 @@ class MemberSerializer(serializers.ModelSerializer):
                 rel = MemberRelative.objects.filter(pk=rel_id, member=instance).first()
                 if rel is None:
                     continue
-                for field in ('name', 'kinship', 'birth_date', 'phone'):
+                for field in ('name', 'kinship', 'birth_date', 'phone', 'is_guardian'):
                     if field in data:
                         setattr(rel, field, data[field])
                 rel.save()
@@ -1870,6 +1880,14 @@ class MemberSubmissionSerializer(serializers.ModelSerializer):
             'created_at', 'updated_at', 'reviewed_at', 'analysis',
         ]
         read_only_fields = fields
+
+    def get_card_link_blocked(self, obj):
+        annotated = getattr(obj, 'card_link_blocked', None)
+        if annotated is not None:
+            return annotated
+        from . import card_links
+
+        return card_links.member_has_blocked_card_link(obj)
 
     def get_analysis(self, obj):
         index = self.context.get('member_analysis_index')

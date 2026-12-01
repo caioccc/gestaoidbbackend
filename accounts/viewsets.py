@@ -6,17 +6,22 @@ import os
 import secrets
 import time
 import uuid
+from urllib.parse import urlsplit
 
 from django.conf import settings
+from django.core import signing
+from django.core.cache import cache
 from django.db import transaction
 from django.db.models import (
     Case,
     Count,
     DateField,
     DateTimeField,
+    Exists,
     F,
     IntegerField,
     Max,
+    OuterRef,
     Prefetch,
     Q,
     Value,
@@ -30,7 +35,12 @@ from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.text import slugify
 from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import (
+    NotFound,
+    PermissionDenied,
+    Throttled,
+    ValidationError,
+)
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
@@ -40,10 +50,12 @@ from rest_framework_simplejwt.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from . import services
+from . import card_links, services
 from .models import (
     AccountingCategory,
     AuditEvent,
+    CardAccessLink,
+    CardViewSession,
     CertificateTemplate,
     Church,
     ChurchMembership,
@@ -1082,6 +1094,28 @@ class OptionalPaginationMixin:
         return super().list(request, *args, **kwargs)
 
 
+def _annotate_blocked_card_link(queryset):
+    """Anota se o membro tem link bloqueado ainda sem substituto.
+
+    Espelha a regra de `services.compute_church_alerts`: um link novo para o
+    mesmo telefone resolve o alerta e deixa de marcar o membro.
+    """
+    newer = CardAccessLink.objects.filter(
+        church_id=OuterRef('church_id'),
+        recipient_phone=OuterRef('recipient_phone'),
+        created_at__gt=OuterRef('created_at'),
+    )
+    blocked = (
+        CardAccessLink.objects.filter(
+            anchor_member_id=OuterRef('pk'),
+            state=CardAccessLink.State.BLOCKED,
+        )
+        .annotate(has_newer=Exists(newer))
+        .filter(Q(recipient_phone__isnull=True) | Q(has_newer=False))
+    )
+    return queryset.annotate(card_link_blocked=Exists(blocked))
+
+
 class MemberSelfViewSet(viewsets.ModelViewSet):
     """CRUD de membros da igreja ativa (Secretaria/Pastor/Admin). Sem dados
     financeiros.
@@ -1141,6 +1175,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
             .prefetch_related('relatives', 'ministry_areas')
             .order_by('name')
         )
+        qs = _annotate_blocked_card_link(qs)
         if not can_view_all_members(user, church):
             own = resolve_own_member(user)
             if own is None:
@@ -1197,6 +1232,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
             .prefetch_related('ministry_areas', 'relatives')
             .order_by('name')
         )
+        qs = _annotate_blocked_card_link(qs)
         if not can_view_all_members(user, church):
             # Membro comum: somente os visitantes sob sua responsabilidade.
             own = resolve_own_member(user)
@@ -2194,6 +2230,449 @@ class ChurchMembersViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(church=self._church())
+
+
+def _card_link_staff_church(request, church_pk=None):
+    """Igreja do staff para o link; a rota aninhada exige gestão da igreja."""
+    if church_pk is None:
+        church = request.user.church
+        if church is None:
+            raise NotFound('Igreja ativa não encontrada.')
+        return church
+    church = get_object_or_404(Church, pk=church_pk)
+    if not can_manage_church(request.user, church):
+        raise NotFound('Igreja não encontrada.')
+    return church
+
+
+def _card_link_staff_member(request, pk, church_pk=None):
+    church = _card_link_staff_church(request, church_pk)
+    return get_object_or_404(
+        Member,
+        pk=pk,
+        church=church,
+        is_sentinel=False,
+    )
+
+
+def _card_link_staff_link(request, pk):
+    link = get_object_or_404(
+        CardAccessLink.objects.select_related(
+            'church', 'anchor_member', 'guardian_relative', 'session',
+        ),
+        pk=pk,
+    )
+    if not can_manage_church(request.user, link.church):
+        raise NotFound('Link não encontrado.')
+    return link
+
+
+class MemberCardLinkOptionsView(APIView):
+    """Opções de compartilhamento da carteirinha (somente staff autorizado)."""
+
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+
+    def get(self, request, pk, church_pk=None):
+        member = _card_link_staff_member(request, pk, church_pk)
+        return Response(card_links.build_staff_options(member))
+
+
+class MemberCardLinkCreateView(APIView):
+    """Gera o link e a mensagem de WhatsApp; devolve o token apenas aqui."""
+
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+
+    def post(self, request, pk, church_pk=None):
+        member = _card_link_staff_member(request, pk, church_pk)
+        guardian_relative = None
+        guardian_id = request.data.get('guardian_relative_id')
+        if guardian_id:
+            guardian_relative = MemberRelative.objects.filter(
+                pk=guardian_id,
+                member=member,
+            ).first()
+        try:
+            payload = card_links.create_staff_link(
+                member=member,
+                link_type=request.data.get('link_type'),
+                recipient_phone=request.data.get('recipient_phone') or '',
+                guardian_relative=guardian_relative,
+                created_by=request.user,
+                include_family=bool(request.data.get('include_family')),
+                acknowledge_missing_guardian=bool(
+                    request.data.get('acknowledge_missing_guardian')
+                ),
+            )
+        except card_links.CardLinkError as exc:
+            return Response(
+                {
+                    'detail': 'Não foi possível gerar o link.',
+                    'pendencies': exc.pendencies(),
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(payload, status=status.HTTP_201_CREATED)
+
+
+class CardLinkMarkSentView(APIView):
+    """Marca o envio manual (idempotente); não afirma entrega pelo WhatsApp."""
+
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+
+    def post(self, request, pk):
+        link = _card_link_staff_link(request, pk)
+        already_sent = link.sent_at is not None
+        card_links.mark_sent(link)
+        if not already_sent:
+            card_links.record_card_link_event(
+                link,
+                AuditEvent.Action.CARD_LINK_SENT,
+                request=request,
+                metadata={'scope_type': link.link_type},
+            )
+        return Response({
+            'id': link.id,
+            'sent_at': link.sent_at.isoformat() if link.sent_at else None,
+        })
+
+
+class CardLinkRevokeView(APIView):
+    """Revoga o link e a sessão; a próxima abertura mostra a página genérica."""
+
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+
+    def post(self, request, pk):
+        link = _card_link_staff_link(request, pk)
+        was_revoked = link.state == CardAccessLink.State.REVOKED
+        card_links.revoke_link(link, reason='ADMIN')
+        if not was_revoked:
+            card_links.record_card_link_event(
+                link,
+                AuditEvent.Action.CARD_LINK_REVOKED,
+                request=request,
+                metadata={
+                    'scope_type': link.link_type,
+                    'reason_code': 'ADMIN',
+                },
+            )
+        return Response({
+            'id': link.id,
+            'state': link.state,
+            'revoked_at': link.revoked_at.isoformat() if link.revoked_at else None,
+        })
+
+
+CARD_LINK_COOKIE = 'idb_card_link'
+CARD_SESSION_COOKIE = 'idb_card_session'
+CARD_LINK_COOKIE_SALT = 'accounts.card-link'
+CARD_LINK_GENERIC_DETAIL = 'Link inválido.'
+
+
+class PublicCardLinkView(APIView):
+    """Base dos endpoints públicos: sem auth, headers fechados e erro genérico."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+
+    def throttled(self, request, wait):
+        raise Throttled(detail=CARD_LINK_GENERIC_DETAIL)
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response['Cache-Control'] = 'no-store'
+        response['Referrer-Policy'] = 'no-referrer'
+        response['X-Robots-Tag'] = 'noindex, nofollow, noarchive, nosnippet'
+        return response
+
+    def generic(self, status_code=status.HTTP_404_NOT_FOUND):
+        return Response(
+            {'detail': CARD_LINK_GENERIC_DETAIL},
+            status=status_code,
+        )
+
+    def _origin_allowed(self, request):
+        origin = request.META.get('HTTP_ORIGIN')
+        if not origin:
+            referer = request.META.get('HTTP_REFERER')
+            if referer:
+                parsed = urlsplit(referer)
+                origin = f'{parsed.scheme}://{parsed.netloc}'
+        if not origin:
+            return True
+        allowed = {settings.FRONTEND_URL.rstrip('/')}
+        allowed.update(
+            str(value).rstrip('/')
+            for value in getattr(settings, 'CORS_ALLOWED_ORIGINS', [])
+        )
+        return origin.rstrip('/') in allowed
+
+    def _set_cookie(self, response, name, value, max_age):
+        response.set_cookie(
+            name,
+            value,
+            max_age=max_age,
+            httponly=True,
+            secure=not settings.DEBUG,
+            samesite='Lax',
+            path='/',
+        )
+        return response
+
+    def _clear_cookie(self, response, name):
+        response.delete_cookie(
+            name,
+            path='/',
+            samesite='Lax',
+        )
+        return response
+
+    def _pre_link(self, request):
+        raw = request.COOKIES.get(CARD_LINK_COOKIE)
+        if not raw:
+            return None
+        try:
+            data = signing.loads(
+                raw,
+                salt=CARD_LINK_COOKIE_SALT,
+                max_age=int(getattr(settings, 'CARD_LINK_TTL_DAYS', 7)) * 86400,
+            )
+        except signing.BadSignature:
+            return None
+        link_id = data.get('link_id') if isinstance(data, dict) else None
+        if not link_id:
+            return None
+        return CardAccessLink.objects.select_related(
+            'church', 'anchor_member', 'guardian_relative', 'session',
+        ).filter(pk=link_id).first()
+
+    def _session_from_cookie(self, request):
+        raw = request.COOKIES.get(CARD_SESSION_COOKIE)
+        if not raw:
+            return None
+        return CardViewSession.objects.select_related(
+            'link__church',
+            'link__anchor_member',
+            'link__guardian_relative',
+        ).filter(token_hash=card_links.hash_token(raw)).first()
+
+    def _revoke_public_link(self, link, reason, request):
+        card_links.revoke_link(link, reason=reason)
+        card_links.record_card_link_event(
+            link,
+            AuditEvent.Action.CARD_LINK_REVOKED,
+            result=AuditEvent.Result.DENIED,
+            request=request,
+            metadata={
+                'scope_type': link.link_type,
+                'reason_code': reason,
+            },
+        )
+
+    def _link_rate_limited(self, link, bucket, limit=30):
+        """Rate limit adicional por link/telefone, além do limite por IP."""
+        key = f'card_link_rate:{bucket}:{link.id}'
+        try:
+            count = cache.incr(key)
+        except ValueError:
+            cache.add(key, 1, timeout=60)
+            count = 1
+        return count > limit
+
+    def _log_public(self, event, result, started):
+        card_links.log_card_link_event(
+            event,
+            result,
+            (time.monotonic() - started) * 1000,
+        )
+
+
+class PublicCardLinkExchangeView(PublicCardLinkView):
+    """Troca o token (corpo) pelo cookie de pré-confirmação, sem PII."""
+
+    throttle_scope = 'card_link_exchange'
+
+    def post(self, request):
+        started = time.monotonic()
+        if not self._origin_allowed(request):
+            return self.generic(status.HTTP_403_FORBIDDEN)
+        link = card_links.get_link_by_token(request.data.get('token'))
+        if link is None:
+            return self.generic()
+        if card_links.expire_link_if_needed(link):
+            card_links.record_card_link_event(
+                link,
+                AuditEvent.Action.CARD_LINK_EXPIRED,
+                request=request,
+                metadata={
+                    'scope_type': link.link_type,
+                    'reason_code': 'LINK_TTL',
+                },
+            )
+            return self.generic()
+        if link.state != CardAccessLink.State.ACTIVE:
+            return self.generic()
+        if self._link_rate_limited(link, 'exchange', 30):
+            return self.generic()
+        # O escopo vazio/inválido revoga o link antes de qualquer confirmação.
+        if card_links.card_expired(link.church):
+            self._revoke_public_link(link, 'CARD_INVALID', request)
+            return self.generic()
+        scope = card_links.scope_for_link(link)
+        if not scope.entries:
+            self._revoke_public_link(link, 'CHURCH_INVALID', request)
+            return self.generic()
+        card_links.record_card_link_event(
+            link,
+            AuditEvent.Action.CARD_LINK_ACCESSED,
+            request=request,
+            metadata={'scope_type': link.link_type},
+        )
+        response = Response({
+            'state': 'CONFIRMATION_REQUIRED',
+            'expires_at': link.expires_at.isoformat(),
+        })
+        self._log_public('exchange', 'success', started)
+        signed = signing.dumps({'link_id': link.id}, salt=CARD_LINK_COOKIE_SALT)
+        return self._set_cookie(
+            response,
+            CARD_LINK_COOKIE,
+            signed,
+            max_age=int(getattr(settings, 'CARD_LINK_TTL_DAYS', 7)) * 86400,
+        )
+
+
+class PublicCardLinkConfirmView(PublicCardLinkView):
+    """Confirma a data de nascimento do titular e cria a sessão de 24h."""
+
+    throttle_scope = 'card_link_confirm'
+
+    def post(self, request):
+        started = time.monotonic()
+        if not self._origin_allowed(request):
+            return self.generic(status.HTTP_403_FORBIDDEN)
+        link = self._pre_link(request)
+        if link is None:
+            return self.generic()
+        if card_links.expire_link_if_needed(link):
+            card_links.record_card_link_event(
+                link,
+                AuditEvent.Action.CARD_LINK_EXPIRED,
+                request=request,
+                metadata={'scope_type': link.link_type, 'reason_code': 'LINK_TTL'},
+            )
+            response = self.generic()
+            self._clear_cookie(response, CARD_LINK_COOKIE)
+            return response
+        if link.state != CardAccessLink.State.ACTIVE:
+            response = self.generic()
+            self._clear_cookie(response, CARD_LINK_COOKIE)
+            return response
+        if self._link_rate_limited(link, 'confirm', 10):
+            return self.generic()
+        birth_date = parse_date(str(request.data.get('birth_date') or ''))
+        session_token, payload, error = card_links.confirm_link(
+            link,
+            birth_date,
+            request=request,
+        )
+        if error == 'INVALID':
+            response = self.generic()
+            self._clear_cookie(response, CARD_LINK_COOKIE)
+            return response
+        if error == 'WRONG':
+            self._log_public('confirm', 'wrong', started)
+            return Response(
+                {'detail': 'Os dados não conferem. Tente de novo.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        response = Response(payload)
+        self._set_cookie(
+            response,
+            CARD_SESSION_COOKIE,
+            session_token,
+            max_age=int(getattr(settings, 'CARD_LINK_SESSION_HOURS', 24)) * 3600,
+        )
+        self._clear_cookie(response, CARD_LINK_COOKIE)
+        self._log_public('confirm', 'success', started)
+        return response
+
+
+class PublicCardLinkSessionView(PublicCardLinkView):
+    """Reabre a sessão confirmada; o escopo é recalculado em cada acesso."""
+
+    throttle_scope = 'card_link_session'
+
+    def get(self, request):
+        started = time.monotonic()
+        session = self._session_from_cookie(request)
+        if session is None:
+            return self.generic()
+        now = timezone.now()
+        if session.state != CardViewSession.State.ACTIVE:
+            response = self.generic()
+            self._clear_cookie(response, CARD_SESSION_COOKIE)
+            return response
+        if session.expires_at <= now:
+            card_links.consume_session(session, request=request)
+            response = self.generic()
+            self._clear_cookie(response, CARD_SESSION_COOKIE)
+            return response
+        link = session.link
+        if self._link_rate_limited(link, 'session', 60):
+            return self.generic()
+        if link.state != CardAccessLink.State.CONFIRMED:
+            session.state = CardViewSession.State.REVOKED
+            session.revoked_at = now
+            session.save(update_fields=['state', 'revoked_at'])
+            response = self.generic()
+            self._clear_cookie(response, CARD_SESSION_COOKIE)
+            return response
+        if card_links.card_expired(link.church):
+            self._revoke_public_link(link, 'CARD_INVALID', request)
+            response = self.generic()
+            self._clear_cookie(response, CARD_SESSION_COOKIE)
+            return response
+        scope = card_links.scope_for_link(link)
+        if not scope.entries:
+            self._revoke_public_link(link, 'CHURCH_INVALID', request)
+            response = self.generic()
+            self._clear_cookie(response, CARD_SESSION_COOKIE)
+            return response
+        session.last_seen_at = now
+        session.save(update_fields=['last_seen_at'])
+        payload = card_links.build_card_payload(link, session)
+        if payload is None:
+            self._revoke_public_link(link, 'CHURCH_INVALID', request)
+            response = self.generic()
+            self._clear_cookie(response, CARD_SESSION_COOKIE)
+            return response
+        self._log_public('session', 'success', started)
+        return Response(payload)
+
+
+class PublicCardLinkCloseView(PublicCardLinkView):
+    """Encerra a sessão e consome o link; opcional, não é o caminho principal."""
+
+    throttle_scope = 'card_link_session'
+
+    def post(self, request):
+        started = time.monotonic()
+        if not self._origin_allowed(request):
+            return self.generic(status.HTTP_403_FORBIDDEN)
+        session = self._session_from_cookie(request)
+        if session is None:
+            return self.generic()
+        if session.state == CardViewSession.State.ACTIVE:
+            card_links.consume_session(
+                session,
+                reason='CLOSED',
+                request=request,
+            )
+        response = Response({'ok': True})
+        self._clear_cookie(response, CARD_SESSION_COOKIE)
+        self._log_public('close', 'success', started)
+        return response
 
 
 class ChurchMinistryAreasViewSet(viewsets.ModelViewSet):
@@ -3313,6 +3792,15 @@ class AlertsView(APIView):
             visitor_scope=True,
         )
         alerts = self._scope_visitor_alerts(alerts, request, sees_all_visitors)
+        sees_card_links = (
+            request.user.is_staff
+            or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
+        )
+        if not sees_card_links:
+            alerts = [
+                alert for alert in alerts
+                if alert.get('type') != 'card_link_blocked'
+            ]
         return Response({
             'alerts': alerts,
             'generated_at': timezone.now().isoformat(),
