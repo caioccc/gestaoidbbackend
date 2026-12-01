@@ -4235,6 +4235,16 @@ class PublicMemberFormAndQrTests(BaseChurchTestCase):
         self.assertEqual(resp.data['type'], 'member')
         self.assertEqual(resp.data['member_name'], 'Maria da Silva')
         self.assertEqual(resp.data['church_name'], self.sede.name)
+        self.assertEqual(resp.data['qr_hash'], self.member.qr_hash)
+        self.assertEqual(
+            resp.data['card_config']['card_primary_color'],
+            self.sede.card_primary_color,
+        )
+        self.assertEqual(
+            resp.data['church_contact']['phone'],
+            self.sede.phone,
+        )
+        self.assertIsNone(resp.data['prefill'])
 
     def test_public_form_get_candidate_type(self):
         church_hash = self.sede.ensure_member_form_hash()
@@ -4243,6 +4253,11 @@ class PublicMemberFormAndQrTests(BaseChurchTestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data['type'], 'candidate')
         self.assertIsNone(resp.data['member_name'])
+        self.assertIsNone(resp.data['qr_hash'])
+        self.assertEqual(
+            resp.data['card_config']['card_theme'],
+            self.sede.card_theme,
+        )
 
     def test_public_submission_member_creates_pending(self):
         resp = self._submit(self.card_hash)

@@ -2916,10 +2916,28 @@ class PublicMemberFormView(APIView):
             'church_city': church.city,
             'church_state': church.state,
             'church_phone': church.phone,
+            'card_config': {
+                'card_primary_color': church.card_primary_color,
+                'card_secondary_color': church.card_secondary_color,
+                'card_valid_until': church.card_valid_until,
+                'card_front_phrase': church.card_front_phrase,
+                'card_back_phrase': church.card_back_phrase,
+                'card_theme': church.card_theme,
+            },
+            'church_contact': {
+                'pastor_name': church.pastor_name,
+                'phone': church.phone,
+                'street': church.street,
+                'number': church.number,
+                'neighborhood': church.neighborhood,
+                'city': church.city,
+                'state': church.state,
+            },
         }
         if resolved['member'] is not None:
             meta['member_name'] = resolved['member'].name
             meta['card_number'] = resolved['member'].card_number or ''
+            meta['qr_hash'] = resolved['member'].qr_hash or None
             if resolved['mode'] == 'completion':
                 meta['prefill'] = PublicMemberFormPrefillSerializer(
                     resolved['member'],
