@@ -37,6 +37,26 @@ urlpatterns = [
         name='search-parent-churches',
     ),
     path(
+        'public/card-links/exchange/',
+        viewsets.PublicCardLinkExchangeView.as_view(),
+        name='public-card-link-exchange',
+    ),
+    path(
+        'public/card-links/confirm/',
+        viewsets.PublicCardLinkConfirmView.as_view(),
+        name='public-card-link-confirm',
+    ),
+    path(
+        'public/card-links/session/',
+        viewsets.PublicCardLinkSessionView.as_view(),
+        name='public-card-link-session',
+    ),
+    path(
+        'public/card-links/close/',
+        viewsets.PublicCardLinkCloseView.as_view(),
+        name='public-card-link-close',
+    ),
+    path(
         'churches/<int:church_pk>/users/',
         viewsets.ChurchUsersView.as_view(),
         name='church-users',
@@ -59,6 +79,36 @@ urlpatterns = [
             {'get': 'retrieve', 'put': 'update', 'patch': 'partial_update', 'delete': 'destroy'}
         ),
         name='church-members-detail',
+    ),
+    path(
+        'churches/<int:church_pk>/members/<int:pk>/card-link/options/',
+        viewsets.MemberCardLinkOptionsView.as_view(),
+        name='church-member-card-link-options',
+    ),
+    path(
+        'churches/<int:church_pk>/members/<int:pk>/card-link/',
+        viewsets.MemberCardLinkCreateView.as_view(),
+        name='church-member-card-link-create',
+    ),
+    path(
+        'members/<int:pk>/card-link/options/',
+        viewsets.MemberCardLinkOptionsView.as_view(),
+        name='member-card-link-options',
+    ),
+    path(
+        'members/<int:pk>/card-link/',
+        viewsets.MemberCardLinkCreateView.as_view(),
+        name='member-card-link-create',
+    ),
+    path(
+        'card-links/<int:pk>/mark-sent/',
+        viewsets.CardLinkMarkSentView.as_view(),
+        name='member-card-link-send',
+    ),
+    path(
+        'card-links/<int:pk>/revoke/',
+        viewsets.CardLinkRevokeView.as_view(),
+        name='member-card-link-revoke',
     ),
     path(
         'churches/<int:church_pk>/ministry-areas/',

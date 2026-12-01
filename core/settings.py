@@ -243,6 +243,9 @@ REST_FRAMEWORK = {
         'public_visitor': '10/min',
         'public_event_checkin': '30/min',
         'public_event_registration': '30/min',
+        'card_link_exchange': '30/min',
+        'card_link_confirm': '10/min',
+        'card_link_session': '60/min',
     },
 }
 
@@ -339,6 +342,8 @@ AUDIT_SENSITIVE_READ_URL_NAMES = frozenset({
     'member-locations',
     'birthday-members',
     'member-submissions',
+    'member-card-link-options',
+    'church-member-card-link-options',
     # Finanças (igreja ativa)
     'entry-list',
     'entry-retrieve',
@@ -399,10 +404,21 @@ AUDIT_GENERIC_SKIP_ROUTES = frozenset({
     'token-refresh',
     'switch-church',
     'public-qr-validation',
+    'member-card-link-create',
+    'church-member-card-link-create',
+    'member-card-link-send',
+    'member-card-link-revoke',
+    'public-card-link-exchange',
+    'public-card-link-confirm',
+    'public-card-link-session',
+    'public-card-link-close',
 })
 
 # Retenção mínima de 12 meses (constituição), configurável por ambiente.
 AUDIT_RETENTION_DAYS = int(os.environ.get('AUDIT_RETENTION_DAYS', '365'))
+CARD_LINK_RETENTION_DAYS = int(os.environ.get('CARD_LINK_RETENTION_DAYS', '90'))
+CARD_LINK_TTL_DAYS = int(os.environ.get('CARD_LINK_TTL_DAYS', '7'))
+CARD_LINK_SESSION_HOURS = int(os.environ.get('CARD_LINK_SESSION_HOURS', '24'))
 
 EMAIL_BACKEND = os.environ.get(
     'EMAIL_BACKEND', 'django.core.mail.backends.smtp.EmailBackend'
