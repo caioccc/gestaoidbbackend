@@ -116,6 +116,20 @@ class CardLinkLifecycleTests(TestCase):
         data = treasurer.get(reverse('alerts')).json()['alerts']
         self.assertFalse(any(a['type'] == 'card_link_blocked' for a in data))
 
+    def test_blocked_link_alert_is_visible_to_admin_tecnico(self):
+        self._blocked_link()
+        admin = make_user_with_membership(
+            'admin.tecnico@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.ADMIN_TECNICO,
+        )
+        client = APIClient()
+        client.force_authenticate(user=admin)
+
+        data = client.get(reverse('alerts')).json()['alerts']
+
+        self.assertTrue(any(a['type'] == 'card_link_blocked' for a in data))
+
     def test_new_link_for_same_phone_clears_blocked_alert(self):
         blocked = self._blocked_link()
         card_links.create_access_link(
