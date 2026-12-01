@@ -8716,9 +8716,9 @@ class MemberRegistrationAnalysisTests(BaseChurchTestCase):
         self.assertIn('rg_duplicate', codes)
         self.assertIn('phone_duplicate', codes)
         self.assertIn('missing_fields', codes)
-        self.assertIn('father_not_registered', codes)
-        self.assertIn('mother_not_registered', codes)
-        self.assertIn('relative_not_registered', codes)
+        self.assertNotIn('father_not_registered', codes)
+        self.assertNotIn('mother_not_registered', codes)
+        self.assertNotIn('relative_not_registered', codes)
         self.assertNotIn('phone_missing', codes)
 
     def test_missing_fields_issue_does_not_include_complement(self):
@@ -8763,6 +8763,37 @@ class MemberRegistrationAnalysisTests(BaseChurchTestCase):
             if issue['code'] == 'missing_fields'
         )
         self.assertIn('marriage_date', issue['fields'])
+
+    def _missing_fields(self):
+        resp = self._client(self.pastor).get(
+            reverse('member-self-detail', args=[self.member.pk])
+        )
+        issue = next(
+            (i for i in resp.data['analysis']['issues']
+             if i['code'] == 'missing_fields'),
+            None,
+        )
+        return issue['fields'] if issue else []
+
+    def test_missing_fields_ignores_email_profession_education(self):
+        fields = self._missing_fields()
+        for ignored in ('email', 'profession', 'education_level'):
+            self.assertNotIn(ignored, fields)
+
+    def test_missing_fields_baptism_date_depends_on_church_entry(self):
+        for entry, expected in (
+            (Member.ChurchEntry.BATISMO, True),
+            (Member.ChurchEntry.TRANSFERENCIA, True),
+            (Member.ChurchEntry.ACLAMACAO, False),
+            (Member.ChurchEntry.RECONCILIACAO, False),
+            (Member.ChurchEntry.OUTRO, False),
+            ('', False),
+        ):
+            with self.subTest(church_entry=entry):
+                self.member.church_entry = entry
+                self.member.baptism_date = None
+                self.member.save(update_fields=['church_entry', 'baptism_date'])
+                self.assertEqual('baptism_date' in self._missing_fields(), expected)
 
     def test_member_detail_reports_missing_phone_as_critical(self):
         member = Member.objects.create(

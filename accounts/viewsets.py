@@ -916,7 +916,8 @@ class ChurchUserDetailView(APIView):
 
 def apply_member_filters(qs, params, request=None):
     """Filtros combinados para o diretório de membros (query params):
-    search, status, area, education, marital_status, church_entry, age_min,
+    search, status, area, education, marital_status, church_entry, photo
+    (with|without), age_min,
     age_max, lifecycle_stage, discipler, unassigned.
     `discipler=me` resolve o membro da sessão, por isso `request` é usado.
     Parâmetros inválidos/desconhecidos são ignorados com segurança."""
@@ -970,6 +971,12 @@ def apply_member_filters(qs, params, request=None):
     church_entry = params.get('church_entry')
     if church_entry in Member.ChurchEntry.values:
         qs = qs.filter(church_entry=church_entry)
+
+    photo = params.get('photo')
+    if photo == 'with':
+        qs = qs.exclude(Q(photo='') | Q(photo__isnull=True))
+    elif photo == 'without':
+        qs = qs.filter(Q(photo='') | Q(photo__isnull=True))
 
     lifecycle_stage = params.get('lifecycle_stage')
     if lifecycle_stage in Member.LifecycleStage.values:

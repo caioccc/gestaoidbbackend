@@ -2025,12 +2025,16 @@ def build_sunday_school_report_pdf(church, report) -> bytes:
     return output.getvalue()
 
 
+# Email, profissão e escolaridade deixaram de ser consideradas pendências.
 MEMBER_PROFILE_OPTIONAL_FIELDS = (
-    'email', 'birth_date', 'baptism_date', 'cpf', 'born_in_city',
-    'born_in_state', 'profession', 'education_level', 'marital_status',
+    'birth_date', 'baptism_date', 'cpf', 'born_in_city',
+    'born_in_state', 'marital_status',
     'marriage_date', 'father_name', 'mother_name', 'church_entry',
     'street', 'number', 'neighborhood', 'city', 'state', 'cep',
 )
+
+# Formas de entrada em que a data de batismo é esperada.
+BAPTISM_DATE_ENTRIES = ('BATISMO', 'TRANSFERENCIA')
 
 MEMBER_DUPLICATE_FIELDS = (
     ('name_duplicate', 'name', 'name'),
@@ -2176,6 +2180,11 @@ def member_analysis(member, index=None):
     ):
         missing_fields.remove('marriage_date')
     if (
+        'baptism_date' in missing_fields
+        and getattr(member, 'church_entry', None) not in BAPTISM_DATE_ENTRIES
+    ):
+        missing_fields.remove('baptism_date')
+    if (
         getattr(member, 'church_entry', None) == 'OUTRO'
         and not str(getattr(member, 'church_entry_other', '') or '').strip()
     ):
@@ -2197,29 +2206,6 @@ def member_analysis(member, index=None):
     if not member.ministry_areas.all():
         issues.append(_analysis_issue(
             'ministry_area_missing', 'alert', fields=['ministry_areas'],
-        ))
-
-    father = str(member.father_name or '').strip()
-    if father and not _analysis_matches(index, 'name', father, member.pk):
-        issues.append(_analysis_issue(
-            'father_not_registered', 'alert', names=[father], fields=['father_name'],
-        ))
-
-    mother = str(member.mother_name or '').strip()
-    if mother and not _analysis_matches(index, 'name', mother, member.pk):
-        issues.append(_analysis_issue(
-            'mother_not_registered', 'alert', names=[mother], fields=['mother_name'],
-        ))
-
-    relative_names = [
-        str(relative.name or '').strip()
-        for relative in member.relatives.all()
-        if str(relative.name or '').strip()
-    ]
-    missing_relatives = _missing_registered_names(index, relative_names, member.pk)
-    if missing_relatives:
-        issues.append(_analysis_issue(
-            'relative_not_registered', 'alert', names=missing_relatives,
         ))
 
     return _analysis_result(issues)
