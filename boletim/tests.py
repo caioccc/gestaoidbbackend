@@ -2,7 +2,8 @@
 from datetime import date
 
 from django.conf import settings
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
+from rest_framework.exceptions import ValidationError
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -11,6 +12,38 @@ from accounts.models import Church, ChurchMembership, Member, User
 from finance.models import CalendarEvent
 
 from .models import FolderCulto, FolderCultoRow
+from .serializers import normalize_design
+
+
+class FolderDesignSerializerTests(SimpleTestCase):
+    def test_normalizes_notice_style_and_background_transparency(self):
+        design = normalize_design({
+            'classicCover': {
+                'background': {
+                    'enabled': True,
+                    'color': '#abcdef',
+                    'transparency': 45,
+                },
+            },
+            'blockStyles': {
+                'avisos': {'font': 'serif', 'size': 17, 'color': '#123456'},
+            },
+        })
+
+        self.assertEqual(
+            design['classicCover']['background']['transparency'],
+            45,
+        )
+        self.assertEqual(
+            design['blockStyles']['avisos'],
+            {'font': 'serif', 'size': 17, 'color': '#123456'},
+        )
+
+    def test_rejects_out_of_range_background_transparency(self):
+        with self.assertRaises(ValidationError):
+            normalize_design({
+                'page': {'background': {'transparency': 101}},
+            })
 
 
 class BaseFolderTestCase(TestCase):

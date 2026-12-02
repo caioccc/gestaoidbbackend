@@ -1,9 +1,206 @@
 """Serializers do app boletim (Folder / Boletim)."""
+import re
+import uuid
+
 from django.conf import settings
 from rest_framework import serializers
 
+from accounts.services import cloudinary_url, data_url_to_file
+
 from .models import FolderCulto, FolderCultoRow
 from .services import default_qr_urls
+
+
+DESIGN_FONT_KEYS = {'', 'sans', 'serif', 'mono', 'condensed'}
+DESIGN_BLOCK_KEYS = {
+    'mensagem_pastoral', 'avisos', 'aniversariantes', 'programacao', 'agenda',
+}
+HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
+
+
+def _is_color(value) -> bool:
+    return value in (None, '') or (
+        isinstance(value, str) and HEX_COLOR_RE.fullmatch(value.strip()) is not None
+    )
+
+
+def _validate_color(value, field):
+    if not _is_color(value):
+        raise serializers.ValidationError({field: 'Cor inválida. Use #RRGGBB.'})
+    return value or ''
+
+
+def _validate_font(value, field):
+    if value is None:
+        return ''
+    if value not in DESIGN_FONT_KEYS:
+        raise serializers.ValidationError({field: 'Fonte inválida.'})
+    return value
+
+
+def _validate_number(value, field, minimum, maximum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise serializers.ValidationError({field: 'Valor numérico inválido.'})
+    if value < minimum or value > maximum:
+        raise serializers.ValidationError({
+            field: f'Valor deve estar entre {minimum} e {maximum}.',
+        })
+    return value
+
+
+def _normalize_text_style(raw, *, minimum, maximum, default=None):
+    if raw is None:
+        return dict(default or {})
+    if not isinstance(raw, dict):
+        raise serializers.ValidationError('Estilo de texto inválido.')
+    out = dict(default or {})
+    if 'font' in raw:
+        out['font'] = _validate_font(raw.get('font'), 'font')
+    if 'size' in raw:
+        out['size'] = _validate_number(raw.get('size'), 'size', minimum, maximum)
+    if 'color' in raw:
+        out['color'] = _validate_color(raw.get('color'), 'color')
+    return out
+
+
+def _normalize_background(raw):
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise serializers.ValidationError('Fundo inválido.')
+    out = {}
+    if 'enabled' in raw:
+        out['enabled'] = bool(raw.get('enabled'))
+    if 'color' in raw:
+        out['color'] = _validate_color(raw.get('color'), 'color')
+    if 'imageEnabled' in raw:
+        out['imageEnabled'] = bool(raw.get('imageEnabled'))
+    if 'transparency' in raw:
+        out['transparency'] = _validate_number(
+            raw.get('transparency'), 'transparency', 0, 100,
+        )
+    elif 'opacity' in raw:
+        out['transparency'] = 100 - _validate_number(
+            raw.get('opacity'), 'opacity', 0, 100,
+        )
+    if 'grayscale' in raw:
+        out['grayscale'] = bool(raw.get('grayscale'))
+    return out
+
+
+def _normalize_cover(raw):
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise serializers.ValidationError('Design da capa inválido.')
+    out = {}
+    for key in ('showHeader', 'showFooter', 'showLogo'):
+        if key in raw:
+            out[key] = bool(raw.get(key))
+    for key in ('logoX', 'logoY'):
+        if key in raw:
+            out[key] = _validate_number(raw.get(key), key, 0, 100)
+    if 'logoWidth' in raw:
+        out['logoWidth'] = _validate_number(raw.get('logoWidth'), 'logoWidth', 10, 100)
+    if 'background' in raw:
+        out['background'] = _normalize_background(raw.get('background'))
+    if 'title' in raw:
+        out['title'] = _normalize_text_style(
+            raw.get('title'), minimum=16, maximum=48,
+        )
+    if 'subtitle' in raw:
+        out['subtitle'] = _normalize_text_style(
+            raw.get('subtitle'), minimum=8, maximum=24,
+        )
+    return out
+
+
+def _normalize_page(raw):
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise serializers.ValidationError('Design das folhas inválido.')
+    out = {}
+    if 'background' in raw:
+        out['background'] = _normalize_background(raw.get('background'))
+    return out
+
+
+def _normalize_block_styles(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise serializers.ValidationError('Estilos dos blocos inválidos.')
+    out = {}
+    for key, value in raw.items():
+        if key not in DESIGN_BLOCK_KEYS:
+            raise serializers.ValidationError({
+                'blockStyles': f'Bloco inválido: {key}.',
+            })
+        out[key] = _normalize_text_style(value, minimum=8, maximum=24)
+    return out
+
+
+def normalize_design(raw):
+    if raw in (None, ''):
+        return {}
+    if not isinstance(raw, dict):
+        raise serializers.ValidationError('Design inválido.')
+    out = {}
+    if 'classicCover' in raw:
+        out['classicCover'] = _normalize_cover(raw.get('classicCover'))
+    if 'page' in raw:
+        out['page'] = _normalize_page(raw.get('page'))
+    if 'blockStyles' in raw:
+        out['blockStyles'] = _normalize_block_styles(raw.get('blockStyles'))
+    return out
+
+
+class FolderImageField(serializers.Field):
+    """Imagem do folder: aceita data URL e devolve a URL salva.
+
+    Reenviar a URL atual é ignorado para que um PUT com a resposta completa do
+    GET não apague/substitua a imagem existente.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault('required', False)
+        kwargs.setdefault('allow_null', True)
+        super().__init__(**kwargs)
+
+    def to_internal_value(self, data):
+        if data in (None, '', False):
+            return None
+        instance = getattr(self.parent, 'instance', None)
+        current = cloudinary_url(
+            getattr(instance, self.field_name, None) if instance else None
+        )
+        if isinstance(data, str) and current and data == current:
+            raise serializers.SkipField()
+        if not isinstance(data, str):
+            raise serializers.ValidationError('Envie uma imagem válida.')
+        mime_type = data.partition(';')[0]
+        if mime_type.startswith('data:'):
+            mime_type = mime_type[5:]
+        if mime_type not in {'image/jpeg', 'image/png', 'image/webp', 'image/gif'}:
+            raise serializers.ValidationError(
+                'Formato inválido. Use uma imagem JPEG, PNG, WebP ou GIF.',
+            )
+        extension = {
+            'image/jpeg': 'jpg',
+            'image/png': 'png',
+            'image/webp': 'webp',
+            'image/gif': 'gif',
+        }[mime_type]
+        uploaded = data_url_to_file(
+            data, f'{self.field_name}_{uuid.uuid4().hex}.{extension}',
+        )
+        if uploaded is None or uploaded.content_type != mime_type:
+            raise serializers.ValidationError('Imagem inválida.')
+        return uploaded
+
+    def to_representation(self, value):
+        return cloudinary_url(value)
 
 
 class FolderCultoRowSerializer(serializers.ModelSerializer):
@@ -32,6 +229,9 @@ class FolderCultoSerializer(serializers.ModelSerializer):
         source='get_service_type_display', read_only=True, default='',
     )
     rows = FolderCultoRowSerializer(many=True, required=False)
+    cover_logo = FolderImageField()
+    cover_bg_image = FolderImageField()
+    page_bg_image = FolderImageField()
     created_by_name = serializers.CharField(
         source='created_by.name', read_only=True, default='',
     )
@@ -48,6 +248,7 @@ class FolderCultoSerializer(serializers.ModelSerializer):
             'service_type', 'service_type_display',
             'cover_template', 'cover_template_display', 'theme_color',
             'background_color', 'cover_font', 'cover_show_time', 'cover_time',
+            'design', 'cover_logo', 'cover_bg_image', 'page_bg_image',
             'mensagem_pastoral', 'article_title', 'versiculo',
             'reference_start', 'reference_end',
             'programacao', 'anuncios', 'aniversariantes', 'qr', 'social',
@@ -65,6 +266,9 @@ class FolderCultoSerializer(serializers.ModelSerializer):
 
     def get_default_qr(self, obj):
         return default_qr_urls(obj.church)
+
+    def validate_design(self, value):
+        return normalize_design(value)
 
     def validate(self, attrs):
         start = attrs.get('reference_start') or getattr(self.instance, 'reference_start', None)

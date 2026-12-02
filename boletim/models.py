@@ -4,6 +4,7 @@ import secrets
 from django.db import models
 
 from accounts.models import Church, User, WorshipService
+from core.storage import church_upload_to, media_storage
 
 
 class FolderCulto(models.Model):
@@ -60,6 +61,31 @@ class FolderCulto(models.Model):
     cover_time = models.CharField(
         'Horário da capa', max_length=5, blank=True, default='',
         help_text='Horário exibido na capa (HH:MM). Vazio usa o primeiro culto.',
+    )
+    design = models.JSONField('Design do folder', default=dict, blank=True)
+    cover_logo = models.FileField(
+        'Logo da capa',
+        storage=media_storage,
+        upload_to=church_upload_to('folder_branding'),
+        max_length=255,
+        blank=True,
+        null=True,
+    )
+    cover_bg_image = models.FileField(
+        'Imagem de fundo da capa',
+        storage=media_storage,
+        upload_to=church_upload_to('folder_branding'),
+        max_length=255,
+        blank=True,
+        null=True,
+    )
+    page_bg_image = models.FileField(
+        'Imagem de fundo das folhas',
+        storage=media_storage,
+        upload_to=church_upload_to('folder_branding'),
+        max_length=255,
+        blank=True,
+        null=True,
     )
     mensagem_pastoral = models.TextField('Mensagem pastoral (HTML)', blank=True)
     article_title = models.CharField(
