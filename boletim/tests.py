@@ -16,6 +16,36 @@ from .serializers import normalize_design
 
 
 class FolderDesignSerializerTests(SimpleTestCase):
+    def test_preserves_cover_element_positions_and_widths(self):
+        design = normalize_design({
+            'classicCover': {
+                'logoX': 12,
+                'logoY': 13,
+                'logoWidth': 14,
+                'titleX': 22,
+                'titleY': 23,
+                'titleWidth': 24,
+                'subtitleX': 32,
+                'subtitleY': 33,
+                'subtitleWidth': 34,
+            },
+        })
+
+        self.assertEqual(
+            design['classicCover'],
+            {
+                'logoX': 12,
+                'logoY': 13,
+                'logoWidth': 14,
+                'titleX': 22,
+                'titleY': 23,
+                'titleWidth': 24,
+                'subtitleX': 32,
+                'subtitleY': 33,
+                'subtitleWidth': 34,
+            },
+        )
+
     def test_normalizes_notice_style_and_background_transparency(self):
         design = normalize_design({
             'classicCover': {

@@ -98,13 +98,19 @@ def _normalize_cover(raw):
     for key in ('showHeader', 'showFooter', 'showLogo'):
         if key in raw:
             out[key] = bool(raw.get(key))
-    for key in ('logoX', 'logoY', 'titleX', 'titleY'):
+    for key in (
+        'logoX', 'logoY', 'titleX', 'titleY', 'subtitleX', 'subtitleY',
+    ):
         if key in raw:
             out[key] = _validate_number(raw.get(key), key, 0, 100)
     if 'logoWidth' in raw:
         out['logoWidth'] = _validate_number(raw.get('logoWidth'), 'logoWidth', 10, 100)
     if 'titleWidth' in raw:
         out['titleWidth'] = _validate_number(raw.get('titleWidth'), 'titleWidth', 10, 100)
+    if 'subtitleWidth' in raw:
+        out['subtitleWidth'] = _validate_number(
+            raw.get('subtitleWidth'), 'subtitleWidth', 10, 100,
+        )
     if 'background' in raw:
         out['background'] = _normalize_background(raw.get('background'))
     if 'title' in raw:
