@@ -67,6 +67,7 @@ INSTALLED_APPS = [
     'events',
     'finance',
     'music',
+    'media_library',
 ]
 
 # Modelo de Usuário Customizado (essencial definir ANTES do primeiro migrate)
@@ -222,6 +223,13 @@ if not DEBUG:
     CSRF_COOKIE_SECURE = True
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+
+# A suíte de testes roda sobre HTTP (APIClient/Client). Em CI o DEBUG é False,
+# então os redirects de produção transformariam toda requisição em 301.
+if 'test' in sys.argv:
+    SECURE_SSL_REDIRECT = False
+    SESSION_COOKIE_SECURE = False
+    CSRF_COOKIE_SECURE = False
 
 # DRF & JWT
 REST_FRAMEWORK = {

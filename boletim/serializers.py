@@ -5,7 +5,8 @@ import uuid
 from django.conf import settings
 from rest_framework import serializers
 
-from accounts.services import cloudinary_url, data_url_to_file
+from accounts.services import data_url_to_file
+from media_library.services import media_reference_url, resolve_media_reference
 
 from .models import FolderCulto, FolderCultoRow
 from .services import default_qr_urls
@@ -97,11 +98,13 @@ def _normalize_cover(raw):
     for key in ('showHeader', 'showFooter', 'showLogo'):
         if key in raw:
             out[key] = bool(raw.get(key))
-    for key in ('logoX', 'logoY'):
+    for key in ('logoX', 'logoY', 'titleX', 'titleY'):
         if key in raw:
             out[key] = _validate_number(raw.get(key), key, 0, 100)
     if 'logoWidth' in raw:
         out['logoWidth'] = _validate_number(raw.get('logoWidth'), 'logoWidth', 10, 100)
+    if 'titleWidth' in raw:
+        out['titleWidth'] = _validate_number(raw.get('titleWidth'), 'titleWidth', 10, 100)
     if 'background' in raw:
         out['background'] = _normalize_background(raw.get('background'))
     if 'title' in raw:
@@ -172,13 +175,22 @@ class FolderImageField(serializers.Field):
         if data in (None, '', False):
             return None
         instance = getattr(self.parent, 'instance', None)
-        current = cloudinary_url(
+        current = media_reference_url(
             getattr(instance, self.field_name, None) if instance else None
         )
         if isinstance(data, str) and current and data == current:
             raise serializers.SkipField()
         if not isinstance(data, str):
             raise serializers.ValidationError('Envie uma imagem válida.')
+        if data.startswith(('http://', 'https://', '/')):
+            request = self.parent.context.get('request') if self.parent else None
+            church = getattr(getattr(request, 'user', None), 'church', None)
+            storage_name = resolve_media_reference(church, data)
+            if not storage_name:
+                raise serializers.ValidationError(
+                    'Mídia não encontrada na biblioteca da igreja.'
+                )
+            return storage_name
         mime_type = data.partition(';')[0]
         if mime_type.startswith('data:'):
             mime_type = mime_type[5:]
@@ -200,7 +212,7 @@ class FolderImageField(serializers.Field):
         return uploaded
 
     def to_representation(self, value):
-        return cloudinary_url(value)
+        return media_reference_url(value)
 
 
 class FolderCultoRowSerializer(serializers.ModelSerializer):
