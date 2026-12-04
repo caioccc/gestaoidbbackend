@@ -815,8 +815,25 @@ class LoanSerializer(serializers.ModelSerializer):
 class MemberRelativeSerializer(serializers.ModelSerializer):
     class Meta:
         model = MemberRelative
-        fields = ['id', 'name', 'kinship', 'birth_date', 'phone', 'is_guardian']
-        read_only_fields = ['id']
+        fields = [
+            'id', 'name', 'kinship', 'birth_date', 'phone', 'is_guardian',
+            'linked_member', 'linked_member_name',
+        ]
+        read_only_fields = ['linked_member_name']
+
+    id = serializers.IntegerField(required=False, allow_null=True)
+    linked_member_name = serializers.SerializerMethodField()
+
+    def get_linked_member_name(self, obj):
+        return obj.linked_member.name if obj.linked_member else ''
+
+    def validate_linked_member(self, value):
+        church = self.context.get('church')
+        if value is not None and church is not None and value.church_id != church.id:
+            raise serializers.ValidationError(
+                'O membro vinculado precisa ser da mesma igreja.'
+            )
+        return value
 
     def validate_name(self, value):
         value = (value or '').strip()
@@ -839,6 +856,7 @@ class MemberSerializer(serializers.ModelSerializer):
     )
     card_number = serializers.CharField(read_only=True)
     card_link_blocked = serializers.SerializerMethodField()
+    card_digital_state = serializers.SerializerMethodField()
     photo = MemberPhotoField(required=False, allow_null=True)
     ministry_areas = serializers.PrimaryKeyRelatedField(
         queryset=MinistryArea.objects.all(),
@@ -877,7 +895,10 @@ class MemberSerializer(serializers.ModelSerializer):
             'marital_status', 'marital_status_display', 'marriage_date',
             'father_name', 'mother_name', 'card_number',
             'card_physical_received', 'card_digital_sent', 'card_digital_received',
-            'card_link_blocked',
+            'card_digital_ever_sent', 'card_digital_needs_resend',
+            'card_digital_changed_fields', 'card_digital_info_fields',
+            'card_digital_needs_resend_at', 'card_digital_info_changed_at',
+            'card_digital_state', 'card_link_blocked',
             'church_entry', 'church_entry_display', 'church_entry_other',
             'ministry_areas', 'ministry_areas_display', 'photo',
             'relatives',
@@ -901,6 +922,10 @@ class MemberSerializer(serializers.ModelSerializer):
             'discipler_assigned_at', 'discipler_assigned_by', 'source_hash',
             'stage_entered_at', 'sla_state', 'sla_days_waiting',
             'geocode_status', 'geocoded_at',
+            'card_digital_ever_sent', 'card_digital_needs_resend',
+            'card_digital_changed_fields', 'card_digital_info_fields',
+            'card_digital_needs_resend_at', 'card_digital_info_changed_at',
+            'card_digital_snapshot',
         ]
 
     def get_card_link_blocked(self, obj):
@@ -910,6 +935,14 @@ class MemberSerializer(serializers.ModelSerializer):
         from . import card_links
 
         return card_links.member_has_blocked_card_link(obj)
+
+    def get_card_digital_state(self, obj):
+        from .card_delivery import card_state
+
+        blocked = getattr(obj, 'card_link_blocked', None)
+        if blocked is None:
+            blocked = self.get_card_link_blocked(obj)
+        return card_state(obj, blocked=bool(blocked))
 
     def get_analysis(self, obj):
         index = self.context.get('member_analysis_index')
@@ -1123,12 +1156,32 @@ class MemberSerializer(serializers.ModelSerializer):
                 rel = MemberRelative.objects.filter(pk=rel_id, member=instance).first()
                 if rel is None:
                     continue
-                for field in ('name', 'kinship', 'birth_date', 'phone', 'is_guardian'):
+                for field in (
+                    'name', 'kinship', 'birth_date', 'phone', 'is_guardian',
+                    'linked_member',
+                ):
                     if field in data:
                         setattr(rel, field, data[field])
+                if (
+                    'linked_member' not in data
+                    and rel.linked_member_id is None
+                ):
+                    rel.linked_member = services.find_member_for_relative(
+                        instance.church,
+                        rel.name,
+                        rel.birth_date,
+                        exclude_member_id=instance.id,
+                    )
                 rel.save()
                 incoming_ids.add(rel.id)
             else:
+                if 'linked_member' not in data:
+                    data['linked_member'] = services.find_member_for_relative(
+                        instance.church,
+                        data.get('name'),
+                        data.get('birth_date'),
+                        exclude_member_id=instance.id,
+                    )
                 rel = MemberRelative.objects.create(member=instance, **data)
                 incoming_ids.add(rel.id)
         instance.relatives.exclude(pk__in=incoming_ids).delete()

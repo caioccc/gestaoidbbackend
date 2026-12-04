@@ -490,6 +490,29 @@ class Member(models.Model):
     card_digital_received = models.BooleanField(
         'Carteirinha digital recebida', default=False,
     )
+    card_digital_ever_sent = models.BooleanField(
+        'Carteirinha digital já enviada alguma vez', default=False,
+    )
+    card_digital_needs_resend = models.BooleanField(
+        'Carteirinha digital precisa ser reenviada',
+        default=False,
+        db_index=True,
+    )
+    card_digital_changed_fields = models.JSONField(
+        'Campos da carteirinha alterados', default=list, blank=True,
+    )
+    card_digital_info_fields = models.JSONField(
+        'Campos visuais da carteirinha alterados', default=list, blank=True,
+    )
+    card_digital_needs_resend_at = models.DateTimeField(
+        'Carteirinha sinalizada para reenvio em', null=True, blank=True,
+    )
+    card_digital_info_changed_at = models.DateTimeField(
+        'Carteirinha com alteração visual em', null=True, blank=True,
+    )
+    card_digital_snapshot = models.JSONField(
+        'Snapshot da carteirinha entregue', default=dict, blank=True,
+    )
     church_entry = models.CharField(
         'Forma de Entrada na Igreja',
         max_length=20,
@@ -1972,6 +1995,15 @@ class MemberRelative(models.Model):
         db_index=True,
         help_text='Marca o parente como responsável autorizado pelo menor.',
     )
+    linked_member = models.ForeignKey(
+        Member,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='linked_relatives',
+        verbose_name='Membro vinculado',
+        help_text='Usado para exibir a foto do parente na entrega da carteirinha.',
+    )
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
 
     class Meta:
@@ -1996,6 +2028,7 @@ class CardAccessLink(models.Model):
         ADULT = 'ADULT', 'Adulto'
         MINOR_DIRECT = 'MINOR_DIRECT', 'Menor direto'
         GUARDIAN = 'GUARDIAN', 'Responsável'
+        RELATIVE = 'RELATIVE', 'Parente'
         LEGACY = 'LEGACY', 'Legado'
 
     class State(models.TextChoices):
