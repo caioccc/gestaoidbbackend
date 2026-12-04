@@ -1,0 +1,115 @@
+# Requer:
+# - repository variable HEROKU_APP_NAME (ex.: gestaoidb)
+# - repository secret HEROKU_API_KEY
+# - environment production (recomendado exigir aprovação)
+name: Deploy Heroku
+
+# Manual: Actions -> Deploy Heroku -> Run workflow.
+# Automático: após o workflow "CI" concluir com sucesso no master.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag ou SHA para deploy'
+        required: false
+        default: master
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+    branches: [master]
+
+concurrency:
+  group: heroku-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'master')
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref || github.event.workflow_run.head_sha }}
+
+      - name: Validar variáveis e segredo
+        env:
+          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
+          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "${HEROKU_APP_NAME:-}" || {
+            echo "Configure a variável de repositório HEROKU_APP_NAME." >&2
+            exit 1
+          }
+          test -n "${HEROKU_API_KEY:-}" || {
+            echo "Configure o secret HEROKU_API_KEY." >&2
+            exit 1
+          }
+
+      - name: Garantir que o commit é o topo do master
+        if: github.event_name == 'workflow_run'
+        run: |
+          set -euo pipefail
+          git fetch origin master --no-tags --depth=1
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" || {
+            echo "O master avançou depois do CI; o próximo deploy cobrirá o commit novo." >&2
+            exit 1
+          }
+
+      - name: Build e push da imagem
+        env:
+          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
+          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+        run: |
+          set -euo pipefail
+          REVISION="$(git rev-parse HEAD)"
+          echo "$HEROKU_API_KEY" | docker login \
+            --username=_ --password-stdin registry.heroku.com
+          docker build \
+            --pull \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            -t "registry.heroku.com/${HEROKU_APP_NAME}/web:latest" \
+            .
+          docker push "registry.heroku.com/${HEROKU_APP_NAME}/web:latest"
+          IMAGE_ID="$(docker inspect \
+            "registry.heroku.com/${HEROKU_APP_NAME}/web:latest" \
+            --format='{{.Id}}')"
+          echo "IMAGE_ID=${IMAGE_ID}" >> "$GITHUB_ENV"
+
+      - name: Aplicar release no Heroku
+        env:
+          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
+          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+        run: |
+          set -euo pipefail
+          curl --fail-with-body --silent --show-error \
+            -X PATCH \
+            -H "Authorization: Bearer ${HEROKU_API_KEY}" \
+            -H "Accept: application/vnd.heroku+json; version=3.docker-releases" \
+            -H "Content-Type: application/json" \
+            --data "{\"updates\":[{\"type\":\"web\",\"docker_image\":\"${IMAGE_ID}\"}]}" \
+            "https://api.heroku.com/apps/${HEROKU_APP_NAME}/formation"
+
+      - name: Verificar formação ativa
+        env:
+          HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
+          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+        run: |
+          set -euo pipefail
+          curl --fail-with-body --silent --show-error \
+            -H "Authorization: Bearer ${HEROKU_API_KEY}" \
+            -H "Accept: application/vnd.heroku+json; version=3" \
+            "https://api.heroku.com/apps/${HEROKU_APP_NAME}/formation/web" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print("web:", d.get("quantity", "?"), "dyno(s), updated_at:", d.get("updated_at"))'

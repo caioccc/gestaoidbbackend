@@ -994,6 +994,32 @@ def apply_member_filters(qs, params, request=None):
     if lifecycle_stage in Member.LifecycleStage.values:
         qs = qs.filter(lifecycle_stage=lifecycle_stage)
 
+    card_status = params.get('card_status')
+    if card_status == 'never_sent':
+        qs = qs.filter(card_digital_ever_sent=False)
+    elif card_status == 'awaiting_send':
+        qs = qs.filter(
+            card_digital_ever_sent=True,
+            card_digital_sent=False,
+            card_digital_received=False,
+            card_digital_needs_resend=False,
+        )
+    elif card_status == 'sent':
+        qs = qs.filter(
+            card_digital_sent=True,
+            card_digital_received=False,
+            card_digital_needs_resend=False,
+        )
+    elif card_status == 'received':
+        qs = qs.filter(
+            card_digital_received=True,
+            card_digital_needs_resend=False,
+        )
+    elif card_status == 'needs_resend':
+        qs = qs.filter(card_digital_needs_resend=True)
+    elif card_status == 'blocked':
+        qs = qs.filter(card_link_blocked=True)
+
     # O rol de membros (`member_scope=1`) não inclui visitantes nem quem está
     # em integração — essas pessoas pertencem ao funil de /visitors e só
     # aparecem aqui quando a busca/filtro explícito pedir.
@@ -2291,12 +2317,20 @@ class MemberCardLinkCreateView(APIView):
                 pk=guardian_id,
                 member=member,
             ).first()
+        relative = None
+        relative_id = request.data.get('relative_id')
+        if relative_id:
+            relative = MemberRelative.objects.filter(
+                pk=relative_id,
+                member=member,
+            ).first()
         try:
             payload = card_links.create_staff_link(
                 member=member,
                 link_type=request.data.get('link_type'),
                 recipient_phone=request.data.get('recipient_phone') or '',
                 guardian_relative=guardian_relative,
+                relative=relative,
                 created_by=request.user,
                 include_family=bool(request.data.get('include_family')),
                 acknowledge_missing_guardian=bool(
@@ -3797,9 +3831,15 @@ class AlertsView(APIView):
             or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
         )
         if not sees_card_links:
+            card_alert_types = {
+                'card_link_blocked',
+                'card_config_changed',
+                'card_member_changed',
+                'card_config_info_changed',
+            }
             alerts = [
                 alert for alert in alerts
-                if alert.get('type') != 'card_link_blocked'
+                if alert.get('type') not in card_alert_types
             ]
         return Response({
             'alerts': alerts,

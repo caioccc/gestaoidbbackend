@@ -51,6 +51,32 @@ class CardLinkMigrationTests(TestCase):
         self.assertTrue(minor_parent.is_guardian)
         self.assertFalse(adult_parent.is_guardian)
 
+    def test_legacy_received_without_snapshot_returns_to_sent(self):
+        member = make_member(
+            self.church,
+            name='Status Legado',
+            birth_date=date(1985, 4, 12),
+        )
+        Member.objects.filter(pk=member.pk).update(
+            card_digital_sent=False,
+            card_digital_received=True,
+            card_digital_ever_sent=True,
+            card_digital_needs_resend=True,
+            card_digital_changed_fields=['legacy'],
+            card_digital_needs_resend_at=timezone.now(),
+        )
+        module = import_module(
+            'accounts.migrations.0066_reclassify_legacy_received_status'
+        )
+        module.reclassify_legacy_deliveries(apps, None)
+        member.refresh_from_db()
+
+        self.assertTrue(member.card_digital_sent)
+        self.assertFalse(member.card_digital_received)
+        self.assertTrue(member.card_digital_ever_sent)
+        self.assertFalse(member.card_digital_needs_resend)
+        self.assertEqual(member.card_digital_changed_fields, [])
+
     def test_legacy_links_backfill_creates_one_per_public_hash(self):
         legacy_adult = make_member(
             self.church,

@@ -225,7 +225,7 @@ class CardLinkLifecycleTests(TestCase):
         link = CardAccessLink.objects.get(pk=payload['id'])
         self.assertEqual(link.state, CardAccessLink.State.REVOKED)
 
-    def test_digital_received_persists_after_link_revocation_and_regeneration(self):
+    def test_new_link_starts_new_cycle_but_keeps_delivery_history(self):
         _, token = self._create_link()
         self.assertEqual(self._exchange(token).status_code, 200)
         self.assertEqual(
@@ -235,6 +235,7 @@ class CardLinkLifecycleTests(TestCase):
         self.adult.refresh_from_db()
         self.assertTrue(self.adult.card_digital_sent)
         self.assertTrue(self.adult.card_digital_received)
+        self.assertTrue(self.adult.card_digital_ever_sent)
 
         card_links.create_staff_link(
             member=self.adult,
@@ -243,7 +244,10 @@ class CardLinkLifecycleTests(TestCase):
             created_by=self.staff,
         )
         self.adult.refresh_from_db()
-        self.assertTrue(self.adult.card_digital_received)
+        self.assertFalse(self.adult.card_digital_sent)
+        self.assertFalse(self.adult.card_digital_received)
+        self.assertTrue(self.adult.card_digital_ever_sent)
+        self.assertFalse(self.adult.card_digital_needs_resend)
 
         newest = CardAccessLink.objects.filter(
             anchor_member=self.adult,
@@ -251,7 +255,8 @@ class CardLinkLifecycleTests(TestCase):
         ).latest('created_at')
         card_links.revoke_link(newest, reason='ADMIN')
         self.adult.refresh_from_db()
-        self.assertTrue(self.adult.card_digital_received)
+        self.assertFalse(self.adult.card_digital_received)
+        self.assertTrue(self.adult.card_digital_ever_sent)
 
     def test_unconfirmed_expired_link_keeps_digital_pending(self):
         _, token = self._create_link()

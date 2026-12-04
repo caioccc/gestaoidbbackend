@@ -16,6 +16,7 @@ from django.conf import settings
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
+from . import card_delivery
 from .models import (
     AuditEvent,
     CardAccessLink,
@@ -45,6 +46,7 @@ PENDENCY_MESSAGES = {
     'MISSING_PHONE': 'O titular do link não tem telefone válido cadastrado.',
     'INVALID_PHONE': 'O telefone escolhido não pertence ao escopo do link.',
     'INVALID_GUARDIAN': 'O responsável escolhido não está autorizado para este menor.',
+    'INVALID_RELATIVE': 'O parente escolhido não está disponível para este membro.',
     'INVALID_FLOW': 'Este fluxo de compartilhamento não está disponível para o membro.',
     'MISSING_GUARDIAN': 'O menor não tem responsável com telefone.',
     'GUARDIAN_ACK_REQUIRED': (
@@ -87,12 +89,15 @@ class FamilyScope:
         return any(member_is_minor(entry.member) for entry in self.entries)
 
     def preview(self):
+        from .services import cloudinary_url  # noqa: PLC0415
+
         return [
             {
                 'member_id': entry.member.id,
                 'name': entry.member.name,
                 'label': entry.label,
                 'is_minor': member_is_minor(entry.member),
+                'photo': cloudinary_url(getattr(entry.member, 'photo', None)),
             }
             for entry in self.entries
         ]
@@ -269,9 +274,12 @@ def mark_sent(link: CardAccessLink, when=None) -> CardAccessLink:
         link.save(update_fields=['sent_at'])
     if link.state in (CardAccessLink.State.ACTIVE, CardAccessLink.State.CONFIRMED):
         scope = scope_for_link(link)
-        sent_ids = [entry.member.pk for entry in scope.entries if entry.member.pk]
-        if sent_ids:
-            Member.objects.filter(pk__in=sent_ids).update(card_digital_sent=True)
+        for entry in scope.entries:
+            card_delivery.mark_delivery(
+                entry.member,
+                received=bool(link.confirmed_at),
+                when=when,
+            )
     return link
 
 
@@ -615,6 +623,8 @@ def scope_for_link(link) -> FamilyScope:
             entries=entries,
             authorized_birth_dates=[anchor.birth_date] if anchor.birth_date else [],
         )
+    if link.link_type == CardAccessLink.LinkType.RELATIVE:
+        return adult_single_scope(anchor)
     if link.link_type == CardAccessLink.LinkType.GUARDIAN:
         selected = link.guardian_relative
         if selected is None:
@@ -650,8 +660,43 @@ def _active_link_recipient(link):
     return link.anchor_member.name, None
 
 
+def adult_relative_options(member, phones) -> list[dict]:
+    """Parentes com telefone que podem receber a carteirinha do adulto."""
+    from .services import cloudinary_url  # noqa: PLC0415
+
+    known_phones = {
+        option['normalized'] for option in phones if option.get('normalized')
+    }
+    options = []
+    relatives = (
+        MemberRelative.objects.filter(member=member)
+        .select_related('linked_member')
+        .order_by('name')
+    )
+    for relative in relatives:
+        normalized = _phone(relative.phone)
+        if normalized and normalized in known_phones:
+            # Já aparece como telefone do titular/cônjuge.
+            continue
+        linked = relative.linked_member
+        options.append({
+            'relative_id': relative.id,
+            'name': relative.name,
+            'kinship': relative.kinship,
+            'is_minor': is_minor(relative.birth_date),
+            'phone': relative.phone,
+            'normalized_phone': normalized,
+            'photo': cloudinary_url(getattr(linked, 'photo', None)) if linked else '',
+            'linked_member_id': relative.linked_member_id,
+            'available': bool(normalized),
+        })
+    return options
+
+
 def build_staff_options(member) -> dict:
     """Opções exibidas no modal de compartilhamento, sem token nem URL."""
+    from .services import cloudinary_url  # noqa: PLC0415
+
     base_codes = _base_pendencies(member)
     is_minor_member = member_is_minor(member)
     data = {
@@ -661,6 +706,7 @@ def build_staff_options(member) -> dict:
             'is_minor': is_minor_member,
             'birth_date': member.birth_date.isoformat() if member.birth_date else None,
             'phone': member.phone,
+            'photo': cloudinary_url(getattr(member, 'photo', None)),
         },
         'adult_options': None,
         'minor_options': None,
@@ -683,6 +729,9 @@ def build_staff_options(member) -> dict:
                 'names': [r.name for r in relatives],
                 'kinships': [r.kinship for r in relatives],
                 'phone': format_phone_display(normalized),
+                'photo': cloudinary_url(
+                    getattr(relatives[0].linked_member, 'photo', None)
+                ) if relatives and relatives[0].linked_member else '',
                 'scope_preview': scope.preview(),
                 'max_attempts': MINOR_MAX_ATTEMPTS,
                 'available': not base_codes,
@@ -699,6 +748,10 @@ def build_staff_options(member) -> dict:
                 'max_attempts': MINOR_MAX_ATTEMPTS,
             },
             'guardians': guardian_options,
+            'has_recipient': (
+                direct_available
+                or any(option['available'] for option in guardian_options)
+            ),
         }
     else:
         phones = adult_phones(member)
@@ -707,6 +760,10 @@ def build_staff_options(member) -> dict:
         available = not base_codes and bool(phones)
         if not phones:
             pendencies.append('MISSING_PHONE')
+        relative_options = adult_relative_options(member, phones)
+        if base_codes:
+            for option in relative_options:
+                option['available'] = False
         data['adult_options'] = {
             'available': available,
             'phones': [
@@ -714,9 +771,11 @@ def build_staff_options(member) -> dict:
                     'phone': option['phone'],
                     'label': option['label'],
                     'member_id': option['member'].id,
+                    'photo': cloudinary_url(getattr(option['member'], 'photo', None)),
                 }
                 for option in phones
             ],
+            'relative_options': relative_options,
             'scope_preview': single_scope.preview(),
             'family_scope_preview': family_scope.preview(),
             'family_available': len(family_scope.entries) > 1,
@@ -772,6 +831,7 @@ def create_staff_link(
     link_type,
     recipient_phone='',
     guardian_relative=None,
+    relative=None,
     created_by=None,
     include_family=False,
     acknowledge_missing_guardian=False,
@@ -880,6 +940,24 @@ def create_staff_link(
             greeting_name = None
         else:
             greeting_name = guardian_relative.name.split(' ', 1)[0]
+    elif resolved_type == CardAccessLink.LinkType.RELATIVE:
+        if member_is_minor(member):
+            raise CardLinkError('INVALID_FLOW')
+        if (
+            relative is None
+            or relative.member_id != member.id
+            or not _phone(relative.phone)
+        ):
+            raise CardLinkError('INVALID_RELATIVE')
+        scope = adult_single_scope(member)
+        guardian = relative
+        phone = _phone(relative.phone)
+        max_attempts = ADULT_MAX_ATTEMPTS
+        recipient_label = relative.name.split(' ', 1)[0]
+        member_first = member.name.split(' ', 1)[0]
+        greeting_name = recipient_label
+        message_subject = f'Carteirinha de {member_first}'
+        confirmation_hint = f'a data de nascimento de {member_first}'
     else:
         raise CardLinkError('INVALID_FLOW')
 
@@ -891,6 +969,9 @@ def create_staff_link(
         created_by=created_by,
         max_attempts=max_attempts,
         include_family=family_scope and resolved_type == CardAccessLink.LinkType.ADULT,
+    )
+    card_delivery.reset_delivery_cycle(
+        [entry.member.pk for entry in scope.entries if entry.member.pk]
     )
     record_card_link_event(
         link,
@@ -1054,12 +1135,8 @@ def confirm_link(link, birth_date, request=None):
     link.state = CardAccessLink.State.CONFIRMED
     link.confirmed_at = now
     link.save(update_fields=['state', 'confirmed_at'])
-    delivered_ids = [entry.member.pk for entry in scope.entries if entry.member.pk]
-    if delivered_ids:
-        Member.objects.filter(pk__in=delivered_ids).update(
-            card_digital_sent=True,
-            card_digital_received=True,
-        )
+    for entry in scope.entries:
+        card_delivery.mark_delivery(entry.member, received=True, when=now)
     record_card_link_event(
         link,
         AuditEvent.Action.CARD_LINK_CONFIRMED,

@@ -3,8 +3,6 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
-.env
-db.sqlite3
 media/
 staticfiles/
 *.log
@@ -20,3 +18,13 @@ Dockerfile
 .venv
 venv
 .git
+# Segredos e artefatos locais que nunca devem entrar na imagem
+.env*
+*.sqlite3
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.pem
+*.key
+*.p12

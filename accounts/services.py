@@ -329,6 +329,37 @@ def data_url_to_file(data_url, name):
     return SimpleUploadedFile(name, content, content_type=content_type)
 
 
+def normalize_person_name(value) -> str:
+    import unicodedata  # noqa: PLC0415
+
+    normalized = unicodedata.normalize('NFKD', str(value or ''))
+    normalized = ''.join(c for c in normalized if not unicodedata.combining(c))
+    return ' '.join(normalized.casefold().split())
+
+
+def find_member_for_relative(church, name, birth_date, exclude_member_id=None):
+    """Encontra um membro da igreja pelo nome normalizado + data de nascimento."""
+    from .models import Member  # noqa: PLC0415
+
+    if church is None or not name or not birth_date:
+        return None
+    target = normalize_person_name(name)
+    if not target:
+        return None
+    candidates = Member.objects.filter(
+        church=church,
+        status=Member.Status.ACTIVE,
+        is_sentinel=False,
+        birth_date=birth_date,
+    ).only('id', 'name', 'birth_date', 'phone', 'church_id', 'status')
+    if exclude_member_id:
+        candidates = candidates.exclude(pk=exclude_member_id)
+    for candidate in candidates:
+        if normalize_person_name(candidate.name) == target:
+            return candidate
+    return None
+
+
 def cloudinary_url(field):
     """Resolve a URL acessível de um CloudinaryField (ou None)."""
     if not field:
@@ -384,12 +415,20 @@ def apply_public_member_data(member, data, clear_photo_when_empty=False):
 
     member.relatives.all().delete()
     for rel in relatives:
+        name = (rel.get('name') or '').strip()
+        birth_date = rel.get('birth_date') or None
         MemberRelative.objects.create(
             member=member,
-            name=(rel.get('name') or '').strip(),
+            name=name,
             kinship=rel.get('kinship'),
-            birth_date=rel.get('birth_date') or None,
+            birth_date=birth_date,
             phone=(rel.get('phone') or '').strip(),
+            linked_member=find_member_for_relative(
+                member.church,
+                name,
+                birth_date,
+                exclude_member_id=member.id,
+            ),
         )
     return member
 
@@ -1094,6 +1133,78 @@ def compute_church_alerts(church, today=None, include_loans=False, visitor_scope
 
     # Um link bloqueado por tentativas gera um alerta simples. Um link novo
     # para o mesmo telefone resolve o alerta anterior (o mais recente manda).
+    from .card_fields import CARD_CHURCH_KEYS  # noqa: PLC0415
+
+    dirty_members = (
+        Member.objects.filter(
+            church=church,
+            card_digital_needs_resend=True,
+        )
+        .order_by('name')
+    )
+    church_dirty = []
+    member_dirty = []
+    church_fields = set()
+    for member in dirty_members:
+        fields = list(member.card_digital_changed_fields or [])
+        if 'legacy' in fields or any(
+            field in CARD_CHURCH_KEYS for field in fields
+        ):
+            church_dirty.append(member)
+            church_fields.update(
+                field for field in fields if field in CARD_CHURCH_KEYS
+            )
+        else:
+            member_dirty.append(member)
+    if church_dirty:
+        dates = [
+            member.card_digital_needs_resend_at
+            for member in church_dirty
+            if member.card_digital_needs_resend_at
+        ]
+        alerts.append({
+            'type': 'card_config_changed',
+            'count': len(church_dirty),
+            'changed_fields': sorted(church_fields) or ['legacy'],
+            'date': (max(dates) if dates else timezone.now()).date().isoformat(),
+        })
+    for member in member_dirty:
+        date = member.card_digital_needs_resend_at or timezone.now()
+        alerts.append({
+            'type': 'card_member_changed',
+            'member_id': member.id,
+            'member_name': member.name,
+            'changed_fields': list(member.card_digital_changed_fields or []),
+            'date': date.date().isoformat(),
+        })
+
+    info_members = (
+        Member.objects.filter(
+            church=church,
+            card_digital_info_changed_at__isnull=False,
+        )
+        .order_by('name')
+    )
+    info_fields = set()
+    info_count = 0
+    info_date = None
+    for member in info_members:
+        fields = list(member.card_digital_info_fields or [])
+        if not fields:
+            continue
+        info_count += 1
+        info_fields.update(fields)
+        if member.card_digital_info_changed_at:
+            if info_date is None or member.card_digital_info_changed_at > info_date:
+                info_date = member.card_digital_info_changed_at
+    if info_count:
+        alerts.append({
+            'type': 'card_config_info_changed',
+            'count': info_count,
+            'changed_fields': sorted(info_fields),
+            'date': (info_date or timezone.now()).date().isoformat(),
+        })
+
     blocked_links = (
         CardAccessLink.objects.filter(
             church=church,

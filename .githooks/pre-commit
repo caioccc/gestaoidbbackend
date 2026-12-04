@@ -1,0 +1,23 @@
+#!/usr/bin/env sh
+# Checagens rápidas antes do commit; a cobertura completa fica no pre-push/CI.
+set -eu
+
+if [ "${SKIP_PRECOMMIT:-0}" = "1" ]; then
+  echo "pre-commit ignorado por SKIP_PRECOMMIT=1"
+  exit 0
+fi
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+if [ -x ".venv/bin/python" ]; then
+  PYTHON=".venv/bin/python"
+else
+  PYTHON="python"
+fi
+
+echo "[pre-commit] Django check"
+"$PYTHON" manage.py check
+echo "[pre-commit] migrations"
+"$PYTHON" manage.py makemigrations --check --dry-run
+echo "[pre-commit] testes em paralelo (sem cobertura)"
+"$PYTHON" manage.py test --parallel "${PRECOMMIT_PARALLEL:-auto}" --keepdb
