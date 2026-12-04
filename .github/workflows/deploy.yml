@@ -76,9 +76,14 @@ jobs:
           REVISION="$(git rev-parse HEAD)"
           echo "$HEROKU_API_KEY" | docker login \
             --username=_ --password-stdin registry.heroku.com
+          # O registry do Heroku aceita apenas manifest de imagem única.
+          # O BuildKit adiciona, por padrão, atestados de proveniência/SBOM em
+          # um manifest list, que o Heroku rejeita com "unsupported".
           docker build \
             --pull \
             --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
             --label "org.opencontainers.image.revision=${REVISION}" \
             -t "registry.heroku.com/${HEROKU_APP_NAME}/web:latest" \
             .
@@ -101,6 +106,7 @@ jobs:
             -H "Content-Type: application/json" \
             --data "{\"updates\":[{\"type\":\"web\",\"docker_image\":\"${IMAGE_ID}\"}]}" \
             "https://api.heroku.com/apps/${HEROKU_APP_NAME}/formation"
+          echo "Release aplicada com a imagem ${IMAGE_ID}"
 
       - name: Verificar formação ativa
         env:
