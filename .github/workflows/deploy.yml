@@ -56,13 +56,23 @@ jobs:
             exit 1
           }
 
+      - name: Garantir que o commit é o topo do master
+        if: github.event_name == 'workflow_run'
+        run: |
+          set -euo pipefail
+          git fetch origin master --no-tags --depth=1
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" || {
+            echo "O master avançou depois do CI; o próximo deploy cobrirá o commit novo." >&2
+            exit 1
+          }
+
       - name: Build e push da imagem
         env:
           HEROKU_APP_NAME: ${{ vars.HEROKU_APP_NAME }}
           HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
-          REVISION: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
+          REVISION="$(git rev-parse HEAD)"
           echo "$HEROKU_API_KEY" | docker login \
             --username=_ --password-stdin registry.heroku.com
           docker build \
