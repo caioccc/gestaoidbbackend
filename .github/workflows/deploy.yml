@@ -5,7 +5,7 @@
 name: Deploy Heroku
 
 # Manual: Actions -> Deploy Heroku -> Run workflow.
-# Automático: após o workflow "CI" concluir com sucesso no master.
+# O deploy automático após o CI está desativado por enquanto.
 on:
   workflow_dispatch:
     inputs:
@@ -13,10 +13,6 @@ on:
         description: 'Branch, tag ou SHA para deploy'
         required: false
         default: master
-  workflow_run:
-    workflows: ['CI']
-    types: [completed]
-    branches: [master]
 
 concurrency:
   group: heroku-production
@@ -27,10 +23,6 @@ permissions:
 
 jobs:
   deploy:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'master')
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 30
@@ -40,7 +32,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref || github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.inputs.ref }}
 
       - name: Validar variáveis e segredo
         env:
@@ -54,16 +46,6 @@ jobs:
           }
           test -n "${HEROKU_API_KEY:-}" || {
             echo "Configure o secret HEROKU_API_KEY." >&2
-            exit 1
-          }
-
-      - name: Garantir que o commit é o topo do master
-        if: github.event_name == 'workflow_run'
-        run: |
-          set -euo pipefail
-          git fetch origin master --no-tags --depth=1
-          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" || {
-            echo "O master avançou depois do CI; o próximo deploy cobrirá o commit novo." >&2
             exit 1
           }
 
@@ -88,9 +70,17 @@ jobs:
             -t "registry.heroku.com/${HEROKU_APP_NAME}/web:latest" \
             .
           docker push "registry.heroku.com/${HEROKU_APP_NAME}/web:latest"
-          IMAGE_ID="$(docker inspect \
-            "registry.heroku.com/${HEROKU_APP_NAME}/web:latest" \
-            --format='{{.Id}}')"
+          # O formation API espera o digest da *configuração* da imagem
+          # (o mesmo valor que `docker inspect --format '{{.Id}}'` retorna no
+          # image store clássico). No store do containerd, usado nos runners
+          # do GitHub, `.Id` é o digest do manifest e o Heroku responde 404.
+          # Lemos o manifest publicado no registry, como o CLI do Heroku faz.
+          IMAGE_ID="$(curl --fail-with-body --silent --show-error \
+            -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+            -H "Authorization: Basic $(printf ':%s' "${HEROKU_API_KEY}" | base64 | tr -d '\n')" \
+            "https://registry.heroku.com/v2/${HEROKU_APP_NAME}/web/manifests/latest" \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d.get("schemaVersion") == 2; print(d["config"]["digest"])')"
+          echo "Imagem publicada: config ${IMAGE_ID}"
           echo "IMAGE_ID=${IMAGE_ID}" >> "$GITHUB_ENV"
 
       - name: Aplicar release no Heroku
