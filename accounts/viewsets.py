@@ -135,6 +135,8 @@ from .serializers import (
     GrowthGroupSerializer,
     GrowthGroupPublicSerializer,
     GrowthGroupMembershipSerializer,
+    SyncMemberGroupsSerializer,
+    SyncGroupMembersSerializer,
     MemberInviteSerializer,
     PublicInviteCreateSerializer,
     PublicInviteMetaSerializer,
@@ -1834,6 +1836,11 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
             return GrowthGroup.objects.none()
         qs = GrowthGroup.objects.filter(church=church).select_related(
             'church', 'leader', 'host', 'created_by',
+        ).annotate(
+            member_count=Count(
+                'memberships',
+                filter=Q(memberships__status=GrowthGroupMembership.Status.ACTIVE),
+            ),
         )
         search = self.request.query_params.get('search', '').strip()
         if search:
@@ -1867,7 +1874,7 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         # Inscrição e saída são ação do próprio membro, não da equipe que
         # gere os GCs; o resto segue `GrowthGroupPermission`.
-        if self.action in ('join', 'leave', 'mine'):
+        if self.action in ('join', 'leave', 'mine', 'member_groups'):
             return [permissions.IsAuthenticated()]
         return super().get_permissions()
 
@@ -1935,6 +1942,102 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
         )
         return Response(GrowthGroupMembershipSerializer(qs, many=True).data)
 
+    @action(detail=True, methods=['get'])
+    def members(self, request, pk=None):
+        """Membros com inscrição ativa no GC."""
+        group = self.get_object()
+        qs = GrowthGroupMembership.objects.filter(
+            group=group,
+            status=GrowthGroupMembership.Status.ACTIVE,
+        ).select_related('member', 'group').order_by('member__name')
+        return Response(GrowthGroupMembershipSerializer(qs, many=True).data)
+
+    @action(detail=True, methods=['post'], url_path='members/sync')
+    def sync_members(self, request, pk=None):
+        """Define exatamente os membros ativos do GC."""
+        group = self.get_object()
+        serializer = SyncGroupMembersSerializer(
+            data=request.data,
+            context={'church': request.user.church},
+        )
+        serializer.is_valid(raise_exception=True)
+        desired = {m.id: m for m in serializer.validated_data.get('members', [])}
+        existing = {
+            m.member_id: m
+            for m in GrowthGroupMembership.objects.filter(group=group)
+        }
+        with transaction.atomic():
+            for member_id, member in desired.items():
+                membership = existing.get(member_id)
+                if membership is None:
+                    GrowthGroupMembership.objects.create(
+                        group=group,
+                        member=member,
+                        status=GrowthGroupMembership.Status.ACTIVE,
+                        created_by=request.user,
+                    )
+                elif not membership.is_active:
+                    membership.join()
+            for member_id, membership in existing.items():
+                if member_id not in desired and membership.is_active:
+                    membership.leave()
+        qs = GrowthGroupMembership.objects.filter(
+            group=group,
+            status=GrowthGroupMembership.Status.ACTIVE,
+        ).select_related('member', 'group').order_by('member__name')
+        return Response(GrowthGroupMembershipSerializer(qs, many=True).data)
+
+    @action(detail=False, methods=['get'], url_path='member-groups')
+    def member_groups(self, request):
+        """Inscrições de um membro específico (todas as situações)."""
+        church = request.user.church
+        member_id = request.query_params.get('member')
+        if not member_id or not str(member_id).isdigit():
+            raise ValidationError({'member': 'Informe o membro.'})
+        member = Member.objects.filter(pk=member_id, church=church).first()
+        if member is None:
+            raise NotFound('Membro não encontrado.')
+        qs = GrowthGroupMembership.objects.filter(
+            member=member,
+        ).select_related('member', 'group').order_by('group__name')
+        return Response(GrowthGroupMembershipSerializer(qs, many=True).data)
+
+    @action(detail=False, methods=['post'], url_path='sync-member')
+    def sync_member(self, request):
+        """Define exatamente os GCs ativos do membro informado."""
+        serializer = SyncMemberGroupsSerializer(
+            data=request.data,
+            context={'church': request.user.church},
+        )
+        serializer.is_valid(raise_exception=True)
+        member = serializer.validated_data['member']
+        groups = serializer.validated_data.get('groups', [])
+        desired = {g.id: g for g in groups}
+        existing = {
+            m.group_id: m
+            for m in GrowthGroupMembership.objects.filter(member=member)
+        }
+        with transaction.atomic():
+            for group_id, group in desired.items():
+                membership = existing.get(group_id)
+                if membership is None:
+                    GrowthGroupMembership.objects.create(
+                        group=group,
+                        member=member,
+                        status=GrowthGroupMembership.Status.ACTIVE,
+                        created_by=request.user,
+                    )
+                elif not membership.is_active:
+                    membership.join()
+            for group_id, membership in existing.items():
+                if group_id not in desired and membership.is_active:
+                    membership.leave()
+        qs = GrowthGroupMembership.objects.filter(
+            member=member,
+            status=GrowthGroupMembership.Status.ACTIVE,
+        ).select_related('member', 'group').order_by('group__name')
+        return Response(GrowthGroupMembershipSerializer(qs, many=True).data)
+
     @action(detail=False, methods=['get'])
     def stats(self, request):
         """Indicadores dos cards da dashboard executiva de GCs."""
@@ -1972,6 +2075,13 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
                     overlap_ids.add(a.id)
                     overlap_ids.add(b.id)
 
+        total_members = (
+            GrowthGroupMembership.objects.filter(
+                group__in=qs,
+                status=GrowthGroupMembership.Status.ACTIVE,
+            ).values('member').distinct().count()
+        )
+
         return Response(
             {
                 'total_active': total_active,
@@ -1980,6 +2090,7 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
                 'coverage': coverage,
                 'overlap_count': overlaps,
                 'overlap_ids': sorted(overlap_ids),
+                'total_members': total_members,
             }
         )
 

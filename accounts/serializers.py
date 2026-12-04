@@ -1375,6 +1375,7 @@ class GrowthGroupSerializer(serializers.ModelSerializer):
     host_name = serializers.CharField(source='host.name', read_only=True)
     weekday_display = serializers.CharField(source='get_weekday_display', read_only=True)
     address = serializers.SerializerMethodField(read_only=True)
+    member_count = serializers.IntegerField(read_only=True, default=0)
 
     class Meta:
         model = GrowthGroup
@@ -1383,7 +1384,7 @@ class GrowthGroupSerializer(serializers.ModelSerializer):
             'weekday', 'weekday_display', 'time',
             'cep', 'street', 'number', 'complement', 'neighborhood', 'city', 'state',
             'address', 'radius_meters', 'category', 'category_display', 'is_full',
-            'latitude', 'longitude', 'is_active',
+            'latitude', 'longitude', 'is_active', 'member_count',
             'created_by', 'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'church', 'created_by', 'created_at', 'updated_at']
@@ -1610,6 +1611,49 @@ class GrowthGroupMembershipSerializer(serializers.ModelSerializer):
             'status', 'status_display', 'joined_at', 'left_at',
             'created_at', 'updated_at',
         ]
+
+
+class SyncMemberGroupsSerializer(serializers.Serializer):
+    """Sincroniza os GCs de um membro com a lista informada.
+
+    Usado pela equipe no cadastro do membro: os grupos da lista que ainda não
+    estão ativos são criados/reativados e os que saíram da lista viram `LEFT`.
+    """
+
+    member = serializers.PrimaryKeyRelatedField(queryset=Member.objects.all())
+    groups = serializers.PrimaryKeyRelatedField(
+        queryset=GrowthGroup.objects.all(),
+        many=True,
+        required=False,
+    )
+
+    def validate_member(self, value):
+        church = self.context.get('church')
+        if church is not None and value.church_id != church.id:
+            raise serializers.ValidationError('Membro de outra igreja.')
+        return value
+
+    def validate_groups(self, value):
+        church = self.context.get('church')
+        if church is not None and any(g.church_id != church.id for g in value):
+            raise serializers.ValidationError('Grupo de outra igreja.')
+        return value
+
+
+class SyncGroupMembersSerializer(serializers.Serializer):
+    """Sincroniza os membros ativos de um GC com a lista informada."""
+
+    members = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(),
+        many=True,
+        required=False,
+    )
+
+    def validate_members(self, value):
+        church = self.context.get('church')
+        if church is not None and any(m.church_id != church.id for m in value):
+            raise serializers.ValidationError('Membro de outra igreja.')
+        return value
 
 
 class ChurchMinutesSerializer(serializers.ModelSerializer):

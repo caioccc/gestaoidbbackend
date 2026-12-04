@@ -8296,6 +8296,157 @@ class GrowthGroupMembershipTests(BaseChurchTestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
         self.assertIn('GC Esperanca', [g['name'] for g in resp.data])
 
+    def _staff(self, role):
+        return self._user(f'gc-{role.lower()}@teste.com', church=self.sede, role=role)
+
+    def _second_group(self):
+        return GrowthGroup.objects.create(
+            church=self.sede, name='GC Dois', leader=self.leader,
+            weekday=GrowthGroup.DEFAULT_WEEKDAY, time='20:00:00',
+        )
+
+    def test_member_count_counts_only_active_memberships(self):
+        GrowthGroupMembership.objects.create(group=self.group, member=self.member)
+        left = Member.objects.create(
+            church=self.sede, name='Saiu do GC', status=Member.Status.ACTIVE,
+        )
+        GrowthGroupMembership.objects.create(
+            group=self.group, member=left,
+            status=GrowthGroupMembership.Status.LEFT,
+        )
+
+        resp = self._client(self.user).get(reverse('growth-group-list'))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        row = next(g for g in resp.data if g['id'] == self.group.pk)
+        self.assertEqual(row['member_count'], 1)
+
+    def test_stats_reports_distinct_active_members(self):
+        GrowthGroupMembership.objects.create(group=self.group, member=self.member)
+        other = Member.objects.create(
+            church=self.sede, name='Outro Ativo', status=Member.Status.ACTIVE,
+        )
+        GrowthGroupMembership.objects.create(group=self.group, member=other)
+        GrowthGroupMembership.objects.create(
+            group=self._second_group(), member=self.member,
+        )
+
+        resp = self._client(self.user).get(reverse('growth-group-stats'))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertEqual(resp.data['total_members'], 2)
+
+    def test_group_members_lists_only_active(self):
+        GrowthGroupMembership.objects.create(group=self.group, member=self.member)
+        left = Member.objects.create(
+            church=self.sede, name='Saiu do GC', status=Member.Status.ACTIVE,
+        )
+        GrowthGroupMembership.objects.create(
+            group=self.group, member=left,
+            status=GrowthGroupMembership.Status.LEFT,
+        )
+
+        resp = self._client(self.user).get(
+            reverse('growth-group-members', args=[self.group.pk])
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertEqual([m['member'] for m in resp.data], [self.member.pk])
+
+    def test_member_groups_lists_memberships_of_member(self):
+        GrowthGroupMembership.objects.create(group=self.group, member=self.member)
+
+        resp = self._client(self.user).get(
+            reverse('growth-group-member-groups'), {'member': self.member.pk},
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertEqual([m['group'] for m in resp.data], [self.group.pk])
+
+    def test_sync_member_sets_exact_groups_and_preserves_history(self):
+        secretaria = self._staff(ChurchMembership.Role.SECRETARIA)
+        second = self._second_group()
+        original = GrowthGroupMembership.objects.create(
+            group=self.group, member=self.member,
+        )
+
+        resp = self._client(secretaria).post(
+            reverse('growth-group-sync-member'),
+            {'member': self.member.pk, 'groups': [second.pk]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertEqual([m['group'] for m in resp.data], [second.pk])
+        original.refresh_from_db()
+        self.assertEqual(original.status, GrowthGroupMembership.Status.LEFT)
+
+        resp = self._client(secretaria).post(
+            reverse('growth-group-sync-member'),
+            {'member': self.member.pk, 'groups': [self.group.pk, second.pk]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertEqual(
+            {m['group'] for m in resp.data}, {self.group.pk, second.pk},
+        )
+        original.refresh_from_db()
+        self.assertEqual(original.status, GrowthGroupMembership.Status.ACTIVE)
+        self.assertIsNone(original.left_at)
+
+    def test_sync_member_rejects_foreign_group(self):
+        secretaria = self._staff(ChurchMembership.Role.SECRETARIA)
+        other_church = Church.objects.create(
+            name='Outra Igreja 2', church_type=Church.ChurchType.INDEPENDENT,
+            status='ACTIVE', is_approved=True,
+        )
+        other_leader = Member.objects.create(
+            church=other_church, name='Lider Fora 2',
+        )
+        foreign = GrowthGroup.objects.create(
+            church=other_church, name='GC Fora 2', leader=other_leader,
+            weekday=GrowthGroup.DEFAULT_WEEKDAY, time='20:00:00',
+        )
+
+        resp = self._client(secretaria).post(
+            reverse('growth-group-sync-member'),
+            {'member': self.member.pk, 'groups': [foreign.pk]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, resp.data)
+
+    def test_treasurer_can_sync_member(self):
+        tesoureiro = self._staff(ChurchMembership.Role.TESOUREIRO)
+        resp = self._client(tesoureiro).post(
+            reverse('growth-group-sync-member'),
+            {'member': self.member.pk, 'groups': [self.group.pk]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+
+    def test_ordinary_member_cannot_sync_member(self):
+        resp = self._client(self.user).post(
+            reverse('growth-group-sync-member'),
+            {'member': self.member.pk, 'groups': [self.group.pk]},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_sync_group_sets_exact_active_members(self):
+        secretaria = self._staff(ChurchMembership.Role.SECRETARIA)
+        other = Member.objects.create(
+            church=self.sede, name='Outro Membro', status=Member.Status.ACTIVE,
+        )
+        GrowthGroupMembership.objects.create(group=self.group, member=self.member)
+
+        resp = self._client(secretaria).post(
+            reverse('growth-group-sync-members', args=[self.group.pk]),
+            {'members': [other.pk]}, format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.data)
+        self.assertEqual([m['member'] for m in resp.data], [other.pk])
+        self.assertEqual(
+            GrowthGroupMembership.objects.get(
+                group=self.group, member=self.member,
+            ).status,
+            GrowthGroupMembership.Status.LEFT,
+        )
+
 
 class MemberUserLinkTests(BaseChurchTestCase):
     """Conta de acesso (Member.user) e o recorte de alertas do MEMBRO.
