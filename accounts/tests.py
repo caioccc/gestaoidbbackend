@@ -5030,6 +5030,7 @@ class ChurchPublicLinkTests(BaseChurchTestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         data = resp.data
         self.assertEqual(data['church']['name'], self.sede.name)
+        self.assertEqual(data['church']['slug'], self.sede.slug)
         self.assertEqual(data['church']['state'], 'PB')
         self.assertIn('1c7ed6', data['church']['theme_color'])
 
@@ -5116,6 +5117,24 @@ class ChurchPublicLinkTests(BaseChurchTestCase):
         url = reverse('public-church-links', args=[self.sede.slug])
         resp = self.client.get(url)
         self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_sitemap_lists_only_enabled_slugs(self):
+        enabled = Church.objects.create(
+            name='Igreja Pública', church_type=Church.ChurchType.INDEPENDENT,
+            status='ACTIVE', is_approved=True, city='A', state='PB',
+        )
+        disabled = Church.objects.create(
+            name='Igreja Privada', church_type=Church.ChurchType.INDEPENDENT,
+            status='ACTIVE', is_approved=True, city='B', state='PB',
+            public_links_enabled=False,
+        )
+        resp = self.client.get(reverse('public-church-links-sitemap'))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        by_slug = {row['slug']: row for row in resp.data}
+        self.assertIn(enabled.slug, by_slug)
+        self.assertNotIn(disabled.slug, by_slug)
+        self.assertIn('updated_at', by_slug[enabled.slug])
+        self.assertNotIn(self.sede.links_hash, by_slug)
 
     # --- contador de cliques ---
     def test_click_increments_atomically(self):

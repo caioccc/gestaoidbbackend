@@ -3633,6 +3633,22 @@ class PublicChurchLinksView(APIView):
         )
 
 
+class PublicChurchLinksSitemapView(APIView):
+    """Lista slugs públicos habilitados para alimentar o sitemap.xml."""
+
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        churches = (
+            Church.objects.filter(public_links_enabled=True)
+            .exclude(slug='')
+            .values('slug', 'updated_at')
+            .order_by('slug')
+        )
+        return Response(list(churches))
+
+
 class PublicChurchLinkClickView(APIView):
     """Incrementa (de forma atômica) o contador de cliques de um link."""
 

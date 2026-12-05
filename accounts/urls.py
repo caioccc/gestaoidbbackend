@@ -295,6 +295,11 @@ urlpatterns = [
         name='public-minutes-pdf',
     ),
     path(
+        'public/churches/links-sitemap/',
+        viewsets.PublicChurchLinksSitemapView.as_view(),
+        name='public-church-links-sitemap',
+    ),
+    path(
         'public/churches/<str:slug>/links/',
         viewsets.PublicChurchLinksView.as_view(),
         name='public-church-links',

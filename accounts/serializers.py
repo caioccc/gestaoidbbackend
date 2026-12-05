@@ -2331,6 +2331,7 @@ class PublicChurchLinksSerializer(serializers.Serializer):
     def get_church(self, obj):
         church = obj['church']
         return {
+            'slug': church.slug,
             'name': church.name,
             'city': church.city,
             'state': church.state,
