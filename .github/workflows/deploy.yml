@@ -76,16 +76,29 @@ jobs:
           REVISION="$(git rev-parse HEAD)"
           echo "$HEROKU_API_KEY" | docker login \
             --username=_ --password-stdin registry.heroku.com
+          # O registry do Heroku aceita apenas manifest de imagem única.
+          # O BuildKit adiciona, por padrão, atestados de proveniência/SBOM em
+          # um manifest list, que o Heroku rejeita com "unsupported".
           docker build \
             --pull \
             --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
             --label "org.opencontainers.image.revision=${REVISION}" \
             -t "registry.heroku.com/${HEROKU_APP_NAME}/web:latest" \
             .
           docker push "registry.heroku.com/${HEROKU_APP_NAME}/web:latest"
-          IMAGE_ID="$(docker inspect \
-            "registry.heroku.com/${HEROKU_APP_NAME}/web:latest" \
-            --format='{{.Id}}')"
+          # O formation API espera o digest da *configuração* da imagem
+          # (o mesmo valor que `docker inspect --format '{{.Id}}'` retorna no
+          # image store clássico). No store do containerd, usado nos runners
+          # do GitHub, `.Id` é o digest do manifest e o Heroku responde 404.
+          # Lemos o manifest publicado no registry, como o CLI do Heroku faz.
+          IMAGE_ID="$(curl --fail-with-body --silent --show-error \
+            -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+            -H "Authorization: Basic $(printf ':%s' "${HEROKU_API_KEY}" | base64 | tr -d '\n')" \
+            "https://registry.heroku.com/v2/${HEROKU_APP_NAME}/web/manifests/latest" \
+            | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d.get("schemaVersion") == 2; print(d["config"]["digest"])')"
+          echo "Imagem publicada: config ${IMAGE_ID}"
           echo "IMAGE_ID=${IMAGE_ID}" >> "$GITHUB_ENV"
 
       - name: Aplicar release no Heroku
@@ -101,6 +114,7 @@ jobs:
             -H "Content-Type: application/json" \
             --data "{\"updates\":[{\"type\":\"web\",\"docker_image\":\"${IMAGE_ID}\"}]}" \
             "https://api.heroku.com/apps/${HEROKU_APP_NAME}/formation"
+          echo "Release aplicada com a imagem ${IMAGE_ID}"
 
       - name: Verificar formação ativa
         env:
