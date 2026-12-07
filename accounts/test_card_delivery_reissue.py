@@ -13,6 +13,7 @@ from accounts.card_fields import (
     CARD_KEYS,
     CARD_SCHEMA_VERSION,
     build_card_snapshot,
+    diff_card_snapshot,
 )
 from accounts.card_links import _card_member_payload
 from accounts.factories import make_church, make_member, make_user_with_membership
@@ -57,6 +58,31 @@ class CardDeliveryReissueTests(TestCase):
         self.assertEqual(build_card_snapshot(self.member)['schema_version'], CARD_SCHEMA_VERSION)
         self.assertIn('church.card_valid_until', CARD_KEYS)
         self.assertTrue(CARD_CHURCH_KEYS)
+
+    def test_legacy_snapshot_defaults_photo_position_to_center(self):
+        snapshot = build_card_snapshot(self.member)
+        snapshot['schema_version'] = 1
+        snapshot['values'].pop('member.photo_position_x')
+        snapshot['values'].pop('member.photo_position_y')
+        snapshot['policies'].pop('member.photo_position_x')
+        snapshot['policies'].pop('member.photo_position_y')
+
+        self.assertEqual(
+            diff_card_snapshot(snapshot, build_card_snapshot(self.member)),
+            [],
+        )
+
+    def test_photo_position_change_requires_card_resend(self):
+        self._deliver()
+        self.member.photo_position_x = 25
+        self.member.save(update_fields=['photo_position_x'])
+        self.member.refresh_from_db()
+
+        self.assertTrue(self.member.card_digital_needs_resend)
+        self.assertIn(
+            'member.photo_position_x',
+            self.member.card_digital_changed_fields,
+        )
 
     def test_member_change_after_delivery_marks_needs_resend(self):
         self._deliver()

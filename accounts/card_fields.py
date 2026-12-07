@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-CARD_SCHEMA_VERSION = 1
+CARD_SCHEMA_VERSION = 2
 
 POLICY_RESEND = 'resend'
 POLICY_INFORMATIONAL = 'informational'
@@ -31,6 +31,8 @@ class CardField:
 CARD_FIELDS = (
     CardField('member.name', 'member', 'name'),
     CardField('member.photo', 'member', 'photo'),
+    CardField('member.photo_position_x', 'member', 'photo_position_x'),
+    CardField('member.photo_position_y', 'member', 'photo_position_y'),
     CardField('member.birth_date', 'member', 'birth_date'),
     CardField('member.baptism_date', 'member', 'baptism_date'),
     CardField('member.cpf', 'member', 'cpf'),
@@ -140,7 +142,10 @@ def _policy_for(key: str, old_policies: dict, current_policies: dict) -> str:
 
 def diff_card_snapshot(snapshot: dict | None, current: dict) -> list[dict]:
     """Compara a versão entregue com a atual, incluindo campos novos/removidos."""
-    old_values = snapshot_values(snapshot)
+    old_values = dict(snapshot_values(snapshot))
+    if snapshot and snapshot.get('schema_version', 1) < 2:
+        old_values.setdefault('member.photo_position_x', '50')
+        old_values.setdefault('member.photo_position_y', '50')
     current_values = current.get('values', {})
     old_policies = snapshot_policies(snapshot)
     current_policies = current.get('policies', {})
