@@ -67,6 +67,7 @@ INSTALLED_APPS = [
     'events',
     'finance',
     'music',
+    'schedules',
     'media_library',
 ]
 

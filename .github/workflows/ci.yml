@@ -33,5 +33,5 @@ jobs:
           python manage.py makemigrations --check --dry-run
       - name: Testes com cobertura
         run: |
-          coverage run --source=accounts,core,finance,music,events,boletim manage.py test
+          coverage run --source=accounts,core,finance,music,events,boletim,schedules manage.py test
           coverage report --fail-under=80

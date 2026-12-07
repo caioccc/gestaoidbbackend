@@ -2786,6 +2786,12 @@ AUDIT_METADATA_ALLOWED_KEYS = frozenset({
     'recipient_phone_masked',
     'attempts',
     'max_attempts',
+    # Central de Escalas: apenas identificadores operacionais.
+    'department_id',
+    'schedule_id',
+    'allocation_id',
+    'swap_id',
+    'version',
 })
 
 

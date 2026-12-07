@@ -270,16 +270,37 @@ class MinistryViewSet(viewsets.ModelViewSet):
 
 
 class VolunteerRosterViewSet(viewsets.ModelViewSet):
-    """Escalas de voluntários.
+    """Escalas de voluntários (legado, somente leitura).
 
-    - `GET .../rosters/?month=YYYY-MM` lista os cultos do mês.
-    - `POST .../rosters/` cria a escala e permite `assignments` inline.
-    - `GET .../rosters/<id>/export-text/` texto para o WhatsApp da equipe.
-    - `GET .../rosters/<id>/board/` quadro agrupado por ministério.
-    - `POST/PUT/DELETE .../rosters/<id>/setlist/` substitui a setlist do culto.
+    A edição foi movida para a Central de Escalas (`/api/schedules/`). Este
+    endpoint permanece para consulta e exportação do histórico do Louvor.
+    A gestão da setlist do culto continua disponível em `manage_setlist`.
     """
 
     pagination_class = None
+
+    def _read_only(self, request, *args, **kwargs):
+        return Response(
+            {
+                'detail': (
+                    'As escalas do Louvor agora são somente leitura. '
+                    'Use a Central de Escalas em /schedules.'
+                ),
+            },
+            status=status.HTTP_405_METHOD_NOT_ALLOWED,
+        )
+
+    def create(self, request, *args, **kwargs):
+        return self._read_only(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        return self._read_only(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        return self._read_only(request, *args, **kwargs)
+
+    def destroy(self, request, *args, **kwargs):
+        return self._read_only(request, *args, **kwargs)
 
     def get_serializer_class(self):
         if self.action in ('create', 'update', 'partial_update'):
@@ -443,7 +464,12 @@ class VolunteerRosterViewSet(viewsets.ModelViewSet):
         return Response(WorshipSetlistSerializer(setlist).data)
 
 
-class RosterAssignmentViewSet(viewsets.ModelViewSet):
+class RosterAssignmentViewSet(viewsets.ReadOnlyModelViewSet):
+    """Atribuições das escalas legadas (somente leitura).
+
+    A edição foi movida para a Central de Escalas (`/api/schedules/`).
+    """
+
     serializer_class = RosterAssignmentSerializer
     permission_classes = [IsChurchRole(*MANAGER_ROLES)]
     pagination_class = None
