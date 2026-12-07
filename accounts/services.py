@@ -1431,6 +1431,8 @@ def compute_secretary_actions(church, today=None):
             'member_id': member.id,
             'name': member.name,
             'photo': cloudinary_url(getattr(member, 'photo', None)),
+            'photo_position_x': member.photo_position_x,
+            'photo_position_y': member.photo_position_y,
             'phone': member.phone,
             'lifecycle_stage': member.lifecycle_stage,
             'category_hint': category_hint,
@@ -2168,12 +2170,12 @@ def build_sunday_school_report_pdf(church, report) -> bytes:
 MEMBER_PROFILE_OPTIONAL_FIELDS = (
     'birth_date', 'baptism_date', 'cpf', 'born_in_city',
     'born_in_state', 'marital_status',
-    'marriage_date', 'father_name', 'mother_name', 'church_entry',
+    'marriage_date', 'mother_name', 'church_entry',
     'street', 'number', 'neighborhood', 'city', 'state', 'cep',
 )
 
-# Formas de entrada em que a data de batismo é esperada.
-BAPTISM_DATE_ENTRIES = ('BATISMO', 'TRANSFERENCIA')
+# A data pode ser informada para ambos os casos, mas só é pendência para batismo.
+BAPTISM_DATE_ENTRIES = ('BATISMO',)
 
 MEMBER_DUPLICATE_FIELDS = (
     ('name_duplicate', 'name', 'name'),
@@ -2362,13 +2364,6 @@ def submission_analysis(submission, index=None):
     _add_duplicate_issues(
         issues, index, submission.member_id, duplicate_fields, severity='alert',
     )
-
-    father = str(data.get('father_name') or '').strip()
-    if father and not _analysis_matches(index, 'name', father, submission.member_id):
-        issues.append(_analysis_issue(
-            'father_without_registration', 'alert', names=[father],
-            fields=['father_name'],
-        ))
 
     mother = str(data.get('mother_name') or '').strip()
     if mother and not _analysis_matches(index, 'name', mother, submission.member_id):

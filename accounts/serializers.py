@@ -858,6 +858,12 @@ class MemberSerializer(serializers.ModelSerializer):
     card_link_blocked = serializers.SerializerMethodField()
     card_digital_state = serializers.SerializerMethodField()
     photo = MemberPhotoField(required=False, allow_null=True)
+    photo_position_x = serializers.IntegerField(
+        min_value=0, max_value=100, required=False,
+    )
+    photo_position_y = serializers.IntegerField(
+        min_value=0, max_value=100, required=False,
+    )
     ministry_areas = serializers.PrimaryKeyRelatedField(
         queryset=MinistryArea.objects.all(),
         many=True,
@@ -901,6 +907,7 @@ class MemberSerializer(serializers.ModelSerializer):
             'card_digital_state', 'card_link_blocked',
             'church_entry', 'church_entry_display', 'church_entry_other',
             'ministry_areas', 'ministry_areas_display', 'photo',
+            'photo_position_x', 'photo_position_y',
             'relatives',
             'status', 'status_display', 'notes',
             'how_known', 'wants_visit',

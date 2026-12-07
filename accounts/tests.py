@@ -2104,6 +2104,8 @@ class MinistryAreaAndMemberTests(BaseChurchTestCase):
         client = self._client(self._pastor())
         payload = {
             'name': 'João Pedro',
+            'photo_position_x': 25,
+            'photo_position_y': 70,
             'photo': (
                 'data:image/png;base64,'
                 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC'
@@ -2113,8 +2115,12 @@ class MinistryAreaAndMemberTests(BaseChurchTestCase):
         resp = client.post(reverse('member-self-list'), payload, format='json')
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
         self.assertTrue(resp.data['photo'])
+        self.assertEqual(resp.data['photo_position_x'], 25)
+        self.assertEqual(resp.data['photo_position_y'], 70)
         member = Member.objects.get(pk=resp.data['id'])
         self.assertTrue(member.photo)
+        self.assertEqual(member.photo_position_x, 25)
+        self.assertEqual(member.photo_position_y, 70)
 
     def test_members_scoped_to_church(self):
         outra = Church.objects.create(
@@ -9020,7 +9026,7 @@ class MemberRegistrationAnalysisTests(BaseChurchTestCase):
     def test_missing_fields_baptism_date_depends_on_church_entry(self):
         for entry, expected in (
             (Member.ChurchEntry.BATISMO, True),
-            (Member.ChurchEntry.TRANSFERENCIA, True),
+            (Member.ChurchEntry.TRANSFERENCIA, False),
             (Member.ChurchEntry.ACLAMACAO, False),
             (Member.ChurchEntry.RECONCILIACAO, False),
             (Member.ChurchEntry.OUTRO, False),
@@ -9031,6 +9037,11 @@ class MemberRegistrationAnalysisTests(BaseChurchTestCase):
                 self.member.baptism_date = None
                 self.member.save(update_fields=['church_entry', 'baptism_date'])
                 self.assertEqual('baptism_date' in self._missing_fields(), expected)
+
+    def test_missing_fields_does_not_include_father_name(self):
+        self.member.father_name = ''
+        self.member.save(update_fields=['father_name'])
+        self.assertNotIn('father_name', self._missing_fields())
 
     def test_member_detail_reports_missing_phone_as_critical(self):
         member = Member.objects.create(
@@ -9087,7 +9098,7 @@ class SubmissionRegistrationAnalysisTests(PublicMemberFormAndQrTests):
         self.assertIn('name_exists', codes)
         self.assertIn('cpf_exists', codes)
         self.assertIn('email_exists', codes)
-        self.assertIn('father_without_registration', codes)
+        self.assertNotIn('father_without_registration', codes)
         self.assertIn('mother_without_registration', codes)
         self.assertIn('relatives_without_registration', codes)
         self.assertNotIn('rg_exists', codes)

@@ -536,6 +536,16 @@ class Member(models.Model):
         null=True,
         blank=True,
     )
+    photo_position_x = models.PositiveSmallIntegerField(
+        'Posição horizontal da foto',
+        default=50,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
+    photo_position_y = models.PositiveSmallIntegerField(
+        'Posição vertical da foto',
+        default=50,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+    )
     status = models.CharField(
         'Status', max_length=20, choices=Status.choices, default=Status.ACTIVE,
     )

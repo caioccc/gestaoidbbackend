@@ -1019,6 +1019,8 @@ def _card_member_payload(member):
     return {
         'name': member.name,
         'photo': cloudinary_url(getattr(member, 'photo', None)),
+        'photo_position_x': member.photo_position_x,
+        'photo_position_y': member.photo_position_y,
         'birth_date': _format_card_date(member.birth_date),
         'baptism_date': _format_card_date(member.baptism_date),
         'cpf': member.cpf or '',
