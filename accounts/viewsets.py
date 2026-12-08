@@ -3819,13 +3819,28 @@ class MemberSubmissionReviewView(APIView):
     @staticmethod
     def _create_relatives(member, relatives):
         for rel in relatives:
-            MemberRelative.objects.create(
+            name = (rel.get('name') or '').strip()
+            birth_date = rel.get('birth_date') or None
+            created = MemberRelative.objects.create(
                 member=member,
-                name=(rel.get('name') or '').strip(),
+                name=name,
                 kinship=rel.get('kinship'),
-                birth_date=rel.get('birth_date') or None,
+                birth_date=birth_date,
                 phone=(rel.get('phone') or '').strip(),
+                linked_member=services.find_member_for_relative(
+                    member.church,
+                    name,
+                    birth_date,
+                    exclude_member_id=member.id,
+                ),
             )
+            if created.linked_member_id:
+                try:
+                    services.sync_reciprocal_relative(created)
+                except ValueError:
+                    # FILHO sem escolha explícita: mantém o vínculo para foto,
+                    # mas não cria a relação recíproca ambígua.
+                    pass
 
 
 class BirthdayMembersView(APIView):
