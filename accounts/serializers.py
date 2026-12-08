@@ -818,22 +818,79 @@ class MemberRelativeSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'kinship', 'birth_date', 'phone', 'is_guardian',
             'linked_member', 'linked_member_name',
+            'reciprocal_kinship', 'linked_reciprocal_kinship',
         ]
-        read_only_fields = ['linked_member_name']
+        read_only_fields = ['linked_member_name', 'linked_reciprocal_kinship']
 
     id = serializers.IntegerField(required=False, allow_null=True)
     linked_member_name = serializers.SerializerMethodField()
+    reciprocal_kinship = serializers.CharField(
+        required=False, allow_blank=True, allow_null=True, write_only=True,
+    )
+    linked_reciprocal_kinship = serializers.SerializerMethodField()
 
     def get_linked_member_name(self, obj):
         return obj.linked_member.name if obj.linked_member else ''
 
+    def get_linked_reciprocal_kinship(self, obj):
+        member_id = getattr(obj, 'member_id', None)
+        linked_id = getattr(obj, 'linked_member_id', None)
+        if not member_id or not linked_id:
+            return None
+        cache = self.context.get('_linked_reciprocal_cache')
+        if cache is None:
+            cache = {}
+            self.context['_linked_reciprocal_cache'] = cache
+        key = (member_id, linked_id)
+        if key not in cache:
+            cache[key] = (
+                MemberRelative.objects.filter(
+                    member_id=linked_id,
+                    linked_member_id=member_id,
+                )
+                .order_by('id')
+                .values_list('kinship', flat=True)
+                .first()
+            )
+        return cache[key]
+
     def validate_linked_member(self, value):
         church = self.context.get('church')
-        if value is not None and church is not None and value.church_id != church.id:
+        if value is None:
+            return value
+        if church is not None and value.church_id != church.id:
             raise serializers.ValidationError(
                 'O membro vinculado precisa ser da mesma igreja.'
             )
+        if value.is_sentinel:
+            raise serializers.ValidationError(
+                'O membro vinculado não pode ser o registro sentinela.'
+            )
+        if self.instance is not None and value.pk == self.instance.member_id:
+            raise serializers.ValidationError(
+                'Um membro não pode ser parente de si mesmo.'
+            )
         return value
+
+    def validate(self, attrs):
+        explicit = attrs.get('reciprocal_kinship')
+        kinship = attrs.get('kinship', getattr(self.instance, 'kinship', ''))
+        linked = attrs.get(
+            'linked_member',
+            getattr(self.instance, 'linked_member', None),
+        )
+        if (
+            explicit
+            and linked is not None
+            and kinship == MemberRelative.Kinship.FILHO
+            and explicit not in services.PARENT_KINSHIPS
+        ):
+            raise serializers.ValidationError({
+                'reciprocal_kinship': [
+                    'Informe se o membro é pai ou mãe no vínculo recíproco.'
+                ],
+            })
+        return attrs
 
     def validate_name(self, value):
         value = (value or '').strip()
@@ -1149,20 +1206,76 @@ class MemberSerializer(serializers.ModelSerializer):
         else:
             self._discipler_reassigned = False
 
+    def _apply_linked_member_data(self, relative):
+        """Deriva nome, nascimento e telefone do membro vinculado."""
+        if not relative.linked_member_id:
+            return
+        linked = relative.linked_member
+        if linked.pk == relative.member_id:
+            raise serializers.ValidationError({
+                'linked_member': ['Um membro não pode ser parente de si mesmo.'],
+            })
+        if linked.is_sentinel:
+            raise serializers.ValidationError({
+                'linked_member': [
+                    'O membro vinculado não pode ser o registro sentinela.'
+                ],
+            })
+        relative.name = linked.name
+        relative.birth_date = linked.birth_date
+        relative.phone = linked.phone
+
+    def _sync_relative_reciprocal(self, relative, reciprocal=None):
+        """Reconcilia a relação espelhada, traduzindo erro para a API."""
+        try:
+            return services.sync_reciprocal_relative(
+                relative,
+                reciprocal=reciprocal,
+            )
+        except ValueError as exc:
+            raise serializers.ValidationError({
+                'reciprocal_kinship': [str(exc)],
+            }) from exc
+
     def _sync_relatives(self, instance, relatives):
-        """Sincroniza a lista de parentes: cria, atualiza (por id) e remove os ausentes."""
-        incoming_ids = set()
+        """Sincroniza a lista de parentes: cria, atualiza (por id) e remove os ausentes.
+
+        O vínculo explícito (`linked_member`) ou inferido por nome + nascimento
+        cria a relação espelhada no outro cadastro e mantém os dados derivados
+        do membro (nome, nascimento e telefone) em ambos os lados.
+
+        A remoção acontece antes do processamento da lista: assim, um parente
+        recriado no mesmo lote não apaga a relação espelhada que acabou de ser
+        criada do outro lado.
+        """
+        kept_ids = set()
+        for data in relatives:
+            rel_id = data.get('id')
+            if rel_id:
+                kept_ids.add(int(rel_id))
+        removed = list(instance.relatives.exclude(pk__in=kept_ids))
+        for rel in removed:
+            if rel.linked_member_id:
+                services.remove_reciprocal_relations(
+                    instance.id, rel.linked_member_id,
+                )
+        instance.relatives.exclude(pk__in=kept_ids).delete()
+
         seen = set()
         for data in relatives:
+            reciprocal = data.pop('reciprocal_kinship', None)
             rel_id = data.pop('id', None)
             rel_id = int(rel_id) if rel_id else None
             if rel_id is not None and rel_id in seen:
                 continue
             seen.add(rel_id)
             if rel_id is not None:
-                rel = MemberRelative.objects.filter(pk=rel_id, member=instance).first()
+                rel = MemberRelative.objects.filter(
+                    pk=rel_id, member=instance,
+                ).first()
                 if rel is None:
                     continue
+                previous_linked_id = rel.linked_member_id
                 for field in (
                     'name', 'kinship', 'birth_date', 'phone', 'is_guardian',
                     'linked_member',
@@ -1179,8 +1292,17 @@ class MemberSerializer(serializers.ModelSerializer):
                         rel.birth_date,
                         exclude_member_id=instance.id,
                     )
+                self._apply_linked_member_data(rel)
                 rel.save()
-                incoming_ids.add(rel.id)
+                if (
+                    previous_linked_id
+                    and previous_linked_id != rel.linked_member_id
+                ):
+                    services.remove_reciprocal_relations(
+                        instance.id, previous_linked_id,
+                    )
+                if rel.linked_member_id:
+                    self._sync_relative_reciprocal(rel, reciprocal)
             else:
                 if 'linked_member' not in data:
                     data['linked_member'] = services.find_member_for_relative(
@@ -1189,9 +1311,11 @@ class MemberSerializer(serializers.ModelSerializer):
                         data.get('birth_date'),
                         exclude_member_id=instance.id,
                     )
-                rel = MemberRelative.objects.create(member=instance, **data)
-                incoming_ids.add(rel.id)
-        instance.relatives.exclude(pk__in=incoming_ids).delete()
+                rel = MemberRelative(member=instance, **data)
+                self._apply_linked_member_data(rel)
+                rel.save()
+                if rel.linked_member_id:
+                    self._sync_relative_reciprocal(rel, reciprocal)
 
     def create(self, validated_data):
         relatives = validated_data.pop('relatives', [])
@@ -1203,8 +1327,8 @@ class MemberSerializer(serializers.ModelSerializer):
             user = getattr(request, 'user', None)
             if getattr(user, 'is_authenticated', False):
                 validated_data.setdefault('discipler_assigned_by', user)
-        member = super().create(validated_data)
         with transaction.atomic():
+            member = super().create(validated_data)
             if relatives:
                 self._sync_relatives(member, list(relatives))
             if not member.card_number:
@@ -1221,9 +1345,10 @@ class MemberSerializer(serializers.ModelSerializer):
             user = getattr(request, 'user', None)
             if getattr(user, 'is_authenticated', False):
                 validated_data['discipler_assigned_by'] = user
-        member = super().update(instance, validated_data)
-        if relatives is not None:
-            self._sync_relatives(member, list(relatives))
+        with transaction.atomic():
+            member = super().update(instance, validated_data)
+            if relatives is not None:
+                self._sync_relatives(member, list(relatives))
         address_fields = {
             'street', 'number', 'complement', 'neighborhood',
             'city', 'state', 'cep',
@@ -1744,6 +1869,14 @@ class PublicQrValidationSerializer(serializers.Serializer):
         }
 
 
+class PublicMemberRelativeSerializer(serializers.ModelSerializer):
+    """Parente exposto no prefill público, sem revelar o membro vinculado."""
+
+    class Meta:
+        model = MemberRelative
+        fields = ['id', 'name', 'kinship', 'birth_date', 'phone', 'is_guardian']
+
+
 class PublicMemberFormPrefillSerializer(serializers.ModelSerializer):
     """Dados já cadastrados para o link privado de conclusão do cadastro."""
 
@@ -1751,7 +1884,7 @@ class PublicMemberFormPrefillSerializer(serializers.ModelSerializer):
     baptism_date = serializers.DateField(format='%Y-%m-%d', read_only=True)
     marriage_date = serializers.DateField(format='%Y-%m-%d', read_only=True)
     photo = MemberPhotoField(read_only=True)
-    relatives = MemberRelativeSerializer(many=True, read_only=True)
+    relatives = PublicMemberRelativeSerializer(many=True, read_only=True)
 
     class Meta:
         model = Member

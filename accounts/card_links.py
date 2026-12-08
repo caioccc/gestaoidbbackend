@@ -575,16 +575,31 @@ def adult_phones(member):
 def guardian_groups(minor):
     """Agrupa responsáveis autorizados do menor pelo telefone normalizado."""
     groups = {}
-    relatives = MemberRelative.objects.filter(
-        member=minor,
-        is_guardian=True,
-    ).order_by('name')
+    relatives = (
+        MemberRelative.objects.filter(
+            member=minor,
+            is_guardian=True,
+        )
+        .select_related('linked_member')
+        .order_by('name')
+    )
     for relative in relatives:
         normalized = _phone(relative.phone)
         if not normalized:
             continue
         groups.setdefault(normalized, []).append(relative)
     return groups
+
+
+def _first_linked_photo(relatives):
+    """Primeira foto disponível entre os membros vinculados do grupo."""
+    from .services import cloudinary_url  # noqa: PLC0415
+
+    for relative in relatives:
+        linked = relative.linked_member
+        if linked and getattr(linked, 'photo', None):
+            return cloudinary_url(linked.photo)
+    return ''
 
 
 def guardian_scope(minor, guardian_relatives) -> FamilyScope:
@@ -729,9 +744,7 @@ def build_staff_options(member) -> dict:
                 'names': [r.name for r in relatives],
                 'kinships': [r.kinship for r in relatives],
                 'phone': format_phone_display(normalized),
-                'photo': cloudinary_url(
-                    getattr(relatives[0].linked_member, 'photo', None)
-                ) if relatives and relatives[0].linked_member else '',
+                'photo': _first_linked_photo(relatives),
                 'scope_preview': scope.preview(),
                 'max_attempts': MINOR_MAX_ATTEMPTS,
                 'available': not base_codes,

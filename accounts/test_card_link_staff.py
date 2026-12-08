@@ -516,3 +516,90 @@ class CardLinkStaffTests(TestCase):
         )
 
         self.assertEqual(response.status_code, 404)
+
+
+class CardLinkAvatarTests(TestCase):
+    """Foto correta por pessoa no modal de compartilhamento (US2)."""
+
+    def setUp(self):
+        self.church = make_church(
+            'Igreja Avatar',
+            card_valid_until=timezone.localdate() + timedelta(days=365),
+        )
+        self.staff = make_user_with_membership(
+            STAFF_EMAIL,
+            self.church,
+            ChurchMembership.Role.SECRETARIA,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.staff)
+        self.photo_member = make_member(
+            self.church,
+            name='Responsável Com Foto',
+            birth_date=date(1985, 1, 1),
+            phone='(83) 91111-0001',
+            photo='members/parent.png',
+        )
+
+    def test_guardian_group_uses_first_available_linked_photo(self):
+        minor = make_member(
+            self.church,
+            name='Menor Fictício',
+            birth_date=date(2015, 1, 1),
+            phone='',
+        )
+        MemberRelative.objects.create(
+            member=minor,
+            name='A Sem Vínculo',
+            kinship=MemberRelative.Kinship.PAI,
+            phone='(83) 92222-0002',
+            is_guardian=True,
+        )
+        MemberRelative.objects.create(
+            member=minor,
+            name='Z Com Vínculo',
+            kinship=MemberRelative.Kinship.MAE,
+            phone='(83) 92222-0002',
+            is_guardian=True,
+            linked_member=self.photo_member,
+        )
+
+        response = self.client.get(
+            reverse('member-card-link-options', args=[minor.id]),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        guardians = response.json()['minor_options']['guardians']
+        group = next(
+            item for item in guardians
+            if item['phone'] == '(83) 92222-0002'
+        )
+        self.assertEqual(group['photo'], '/media/members/parent.png')
+
+    def test_relative_option_uses_only_the_linked_member_photo(self):
+        adult = make_member(
+            self.church,
+            name='Adulto Fictício',
+            birth_date=date(1980, 3, 3),
+            phone='(83) 93333-0003',
+        )
+        MemberRelative.objects.create(
+            member=adult,
+            name=self.photo_member.name,
+            kinship=MemberRelative.Kinship.IRMAO,
+            birth_date=self.photo_member.birth_date,
+            phone='(83) 94444-0004',
+            linked_member=self.photo_member,
+        )
+
+        response = self.client.get(
+            reverse('member-card-link-options', args=[adult.id]),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        options = response.json()['adult_options']['relative_options']
+        option = next(
+            item for item in options
+            if item['linked_member_id'] == self.photo_member.id
+        )
+        self.assertEqual(option['photo'], '/media/members/parent.png')

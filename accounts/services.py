@@ -360,6 +360,123 @@ def find_member_for_relative(church, name, birth_date, exclude_member_id=None):
     return None
 
 
+RECIPROCAL_KINSHIP = {
+    'CONJUGE': 'CONJUGE',
+    'IRMAO': 'IRMAO',
+    'AVO': 'NETO',
+    'NETO': 'AVO',
+    'PAI': 'FILHO',
+    'MAE': 'FILHO',
+    'OUTRO': 'OUTRO',
+}
+
+PARENT_KINSHIPS = ('PAI', 'MAE')
+
+
+def reciprocal_kinship_for(kinship, explicit=None, existing=None):
+    """Resolve o parentesco do lado espelhado.
+
+    `FILHO` é ambíguo sem campo de sexo/gênero: usa a escolha explícita da
+    secretaria ou, em edição, o parentesco já gravado no lado espelhado.
+    """
+    if kinship == 'FILHO':
+        if explicit in PARENT_KINSHIPS:
+            return explicit
+        if existing in PARENT_KINSHIPS:
+            return existing
+        raise ValueError(
+            'Informe se o membro é pai ou mãe no vínculo recíproco.'
+        )
+    reciprocal = RECIPROCAL_KINSHIP.get(kinship)
+    if not reciprocal:
+        raise ValueError('Grau de parentesco inválido para o vínculo recíproco.')
+    return reciprocal
+
+
+def _ensure_relative_pair_is_valid(member, linked_member):
+    """Valida as invariantes de igreja, self e sentinela do vínculo."""
+    from .models import Member  # noqa: PLC0415
+
+    if member is None or linked_member is None:
+        return
+    if member.pk == linked_member.pk:
+        raise ValueError('Um membro não pode ser parente de si mesmo.')
+    if linked_member.is_sentinel:
+        raise ValueError('O membro vinculado não pode ser o registro sentinela.')
+    if member.church_id != linked_member.church_id:
+        raise ValueError('O membro vinculado precisa ser da mesma igreja.')
+
+
+def sync_reciprocal_relative(relative, reciprocal=None):
+    """Cria ou atualiza a relação espelhada no membro vinculado.
+
+    A linha espelhada usa sempre os dados cadastrais atuais do membro dono,
+    mantendo nome, nascimento e telefone consistentes nos dois lados.
+    """
+    from .models import MemberRelative  # noqa: PLC0415
+
+    linked_member = relative.linked_member
+    if linked_member is None:
+        return None
+    member = relative.member
+    _ensure_relative_pair_is_valid(member, linked_member)
+
+    counterparts = MemberRelative.objects.filter(
+        member_id=linked_member.pk,
+        linked_member_id=member.pk,
+    ).order_by('id')
+    counterpart = counterparts.first()
+    kinship = reciprocal_kinship_for(
+        relative.kinship,
+        explicit=reciprocal,
+        existing=counterpart.kinship if counterpart else None,
+    )
+    values = {
+        'name': member.name,
+        'birth_date': member.birth_date,
+        'phone': member.phone,
+        'kinship': kinship,
+    }
+    if counterpart is None:
+        return MemberRelative.objects.create(
+            member_id=linked_member.pk,
+            linked_member_id=member.pk,
+            **values,
+        )
+    for field, value in values.items():
+        setattr(counterpart, field, value)
+    counterpart.save(update_fields=list(values))
+    # Remove duplicatas antigas do mesmo par, se existirem.
+    counterparts.exclude(pk=counterpart.pk).delete()
+    return counterpart
+
+
+def remove_reciprocal_relations(member_id, linked_member_id):
+    """Remove do membro vinculado qualquer relação que aponte para o membro."""
+    from .models import MemberRelative  # noqa: PLC0415
+
+    if member_id is None or linked_member_id is None:
+        return 0
+    deleted, _ = MemberRelative.objects.filter(
+        member_id=linked_member_id,
+        linked_member_id=member_id,
+    ).delete()
+    return deleted
+
+
+def sync_linked_relative_fields(member):
+    """Propaga nome, nascimento e telefone atuais aos parentes vinculados."""
+    from .models import MemberRelative  # noqa: PLC0415
+
+    if member is None or member.pk is None:
+        return 0
+    return MemberRelative.objects.filter(linked_member=member).update(
+        name=member.name,
+        birth_date=member.birth_date,
+        phone=member.phone,
+    )
+
+
 def cloudinary_url(field):
     """Resolve a URL acessível de um CloudinaryField (ou None)."""
     if not field:
@@ -413,23 +530,38 @@ def apply_public_member_data(member, data, clear_photo_when_empty=False):
     if not coords:
         geocode_member_and_save(member)
 
-    member.relatives.all().delete()
-    for rel in relatives:
-        name = (rel.get('name') or '').strip()
-        birth_date = rel.get('birth_date') or None
-        MemberRelative.objects.create(
-            member=member,
-            name=name,
-            kinship=rel.get('kinship'),
-            birth_date=birth_date,
-            phone=(rel.get('phone') or '').strip(),
-            linked_member=find_member_for_relative(
-                member.church,
-                name,
-                birth_date,
-                exclude_member_id=member.id,
-            ),
-        )
+    previous_links = list(
+        MemberRelative.objects.filter(member=member)
+        .exclude(linked_member__isnull=True)
+        .values_list('linked_member_id', flat=True)
+    )
+    with db_transaction.atomic():
+        member.relatives.all().delete()
+        for linked_member_id in previous_links:
+            remove_reciprocal_relations(member.id, linked_member_id)
+        for rel in relatives:
+            name = (rel.get('name') or '').strip()
+            birth_date = rel.get('birth_date') or None
+            created = MemberRelative.objects.create(
+                member=member,
+                name=name,
+                kinship=rel.get('kinship'),
+                birth_date=birth_date,
+                phone=(rel.get('phone') or '').strip(),
+                linked_member=find_member_for_relative(
+                    member.church,
+                    name,
+                    birth_date,
+                    exclude_member_id=member.id,
+                ),
+            )
+            if created.linked_member_id:
+                try:
+                    sync_reciprocal_relative(created)
+                except ValueError:
+                    # FILHO sem escolha explícita: mantém o vínculo para foto,
+                    # mas não cria a relação recíproca ambígua.
+                    pass
     return member
 
 
