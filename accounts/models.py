@@ -2,6 +2,7 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.core.exceptions import ValidationError
 from django.db import models
 from decimal import Decimal
+import re
 import secrets
 import uuid
 
@@ -297,6 +298,8 @@ class ChurchMembership(models.Model):
         MUSICO = 'MUSICO', 'Músico / Voluntário'
         PROFESSOR_EBD = 'PROFESSOR_EBD', 'Professor(a) de EBD'
         ADMIN_TECNICO = 'ADMIN_TECNICO', 'Administrador(a) Técnico(a)'
+        LIDER_GERAL_GC = 'LIDER_GERAL_GC', 'Líder Geral de GCs'
+        LIDER_GC = 'LIDER_GC', 'Líder de GC Específico'
 
     user = models.ForeignKey(
         'User',
@@ -1724,11 +1727,11 @@ class GrowthGroup(models.Model):
 
 
 class GrowthGroupMembership(models.Model):
-    """Inscrição de um membro em um Grupo de Crescimento.
+    """Inscricao de um membro (ou participante avulso) em um Grupo de Crescimento.
 
-    Somente membros internos podem se inscrever (a página pública continua
-    usando o link de WhatsApp do líder). Saiu e voltou é a mesma linha: basta
-    alternar o status, preservando o histórico da inscrição original.
+    Membro cadastrado: vinculado por `member`. Participante avulso: sem `member`,
+    identificado por `guest_name` + `guest_birth_date` (nao cria cadastro em Membros).
+    Saiu e voltou e a mesma linha: basta alternar o status.
     """
 
     class Status(models.TextChoices):
@@ -1746,9 +1749,13 @@ class GrowthGroupMembership(models.Model):
         on_delete=models.CASCADE,
         related_name='growth_group_memberships',
         verbose_name='Membro',
+        null=True,
+        blank=True,
     )
+    guest_name = models.CharField('Nome (avulso)', max_length=150, blank=True, default='')
+    guest_birth_date = models.DateField('Data de nascimento (avulso)', null=True, blank=True)
     status = models.CharField(
-        'Situação', max_length=10, choices=Status.choices, default=Status.ACTIVE,
+        'Situacao', max_length=10, choices=Status.choices, default=Status.ACTIVE,
     )
     joined_at = models.DateTimeField('Inscrito em', auto_now_add=True)
     left_at = models.DateTimeField('Saiu em', null=True, blank=True)
@@ -1764,28 +1771,58 @@ class GrowthGroupMembership(models.Model):
     updated_at = models.DateTimeField('Atualizado em', auto_now=True)
 
     class Meta:
-        verbose_name = 'Inscrição em Grupo de Crescimento'
-        verbose_name_plural = 'Inscrições em Grupos de Crescimento'
+        verbose_name = 'Inscricao em Grupo de Crescimento'
+        verbose_name_plural = 'Inscricoes em Grupos de Crescimento'
         ordering = ['-joined_at']
         constraints = [
             models.UniqueConstraint(
                 fields=['group', 'member'],
+                condition=models.Q(member__isnull=False),
                 name='uniq_growth_group_member',
+            ),
+            models.UniqueConstraint(
+                fields=['group', 'guest_name', 'guest_birth_date'],
+                condition=models.Q(member__isnull=True),
+                name='uniq_growth_group_guest',
+            ),
+            models.UniqueConstraint(
+                fields=['group', 'guest_name'],
+                condition=models.Q(member__isnull=True, guest_birth_date__isnull=True),
+                name='uniq_growth_group_guest_nobirth',
             ),
         ]
         indexes = [
             models.Index(fields=['group', 'status'], name='acct_ggm_group_status_idx'),
         ]
 
+    def clean(self):
+        super().clean()
+        if self.member_id:
+            if self.guest_name or self.guest_birth_date:
+                self.guest_name = ''
+                self.guest_birth_date = None
+        else:
+            if not (self.guest_name or '').strip():
+                raise ValidationError({'guest_name': 'Informe o nome do participante avulso.'})
+
     def __str__(self):
-        return f'{self.member.name} → {self.group.name} ({self.status})'
+        name = self.member.name if self.member_id else (self.guest_name or 'Avulso')
+        return f'{name} - {self.group.name} ({self.status})'
+
+    @property
+    def is_guest(self) -> bool:
+        return self.member_id is None
+
+    @property
+    def display_name(self) -> str:
+        return self.member.name if self.member_id else (self.guest_name or '')
 
     @property
     def is_active(self) -> bool:
         return self.status == self.Status.ACTIVE
 
     def join(self):
-        """(Re)ativa a inscrição zerando o relógio de entrada."""
+        """(Re)ativa a inscricao zerando o relogio de entrada."""
         self.status = self.Status.ACTIVE
         self.left_at = None
         self.save(update_fields=['status', 'left_at', 'updated_at'])
@@ -1797,6 +1834,182 @@ class GrowthGroupMembership(models.Model):
         self.left_at = timezone.now()
         self.save(update_fields=['status', 'left_at', 'updated_at'])
 
+
+class GrowthGroupMaterial(models.Model):
+    """Material de apoio do módulo de Grupos de Crescimento."""
+
+    class Category(models.TextChoices):
+        ESTUDO_SEMANAL = 'ESTUDO_SEMANAL', 'Estudo Semanal'
+        QUEBRA_GELO = 'QUEBRA_GELO', 'Quebra-Gelo'
+        TREINAMENTO_LIDERES = 'TREINAMENTO_LIDERES', 'Treinamento de Líderes'
+        DIVULGACAO = 'DIVULGACAO', 'Divulgação'
+        PALAVRA_VIDEO_CURTO = 'PALAVRA_VIDEO_CURTO', 'Palavra / Vídeo Curto'
+
+    class MediaType(models.TextChoices):
+        PDF = 'PDF', 'PDF'
+        IMAGE = 'IMAGE', 'Imagem'
+        VIDEO = 'VIDEO', 'Vídeo Curto'
+        YOUTUBE = 'YOUTUBE', 'YouTube'
+
+    MAX_SIZES = {
+        'PDF': 15 * 1024 * 1024,
+        'IMAGE': 8 * 1024 * 1024,
+        'VIDEO': 50 * 1024 * 1024,
+    }
+    ALLOWED_MIME_TYPES = {
+        'PDF': {'application/pdf'},
+        'IMAGE': {'image/jpeg', 'image/png', 'image/webp'},
+        'VIDEO': {'video/mp4', 'video/webm', 'video/quicktime'},
+    }
+    ALLOWED_EXTENSIONS = {
+        'PDF': {'.pdf'},
+        'IMAGE': {'.jpg', '.jpeg', '.png', '.webp'},
+        'VIDEO': {'.mp4', '.webm', '.mov'},
+    }
+
+    church = models.ForeignKey(Church, on_delete=models.CASCADE, related_name='gc_materials', verbose_name='Igreja')
+    title = models.CharField('Título', max_length=150)
+    description = models.TextField('Descrição', blank=True, default='')
+    category = models.CharField('Categoria', max_length=30, choices=Category.choices, default=Category.ESTUDO_SEMANAL)
+    media_type = models.CharField('Tipo de mídia', max_length=20, choices=MediaType.choices)
+    file = models.FileField('Arquivo', storage=media_storage, upload_to=church_upload_to('gc_materials'), max_length=255, null=True, blank=True)
+    youtube_url = models.URLField('URL do YouTube', blank=True, default='')
+    original_name = models.CharField('Nome original', max_length=255, blank=True, default='')
+    mime_type = models.CharField('Tipo MIME', max_length=120, blank=True, default='')
+    size = models.PositiveBigIntegerField('Tamanho (bytes)', default=0)
+    publico = models.BooleanField('Público', default=True)
+    public_code = models.CharField('Código público', max_length=32, unique=True, null=True, blank=True)
+    is_active = models.BooleanField('Ativo', default=True)
+    created_by = models.ForeignKey('User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+', verbose_name='Criado por')
+    updated_by = models.ForeignKey('User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+', verbose_name='Atualizado por')
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Material de GC'
+        verbose_name_plural = 'Materiais de GC'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return self.title
+
+    @staticmethod
+    def extract_youtube_id(url: str) -> str:
+        if not url:
+            return ''
+        raw = (url or '').strip()
+        m = re.search(r'(?:youtu\.be/|youtube\.com/(?:watch\?v=|embed/|shorts/))([A-Za-z0-9_-]{6,})', raw)
+        if m:
+            return m.group(1)
+        m = re.search(r'[?&]v=([A-Za-z0-9_-]{6,})', raw)
+        return m.group(1) if m else ''
+
+    @property
+    def youtube_embed_url(self) -> str:
+        vid = self.extract_youtube_id(self.youtube_url)
+        return f'https://www.youtube.com/embed/{vid}' if vid else ''
+
+    def save(self, *args, **kwargs):
+        if not self.public_code:
+            self.public_code = secrets.token_urlsafe(9).replace('-', '').replace('_', '')[:16]
+        super().save(*args, **kwargs)
+
+
+class GrowthGroupMeetingReport(models.Model):
+    """Relatório semanal (check-in) do encontro do GC."""
+
+    class Status(models.TextChoices):
+        REALIZADO = 'REALIZADO', 'Realizado'
+        CANCELADO = 'CANCELADO', 'Cancelado / Adiado'
+
+    group = models.ForeignKey(GrowthGroup, on_delete=models.CASCADE, related_name='meeting_reports', verbose_name='Grupo')
+    church = models.ForeignKey(Church, on_delete=models.CASCADE, related_name='gc_meeting_reports', verbose_name='Igreja')
+    meeting_date = models.DateField('Data do encontro')
+    status = models.CharField('Status do encontro', max_length=12, choices=Status.choices, default=Status.REALIZADO)
+    topic = models.CharField('Tema/observações', max_length=255, blank=True, default='')
+    notes = models.TextField('Observações', blank=True, default='')
+    prayer_requests = models.TextField('Pedidos de oração', blank=True, default='')
+    visitors_count = models.PositiveIntegerField('Quantidade de visitantes', default=0)
+    photo = models.FileField('Foto do encontro', storage=media_storage, upload_to=church_upload_to('gc_checkins'), max_length=255, null=True, blank=True)
+    created_by = models.ForeignKey('User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+', verbose_name='Registrado por')
+    leader_member = models.ForeignKey(Member, on_delete=models.SET_NULL, null=True, blank=True, related_name='gc_meeting_reports_led', verbose_name='Líder responsável')
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Relatório de encontro do GC'
+        verbose_name_plural = 'Relatórios de encontros do GC'
+        ordering = ['-meeting_date', '-created_at']
+        constraints = [
+            models.UniqueConstraint(fields=['group', 'meeting_date'], name='uniq_gc_report_group_date'),
+        ]
+
+    def __str__(self):
+        return f'{self.group.name} - {self.meeting_date}'
+
+
+class GrowthGroupMeetingAttendance(models.Model):
+    """Presença de integrante/visitante em um encontro do GC."""
+
+    report = models.ForeignKey(GrowthGroupMeetingReport, on_delete=models.CASCADE, related_name='attendances', verbose_name='Relatório')
+    member = models.ForeignKey(Member, on_delete=models.SET_NULL, null=True, blank=True, related_name='gc_meeting_attendances', verbose_name='Membro')
+    person_name = models.CharField('Nome (visitante)', max_length=150, blank=True, default='')
+    is_visitor = models.BooleanField('Visitante', default=False)
+    present = models.BooleanField('Presente', default=False)
+
+    class Meta:
+        verbose_name = 'Presença no encontro do GC'
+        verbose_name_plural = 'Presenças no encontro do GC'
+        ordering = ['is_visitor', 'person_name']
+
+    def __str__(self):
+        name = self.member.name if self.member_id else self.person_name
+        return f'{name} ({self.report_id})'
+
+
+class GrowthGroupNotice(models.Model):
+    """Aviso/recado da supervisão para líderes de GC."""
+
+    class Priority(models.TextChoices):
+        NORMAL = 'NORMAL', 'Normal'
+        IMPORTANTE = 'IMPORTANTE', 'Importante'
+        URGENTE = 'URGENTE', 'Urgente'
+
+    church = models.ForeignKey(Church, on_delete=models.CASCADE, related_name='gc_notices', verbose_name='Igreja')
+    title = models.CharField('Título', max_length=150)
+    message = models.TextField('Mensagem')
+    priority = models.CharField('Prioridade', max_length=12, choices=Priority.choices, default=Priority.NORMAL)
+    pinned = models.BooleanField('Fixado no topo', default=False)
+    expires_at = models.DateTimeField('Expira em', null=True, blank=True)
+    link_url = models.URLField('Link (opcional)', blank=True, default='')
+    link_label = models.CharField('Texto do link', max_length=80, blank=True, default='')
+    is_active = models.BooleanField('Ativo', default=True)
+    created_by = models.ForeignKey('User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+', verbose_name='Criado por')
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Aviso de GC'
+        verbose_name_plural = 'Avisos de GC'
+        ordering = ['-pinned', '-created_at']
+
+    def __str__(self):
+        return self.title
+
+
+class GrowthGroupNoticeRead(models.Model):
+    """Confirmação de leitura de aviso por membro/líder."""
+
+    notice = models.ForeignKey(GrowthGroupNotice, on_delete=models.CASCADE, related_name='reads', verbose_name='Aviso')
+    member = models.ForeignKey(Member, on_delete=models.CASCADE, related_name='gc_notice_reads', verbose_name='Membro')
+    read_at = models.DateTimeField('Lido em', auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Leitura de aviso de GC'
+        verbose_name_plural = 'Leituras de avisos de GC'
+        constraints = [
+            models.UniqueConstraint(fields=['notice', 'member'], name='uniq_gc_notice_read'),
+        ]
 
 class ChurchPublicLink(models.Model):
     """Link exibido na página pública de agregador de links da igreja (Linktree).

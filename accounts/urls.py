@@ -15,6 +15,9 @@ router.register('cultos', viewsets.WorshipServiceViewSet, basename='worship')
 router.register('minutes', viewsets.ChurchMinutesViewSet, basename='minutes')
 router.register('church-links', viewsets.ChurchPublicLinkViewSet, basename='church-link')
 router.register('growth-groups', viewsets.GrowthGroupViewSet, basename='growth-group')
+router.register('gc-materials', viewsets.GrowthGroupMaterialViewSet, basename='gc-material')
+router.register('gc-meeting-reports', viewsets.GrowthGroupMeetingReportViewSet, basename='gc-meeting-report')
+router.register('gc-notices', viewsets.GrowthGroupNoticeViewSet, basename='gc-notice')
 router.register('member-invites', viewsets.MemberInviteViewSet, basename='member-invite')
 router.register('message-templates', viewsets.MessageTemplateViewSet, basename='message-template')
 router.register('certificate-templates', viewsets.CertificateTemplateViewSet, basename='certificate-template')
@@ -318,6 +321,12 @@ urlpatterns = [
         'public/churches/<str:slug>/growth-groups/',
         viewsets.GrowthGroupPublicView.as_view(),
         name='public-church-growth-groups',
+    ),
+
+    path(
+        'public/gc-materials/<str:code>/',
+        viewsets.PublicGrowthGroupMaterialView.as_view(),
+        name='public-gc-material',
     ),
     path(
         'public/invite/<str:token>/',

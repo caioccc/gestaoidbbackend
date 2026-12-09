@@ -43,6 +43,7 @@ from rest_framework.exceptions import (
 )
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import SAFE_METHODS
+from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
@@ -77,6 +78,11 @@ from .models import (
     WorshipService,
     GrowthGroup,
     GrowthGroupMembership,
+    GrowthGroupMaterial,
+    GrowthGroupMeetingAttendance,
+    GrowthGroupMeetingReport,
+    GrowthGroupNotice,
+    GrowthGroupNoticeRead,
     PastoralVisit,
     PrayerRequest,
     SundaySchoolAttendance,
@@ -86,6 +92,9 @@ from .models import (
     User as UserModel,
 )
 from .permissions import (
+    GrowthGroupMaterialPermission,
+    GrowthGroupMeetingReportPermission,
+    GrowthGroupNoticePermission,
     CanAccessTargetChurch,
     GrowthGroupPermission,
     IsChurchRole,
@@ -133,8 +142,13 @@ from .serializers import (
     UserSerializer,
     WorshipServiceSerializer,
     GrowthGroupSerializer,
+    GrowthGroupMaterialSerializer,
+    GrowthGroupMaterialPublicSerializer,
+    GrowthGroupMeetingReportSerializer,
+    GrowthGroupNoticeSerializer,
     GrowthGroupPublicSerializer,
     GrowthGroupMembershipSerializer,
+    GrowthGroupGuestSerializer,
     SyncMemberGroupsSerializer,
     SyncGroupMembersSerializer,
     MemberInviteSerializer,
@@ -1842,6 +1856,14 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
                 filter=Q(memberships__status=GrowthGroupMembership.Status.ACTIVE),
             ),
         )
+        # Líder de GC específico: visualiza apenas o(s) GC(s) sob sua liderança.
+        user = self.request.user
+        role = user.get_role_for(church) if getattr(user, 'is_authenticated', False) else None
+        if role == 'LIDER_GC' and not is_admin(user):
+            own = resolve_own_member(user)
+            if own is None:
+                return GrowthGroup.objects.none()
+            qs = qs.filter(leader=own)
         search = self.request.query_params.get('search', '').strip()
         if search:
             qs = qs.filter(
@@ -1944,17 +1966,17 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['get'])
     def members(self, request, pk=None):
-        """Membros com inscrição ativa no GC."""
+        """Membros/avulsos com inscricao ativa no GC."""
         group = self.get_object()
         qs = GrowthGroupMembership.objects.filter(
             group=group,
             status=GrowthGroupMembership.Status.ACTIVE,
-        ).select_related('member', 'group').order_by('member__name')
+        ).select_related('member', 'group').order_by('member__name', 'guest_name')
         return Response(GrowthGroupMembershipSerializer(qs, many=True).data)
 
     @action(detail=True, methods=['post'], url_path='members/sync')
     def sync_members(self, request, pk=None):
-        """Define exatamente os membros ativos do GC."""
+        """Define exatamente os membros (cadastrados) ativos do GC. Nao remove avulsos."""
         group = self.get_object()
         serializer = SyncGroupMembersSerializer(
             data=request.data,
@@ -1964,7 +1986,7 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
         desired = {m.id: m for m in serializer.validated_data.get('members', [])}
         existing = {
             m.member_id: m
-            for m in GrowthGroupMembership.objects.filter(group=group)
+            for m in GrowthGroupMembership.objects.filter(group=group, member__isnull=False)
         }
         with transaction.atomic():
             for member_id, member in desired.items():
@@ -1984,8 +2006,82 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
         qs = GrowthGroupMembership.objects.filter(
             group=group,
             status=GrowthGroupMembership.Status.ACTIVE,
-        ).select_related('member', 'group').order_by('member__name')
+        ).select_related('member', 'group').order_by('member__name', 'guest_name')
         return Response(GrowthGroupMembershipSerializer(qs, many=True).data)
+
+    @action(detail=True, methods=['post'], url_path='guests')
+    def add_guest(self, request, pk=None):
+        """Adiciona participante avulso (nome + data nascimento) ao GC."""
+        group = self.get_object()
+        serializer = GrowthGroupGuestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        name = serializer.validated_data['guest_name']
+        birth = serializer.validated_data.get('guest_birth_date')
+        existing_qs = GrowthGroupMembership.objects.filter(
+            group=group, member__isnull=True, guest_name__iexact=name,
+        )
+        if birth is None:
+            existing_qs = existing_qs.filter(guest_birth_date__isnull=True)
+        else:
+            existing_qs = existing_qs.filter(guest_birth_date=birth)
+        existing = existing_qs.first()
+        if existing:
+            if not existing.is_active:
+                existing.guest_name = name
+                existing.guest_birth_date = birth
+                existing.status = GrowthGroupMembership.Status.ACTIVE
+                existing.left_at = None
+                existing.save(update_fields=['guest_name', 'guest_birth_date', 'status', 'left_at', 'updated_at'])
+                return Response(GrowthGroupMembershipSerializer(existing).data, status=status.HTTP_200_OK)
+            raise ValidationError({'detail': 'Este participante avulso ja esta no grupo.'})
+        membership = GrowthGroupMembership.objects.create(
+            group=group,
+            member=None,
+            guest_name=name,
+            guest_birth_date=birth,
+            status=GrowthGroupMembership.Status.ACTIVE,
+            created_by=request.user,
+        )
+        return Response(GrowthGroupMembershipSerializer(membership).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['patch', 'delete'], url_path=r'guests/(?P<membership_id>\d+)')
+    def manage_guest(self, request, pk=None, membership_id=None):
+        """Edita ou remove participante avulso do GC."""
+        group = self.get_object()
+        membership = get_object_or_404(
+            GrowthGroupMembership.objects.select_related('member', 'group'),
+            pk=membership_id, group=group, member__isnull=True,
+        )
+        if request.method.lower() == 'delete':
+            membership.leave()
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        serializer = GrowthGroupGuestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        name = serializer.validated_data['guest_name']
+        birth = serializer.validated_data.get('guest_birth_date')
+        dup_qs = GrowthGroupMembership.objects.filter(group=group, member__isnull=True, guest_name__iexact=name).exclude(pk=membership.pk)
+        dup_qs = dup_qs.filter(guest_birth_date__isnull=True) if birth is None else dup_qs.filter(guest_birth_date=birth)
+        if dup_qs.exists():
+            raise ValidationError({'detail': 'Já existe um participante avulso com esses dados.'})
+        membership.guest_name = name
+        membership.guest_birth_date = birth
+        try:
+            membership.save(update_fields=['guest_name', 'guest_birth_date', 'updated_at'])
+        except Exception:
+            raise ValidationError({'detail': 'Nao foi possivel salvar. Verifique se ja existe um avulso com esses dados.'})
+        return Response(GrowthGroupMembershipSerializer(membership).data)
+
+    @action(detail=True, methods=['post', 'delete'], url_path=r'members/(?P<member_id>\d+)/leave')
+    def leave_member(self, request, pk=None, member_id=None):
+        """Remove (marca saida) um membro cadastrado do GC."""
+        group = self.get_object()
+        membership = get_object_or_404(
+            GrowthGroupMembership.objects.select_related('member', 'group'),
+            group=group, member_id=member_id,
+        )
+        if membership.is_active:
+            membership.leave()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=False, methods=['get'], url_path='member-groups')
     def member_groups(self, request):
@@ -3663,6 +3759,289 @@ class PublicChurchLinkClickView(APIView):
             raise NotFound('Link não encontrado.')
         return Response({'status': 'ok'})
 
+
+
+class GrowthGroupMaterialViewSet(viewsets.ModelViewSet):
+    serializer_class = GrowthGroupMaterialSerializer
+    permission_classes = [GrowthGroupMaterialPermission]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    pagination_class = PageNumberPagination
+
+    def get_queryset(self):
+        church = self.request.user.church
+        if church is None:
+            return GrowthGroupMaterial.objects.none()
+        qs = GrowthGroupMaterial.objects.filter(church=church).select_related('created_by', 'updated_by')
+        params = self.request.query_params
+        search = (params.get('search') or '').strip()
+        if search:
+            qs = qs.filter(Q(title__icontains=search) | Q(description__icontains=search))
+        media_type = (params.get('media_type') or '').strip()
+        if media_type:
+            qs = qs.filter(media_type=media_type)
+        category = (params.get('category') or '').strip()
+        if category:
+            qs = qs.filter(category=category)
+        active = (params.get('active') or '').strip()
+        if active == '1':
+            qs = qs.filter(is_active=True)
+        elif active == '0':
+            qs = qs.filter(is_active=False)
+        return qs.order_by('-created_at')
+
+    def create(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().partial_update(request, *args, **kwargs)
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        ctx['church'] = self.request.user.church
+        return ctx
+
+    def list(self, request, *args, **kwargs):
+        if request.query_params.get('paginate') != '1':
+            self.pagination_class = None
+        return super().list(request, *args, **kwargs)
+
+    def perform_destroy(self, instance):
+        f = instance.file
+        instance.delete()
+        if f:
+            try:
+                f.delete(save=False)
+            except Exception:
+                pass
+
+
+class PublicGrowthGroupMaterialView(APIView):
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request, code):
+        obj = GrowthGroupMaterial.objects.filter(
+            public_code=code, publico=True, is_active=True,
+        ).select_related('church').first()
+        if obj is None:
+            raise NotFound('Material não encontrado.')
+        if getattr(obj.church, 'status', '') == 'REJECTED':
+            raise NotFound('Material não encontrado.')
+        return Response(GrowthGroupMaterialPublicSerializer(obj).data)
+
+
+class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
+    serializer_class = GrowthGroupMeetingReportSerializer
+    permission_classes = [GrowthGroupMeetingReportPermission]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+    http_method_names = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options']
+    pagination_class = None
+    queryset = GrowthGroupMeetingReport.objects.none()
+
+    def _coerce_attendances(self, request):
+        # DRF may cache request.data; force a plain dict so nested attendances JSON is usable.
+        try:
+            raw = request.data
+        except Exception:
+            raw = {}
+        try:
+            data = raw.dict() if hasattr(raw, 'dict') else dict(raw)
+        except Exception:
+            try:
+                data = dict(raw)
+            except Exception:
+                data = {}
+        att = data.get('attendances', raw.get('attendances') if hasattr(raw, 'get') else None)
+        if isinstance(att, str):
+            import json
+            try:
+                data['attendances'] = json.loads(att)
+            except Exception:
+                data['attendances'] = []
+        elif att is not None:
+            data['attendances'] = att
+        request._full_data = data
+        request._data = data
+        return data
+
+    def create(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().partial_update(request, *args, **kwargs)
+
+    def get_queryset(self):
+        church = self.request.user.church
+        if church is None:
+            return GrowthGroupMeetingReport.objects.none()
+        qs = GrowthGroupMeetingReport.objects.filter(church=church).select_related('group', 'leader_member', 'created_by').prefetch_related('attendances', 'attendances__member')
+        params = self.request.query_params
+        group = params.get('group')
+        if group:
+            qs = qs.filter(group_id=group)
+        status_param = (params.get('status') or '').strip()
+        if status_param:
+            qs = qs.filter(status=status_param)
+        date_from = parse_date(params.get('date_from') or '')
+        date_to = parse_date(params.get('date_to') or '')
+        if date_from:
+            qs = qs.filter(meeting_date__gte=date_from)
+        if date_to:
+            qs = qs.filter(meeting_date__lte=date_to)
+        month = (params.get('month') or '').strip()  # YYYY-MM
+        if month and len(month) == 7:
+            try:
+                y, m = month.split('-')
+                qs = qs.filter(meeting_date__year=int(y), meeting_date__month=int(m))
+            except Exception:
+                pass
+        # LIDER_GC só vê os próprios GCs
+        role = self.request.user.get_role_for(church)
+        if role == 'LIDER_GC' and not is_admin(self.request.user):
+            own = resolve_own_member(self.request.user)
+            if own is None:
+                return GrowthGroupMeetingReport.objects.none()
+            qs = qs.filter(group__leader=own)
+        return qs.order_by('-meeting_date', '-created_at')
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        ctx['church'] = self.request.user.church
+        return ctx
+
+    @action(detail=False, methods=['get'])
+    def summary(self, request):
+        church = request.user.church
+        if church is None:
+            return Response({'results': []})
+        month = (request.query_params.get('month') or '').strip()
+        today = timezone.localdate()
+        y, m = today.year, today.month
+        if month and len(month) == 7:
+            try:
+                y, m = [int(x) for x in month.split('-')]
+            except Exception:
+                pass
+        groups = GrowthGroup.objects.filter(church=church, is_active=True).order_by('weekday', 'name')
+        reports = GrowthGroupMeetingReport.objects.filter(church=church, meeting_date__year=y, meeting_date__month=m).select_related('group').prefetch_related('attendances')
+        by_group = {}
+        for r in reports:
+            by_group.setdefault(r.group_id, []).append(r)
+        results = []
+        for g in groups:
+            gr = by_group.get(g.id, [])
+            present_total = 0
+            visitors_total = 0
+            last_date = None
+            for r in gr:
+                present_total += sum(1 for a in r.attendances.all() if a.present)
+                visitors_total += (r.visitors_count or 0)
+                if last_date is None or r.meeting_date > last_date:
+                    last_date = r.meeting_date
+            results.append({
+                'group_id': g.id,
+                'group_name': g.name,
+                'leader_name': g.leader.name if g.leader_id else '',
+                'reports_count': len(gr),
+                'present_total': present_total,
+                'visitors_total': visitors_total,
+                'last_report_date': last_date,
+                'sent': len(gr) > 0,
+            })
+        return Response({'month': f'{y:04d}-{m:02d}', 'results': results})
+
+
+class GrowthGroupNoticeViewSet(viewsets.ModelViewSet):
+    serializer_class = GrowthGroupNoticeSerializer
+    permission_classes = [GrowthGroupNoticePermission]
+    pagination_class = None
+
+    def get_queryset(self):
+        church = self.request.user.church
+        if church is None:
+            return GrowthGroupNotice.objects.none()
+        qs = GrowthGroupNotice.objects.filter(church=church).annotate(read_count=Count('reads', distinct=True))
+        if self.action == 'list':
+            active = (self.request.query_params.get('active') or '').strip()
+            if active != '0':
+                now = timezone.now()
+                qs = qs.filter(is_active=True).filter(Q(expires_at__isnull=True) | Q(expires_at__gte=now))
+        return qs.order_by('-pinned', '-created_at')
+
+    def get_serializer(self, *args, **kwargs):
+        serializer = super().get_serializer(*args, **kwargs)
+        return serializer
+
+    def list(self, request, *args, **kwargs):
+        qs = self.filter_queryset(self.get_queryset())
+        own = resolve_own_member(request.user)
+        my_reads = set()
+        if own:
+            my_reads = set(GrowthGroupNoticeRead.objects.filter(notice__in=qs, member=own).values_list('notice_id', flat=True))
+        data = []
+        for obj in qs:
+            obj._my_reads = obj.id in my_reads
+            data.append(self.get_serializer(obj).data)
+        return Response(data)
+
+    def retrieve(self, request, *args, **kwargs):
+        obj = self.get_object()
+        own = resolve_own_member(request.user)
+        obj._my_reads = GrowthGroupNoticeRead.objects.filter(notice=obj, member=own).exists() if own else False
+        return Response(self.get_serializer(obj).data)
+
+    def create(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().update(request, *args, **kwargs)
+
+    def partial_update(self, request, *args, **kwargs):
+        self._coerce_attendances(request)
+        return super().partial_update(request, *args, **kwargs)
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        ctx['church'] = self.request.user.church
+        return ctx
+
+    @action(detail=True, methods=['post'])
+    def ack(self, request, pk=None):
+        notice = self.get_object()
+        own = resolve_own_member(request.user)
+        if own is None:
+            raise PermissionDenied('Conta sem membro vinculado.')
+        GrowthGroupNoticeRead.objects.get_or_create(notice=notice, member=own)
+        return Response({'ok': True})
+
+    @action(detail=True, methods=['get'])
+    def reads(self, request, pk=None):
+        notice = self.get_object()
+        # only managers (permission checked) - but enforce:
+        role = request.user.get_role_for(request.user.church)
+        if not (is_admin(request.user) or role in ('PASTOR','ADMIN_TECNICO','SECRETARIA','LIDER_GERAL_GC')):
+            raise PermissionDenied('Ação não permitida.')
+        reads = GrowthGroupNoticeRead.objects.filter(notice=notice).select_related('member').order_by('member__name')
+        total_leaders = Member.objects.filter(church=request.user.church, linked_growth_groups__is_active=True).distinct().count()
+        return Response({
+            'total_leaders': total_leaders,
+            'read_count': reads.count(),
+            'reads': [{'member_id': r.member_id, 'member_name': r.member.name, 'read_at': r.read_at} for r in reads],
+        })
 
 class GrowthGroupPublicView(APIView):
     """Mapa público de Grupos de Crescimento da igreja.

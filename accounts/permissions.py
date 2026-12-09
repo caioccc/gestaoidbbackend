@@ -283,20 +283,17 @@ class IsSedeManager(permissions.BasePermission):
 class GrowthGroupPermission(permissions.BasePermission):
     """Permissões do módulo de Grupos de Crescimento (GCs).
 
-    Manual de regras (RBAC):
-    - Leitura (list/retrieve): qualquer usuário autenticado com igreja ativa.
-    - Criar/Editar (create/update/partial_update): secretaria, tesoureiro,
-      pastor e admin.
-    - Excluir (destroy): estritamente secretaria, pastor e admin — o perfil
-      tesoureiro NÃO pode excluir.
-
-    A checagem de papel usa a igreja ativa (user.church), espelhando
-    `IsChurchRole`. O ADMIN (staff/superuser) sempre passa.
+    - Leitura: qualquer autenticado com igreja ativa (inclui LIDER_GC).
+    - Criar/Editar/Excluir gestão completa: PASTOR, ADMIN_TECNICO, SECRETARIA, LIDER_GERAL_GC.
+    - TESOUREIRO: cria/edita, mas NÃO exclui.
+    - LIDER_GC (líder de GC específico): leitura; pode editar APENAS o(s) GC(s)
+      em que é líder (obj.leader vinculado ao seu Member); NÃO pode excluir nada.
+    ADMIN (staff/superuser) sempre passa.
     """
 
-    MANAGE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO')
-    # O tesoureiro pode criar/editar, mas não excluir.
-    DELETE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
+    MANAGE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER_GERAL_GC')
+    DELETE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC')
+    OWN_EDIT_ROLES = ('LIDER_GC',)
 
     message = 'Ação não permitida para o seu perfil.'
 
@@ -307,15 +304,74 @@ class GrowthGroupPermission(permissions.BasePermission):
         if user.church is None:
             return None
         role = user.get_role_for(user.church)
-        # Pastor de Sede operando a congregação como igreja ativa herda o
-        # papel requerido (espelha IsChurchRole).
         parent = user.church.parent_church
         if (
-            role in (None, 'TESOUREIRO', 'SECRETARIA')
+            role in (None, 'TESOUREIRO', 'SECRETARIA', 'LIDER_GC')
             and parent is not None
             and parent.is_sede()
             and user.get_role_for(parent) == ChurchMembership.Role.PASTOR
         ):
+            return 'PASTOR'
+        return role
+
+    def _is_own_group_leader(self, request, obj) -> bool:
+        own = resolve_own_member(request.user)
+        if own is None:
+            return False
+        leader_id = getattr(obj, 'leader_id', None)
+        return leader_id is not None and leader_id == own.id
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
+        if is_admin(user):
+            return True
+        if request.method in permissions.SAFE_METHODS:
+            return user.church is not None
+        role = self._role(request)
+        if request.method == 'DELETE':
+            return role in self.DELETE_ROLES
+        if role in self.MANAGE_ROLES:
+            return True
+        if role in self.OWN_EDIT_ROLES:
+            return view.action in (
+                'update', 'partial_update', 'members', 'sync_members', 'mine',
+                'member_groups', 'join', 'leave',
+            )
+        return False
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if is_admin(user):
+            return True
+        if user.church is None or obj.church_id != user.church.id:
+            return False
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        role = self._role(request)
+        if request.method == 'DELETE':
+            return role in self.DELETE_ROLES
+        if role in self.MANAGE_ROLES:
+            return True
+        if role in self.OWN_EDIT_ROLES:
+            return self._is_own_group_leader(request, obj)
+        return False
+
+
+class GrowthGroupMaterialPermission(permissions.BasePermission):
+    """Materiais de GC: gestão por PASTOR/ADMIN_TECNICO/SECRETARIA/LIDER_GERAL_GC; líder de GC só lê."""
+
+    MANAGE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC')
+    message = 'Ação não permitida para o seu perfil.'
+
+    def _role(self, request):
+        user = request.user
+        if not (user and user.is_authenticated) or user.church is None:
+            return None
+        role = user.get_role_for(user.church)
+        parent = user.church.parent_church
+        if role in (None, 'TESOUREIRO', 'SECRETARIA', 'LIDER_GC') and parent and parent.is_sede() and user.get_role_for(parent) == ChurchMembership.Role.PASTOR:
             return 'PASTOR'
         return role
 
@@ -326,22 +382,115 @@ class GrowthGroupPermission(permissions.BasePermission):
         if is_admin(user):
             return True
         if request.method in permissions.SAFE_METHODS:
-            # Leitura para qualquer autenticado com igreja ativa.
             return user.church is not None
-        role = self._role(request)
-        if request.method == 'DELETE':
-            return role in self.DELETE_ROLES
-        return role in self.MANAGE_ROLES
+        return self._role(request) in self.MANAGE_ROLES
 
     def has_object_permission(self, request, view, obj):
         user = request.user
         if is_admin(user):
             return True
+        if user.church is None or obj.church_id != user.church.id:
+            return False
         if request.method in permissions.SAFE_METHODS:
-            if user.church is None:
-                return False
-            return obj.church_id == user.church.id
+            return True
+        return self._role(request) in self.MANAGE_ROLES
+
+
+class GrowthGroupNoticePermission(permissions.BasePermission):
+    """Mural de avisos: gestão por PASTOR/ADMIN_TECNICO/SECRETARIA/LIDER_GERAL_GC; líderes só leem/confirmam."""
+
+    MANAGE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC')
+    message = 'Ação não permitida para o seu perfil.'
+
+    def _role(self, request):
+        user = request.user
+        if not (user and user.is_authenticated) or user.church is None:
+            return None
+        role = user.get_role_for(user.church)
+        parent = user.church.parent_church
+        if role in (None, 'TESOUREIRO', 'SECRETARIA', 'LIDER_GC') and parent and parent.is_sede() and user.get_role_for(parent) == ChurchMembership.Role.PASTOR:
+            return 'PASTOR'
+        return role
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
+        if is_admin(user):
+            return True
+        if request.method in permissions.SAFE_METHODS:
+            return user.church is not None
+        if getattr(view, 'action', None) in ('ack', 'reads'):
+            return user.church is not None
+        return self._role(request) in self.MANAGE_ROLES
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if is_admin(user):
+            return True
+        if user.church is None or obj.church_id != user.church.id:
+            return False
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        if getattr(view, 'action', None) == 'ack':
+            return True
+        if getattr(view, 'action', None) == 'reads':
+            return self._role(request) in self.MANAGE_ROLES
+        return self._role(request) in self.MANAGE_ROLES
+
+
+class GrowthGroupMeetingReportPermission(permissions.BasePermission):
+    """Check-in semanal: lider de GC cria/edita so do proprio GC; gestao geral ve todos.
+    Exclusao permitida apenas para Lider Geral de GCs (e admin do sistema)."""
+
+    MANAGE_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC')
+    DELETE_ROLES = ('LIDER_GERAL_GC',)
+    message = 'Acao nao permitida para o seu perfil.'
+
+    def _role(self, request):
+        user = request.user
+        if not (user and user.is_authenticated) or user.church is None:
+            return None
+        role = user.get_role_for(user.church)
+        parent = user.church.parent_church
+        if role in (None, 'TESOUREIRO', 'SECRETARIA', 'LIDER_GC') and parent and parent.is_sede() and user.get_role_for(parent) == ChurchMembership.Role.PASTOR:
+            return 'PASTOR'
+        return role
+
+    def _is_own_group_leader(self, request, group) -> bool:
+        own = resolve_own_member(request.user)
+        return bool(own and group and getattr(group, 'leader_id', None) == own.id)
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not (user and user.is_authenticated):
+            return False
+        if is_admin(user):
+            return True
+        if request.method == 'DELETE':
+            return self._role(request) in self.DELETE_ROLES
+        if request.method in permissions.SAFE_METHODS:
+            return user.church is not None
+        role = self._role(request)
+        if role in self.MANAGE_ROLES:
+            return True
+        if role == 'LIDER_GC':
+            return view.action in ('create', 'update', 'partial_update', 'list', 'retrieve')
+        return False
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if is_admin(user):
+            return True
+        if user.church is None or obj.church_id != user.church.id:
+            return False
         role = self._role(request)
         if request.method == 'DELETE':
             return role in self.DELETE_ROLES
-        return role in self.MANAGE_ROLES and obj.church_id == user.church.id
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        if role in self.MANAGE_ROLES:
+            return True
+        if role == 'LIDER_GC':
+            return self._is_own_group_leader(request, obj.group)
+        return False

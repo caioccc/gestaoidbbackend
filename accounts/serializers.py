@@ -34,6 +34,11 @@ from .models import (
       StorageLocation,
       WorshipService,
       GrowthGroup,
+    GrowthGroupMaterial,
+    GrowthGroupMeetingAttendance,
+    GrowthGroupMeetingReport,
+    GrowthGroupNotice,
+    GrowthGroupNoticeRead,
       GrowthGroupMembership,
     PastoralVisit,
     PrayerRequest,
@@ -42,7 +47,7 @@ from .models import (
     SundaySchoolSession,
     SundaySchoolAttendance,
 )
-from .permissions import can_edit_member_coordinates
+from .permissions import resolve_own_member, is_admin, can_edit_member_coordinates
 
 User = get_user_model()
 
@@ -1589,6 +1594,299 @@ class GrowthGroupSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
 
+
+class GrowthGroupMaterialSerializer(serializers.ModelSerializer):
+    category_display = serializers.CharField(source='get_category_display', read_only=True)
+    media_type_display = serializers.CharField(source='get_media_type_display', read_only=True)
+    created_by_name = serializers.SerializerMethodField()
+    file_url = serializers.SerializerMethodField()
+    youtube_id = serializers.SerializerMethodField()
+    youtube_embed_url = serializers.SerializerMethodField()
+    public_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = GrowthGroupMaterial
+        fields = [
+            'id', 'church', 'title', 'description', 'category', 'category_display',
+            'media_type', 'media_type_display', 'file', 'file_url', 'youtube_url',
+            'youtube_id', 'youtube_embed_url', 'original_name', 'mime_type', 'size',
+            'publico', 'public_code', 'public_url', 'is_active',
+            'created_by', 'created_by_name', 'updated_by', 'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'church', 'original_name', 'mime_type', 'size', 'public_code',
+            'created_by', 'updated_by', 'created_at', 'updated_at',
+        ]
+        extra_kwargs = {'file': {'required': False, 'allow_null': True, 'write_only': True}}
+
+    def get_created_by_name(self, obj):
+        return getattr(obj.created_by, 'name', '') or ''
+
+    def get_file_url(self, obj):
+        if not obj.file:
+            return ''
+        try:
+            return obj.file.url
+        except Exception:
+            return ''
+
+    def get_youtube_id(self, obj):
+        return GrowthGroupMaterial.extract_youtube_id(obj.youtube_url)
+
+    def get_youtube_embed_url(self, obj):
+        return obj.youtube_embed_url
+
+    def get_public_url(self, obj):
+        if not obj.publico or not obj.public_code:
+            return ''
+        return f"/p/materiais-gc/{obj.public_code}"
+
+    def validate(self, attrs):
+        instance = self.instance
+        media_type = attrs.get('media_type') or (instance.media_type if instance else None)
+        file = attrs.get('file', serializers.empty)
+        youtube_url = (attrs.get('youtube_url') if 'youtube_url' in attrs else (instance.youtube_url if instance else '')) or ''
+        title = (attrs.get('title') if 'title' in attrs else (instance.title if instance else '')) or ''
+        attrs['title'] = title.strip()
+        if not attrs['title']:
+            raise serializers.ValidationError({'title': ['Informe o título.']})
+        if 'description' in attrs and attrs['description'] is not None:
+            attrs['description'] = attrs['description'].strip()
+        if media_type == GrowthGroupMaterial.MediaType.YOUTUBE:
+            yt = youtube_url.strip()
+            if not GrowthGroupMaterial.extract_youtube_id(yt):
+                raise serializers.ValidationError({'youtube_url': ['Informe uma URL válida do YouTube.']})
+            attrs['youtube_url'] = yt
+            attrs['file'] = None
+            attrs['mime_type'] = ''
+            attrs['size'] = 0
+            attrs['original_name'] = ''
+        else:
+            incoming = file is not serializers.empty and file not in (None, '')
+            existing = bool(instance and instance.file)
+            if not incoming and not existing:
+                raise serializers.ValidationError({'file': ['Envie o arquivo do material.']})
+            if incoming:
+                max_size = GrowthGroupMaterial.MAX_SIZES.get(media_type)
+                size = getattr(file, 'size', 0) or 0
+                content_type = (getattr(file, 'content_type', '') or '').lower()
+                ext = os.path.splitext(getattr(file, 'name', '') or '')[1].lower()
+                allowed_mimes = GrowthGroupMaterial.ALLOWED_MIME_TYPES.get(media_type, set())
+                allowed_exts = GrowthGroupMaterial.ALLOWED_EXTENSIONS.get(media_type, set())
+                if max_size and size > max_size:
+                    limit_mb = int(max_size / (1024 * 1024))
+                    raise serializers.ValidationError({'file': [f'Arquivo excede o limite de {limit_mb} MB para este tipo.']})
+                if ext not in allowed_exts:
+                    raise serializers.ValidationError({'file': ['Formato de arquivo não permitido para este tipo.']})
+                if content_type and content_type not in allowed_mimes and content_type != 'application/octet-stream':
+                    raise serializers.ValidationError({'file': ['Tipo MIME inválido para este tipo de material.']})
+                attrs['original_name'] = (getattr(file, 'name', '') or '')[:255]
+                attrs['mime_type'] = content_type[:120]
+                attrs['size'] = size
+            attrs['youtube_url'] = ''
+        return attrs
+
+    def create(self, validated_data):
+        church = self.context['church']
+        user = self.context['request'].user
+        validated_data['church'] = church
+        validated_data['created_by'] = user
+        validated_data['updated_by'] = user
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        validated_data['updated_by'] = self.context['request'].user
+        return super().update(instance, validated_data)
+
+
+class GrowthGroupMaterialPublicSerializer(serializers.ModelSerializer):
+    category_display = serializers.CharField(source='get_category_display', read_only=True)
+    media_type_display = serializers.CharField(source='get_media_type_display', read_only=True)
+    file_url = serializers.SerializerMethodField()
+    youtube_id = serializers.SerializerMethodField()
+    youtube_embed_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = GrowthGroupMaterial
+        fields = [
+            'id', 'title', 'description', 'category', 'category_display',
+            'media_type', 'media_type_display', 'file_url', 'youtube_url',
+            'youtube_id', 'youtube_embed_url', 'original_name', 'size', 'public_code', 'created_at',
+        ]
+
+    def get_file_url(self, obj):
+        if not obj.file:
+            return ''
+        try:
+            return obj.file.url
+        except Exception:
+            return ''
+    def get_youtube_id(self, obj):
+        return GrowthGroupMaterial.extract_youtube_id(obj.youtube_url)
+    def get_youtube_embed_url(self, obj):
+        return obj.youtube_embed_url
+
+
+class GrowthGroupMeetingAttendanceSerializer(serializers.ModelSerializer):
+    member_name = serializers.CharField(source='member.name', read_only=True, default='')
+    class Meta:
+        model = GrowthGroupMeetingAttendance
+        fields = ['id', 'member', 'member_name', 'person_name', 'is_visitor', 'present']
+
+
+class GrowthGroupMeetingReportSerializer(serializers.ModelSerializer):
+    group_name = serializers.CharField(source='group.name', read_only=True)
+    leader_name = serializers.SerializerMethodField()
+    photo_url = serializers.SerializerMethodField()
+    attendances = GrowthGroupMeetingAttendanceSerializer(many=True, required=False)
+    present_count = serializers.SerializerMethodField()
+    visitors_registered = serializers.SerializerMethodField()
+
+    class Meta:
+        model = GrowthGroupMeetingReport
+        fields = [
+            'id', 'church', 'group', 'group_name', 'meeting_date', 'status',
+            'topic', 'notes', 'prayer_requests', 'visitors_count', 'photo', 'photo_url',
+            'created_by', 'leader_member', 'leader_name', 'attendances',
+            'present_count', 'visitors_registered', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'church', 'created_by', 'leader_member', 'created_at', 'updated_at']
+        extra_kwargs = {'photo': {'required': False, 'allow_null': True, 'write_only': True}}
+
+    def get_leader_name(self, obj):
+        if obj.leader_member_id:
+            return obj.leader_member.name
+        return getattr(obj.created_by, 'name', '') or ''
+
+    def get_photo_url(self, obj):
+        if not obj.photo:
+            return ''
+        try:
+            return obj.photo.url
+        except Exception:
+            return ''
+
+    def get_present_count(self, obj):
+        items = getattr(obj, '_prefetched_objects_cache', {}).get('attendances')
+        if items is None:
+            return obj.attendances.filter(present=True).count()
+        return sum(1 for a in items if a.present)
+
+    def get_visitors_registered(self, obj):
+        items = getattr(obj, '_prefetched_objects_cache', {}).get('attendances')
+        if items is None:
+            return obj.attendances.filter(is_visitor=True).count()
+        return sum(1 for a in items if a.is_visitor)
+
+    def validate_photo(self, value):
+        if not value:
+            return value
+        size = getattr(value, 'size', 0) or 0
+        content_type = (getattr(value, 'content_type', '') or '').lower()
+        ext = os.path.splitext(getattr(value, 'name', '') or '')[1].lower()
+        if size > 8 * 1024 * 1024:
+            raise serializers.ValidationError('A foto excede o limite de 8 MB.')
+        if ext not in {'.jpg', '.jpeg', '.png', '.webp'}:
+            raise serializers.ValidationError('Formato de imagem inválido. Use JPG, PNG ou WEBP.')
+        if content_type and content_type not in {'image/jpeg', 'image/png', 'image/webp'}:
+            raise serializers.ValidationError('Tipo MIME inválido para a foto.')
+        return value
+
+    def validate(self, attrs):
+        request = self.context['request']
+        church = self.context['church']
+        group = attrs.get('group') or getattr(self.instance, 'group', None)
+        if group is None:
+            raise serializers.ValidationError({'group': ['Informe o grupo.']})
+        if group.church_id != church.id:
+            raise serializers.ValidationError({'group': ['Grupo inválido para esta igreja.']})
+        role = request.user.get_role_for(church)
+        own = resolve_own_member(request.user)
+        is_admin_user = is_admin(request.user)
+        is_manager = is_admin_user or role in ('PASTOR','ADMIN_TECNICO','SECRETARIA','LIDER_GERAL_GC')
+        if not is_manager:
+            if role != 'LIDER_GC' or own is None or group.leader_id != own.id:
+                raise serializers.ValidationError({'group': ['Você só pode registrar encontros do seu próprio GC.']})
+        attrs['church'] = church
+        return attrs
+
+    def create(self, validated_data):
+        attendances = validated_data.pop('attendances', [])
+        request = self.context['request']
+        own = resolve_own_member(request.user)
+        validated_data['created_by'] = request.user
+        validated_data['leader_member'] = own
+        report = super().create(validated_data)
+        self._sync_attendances(report, attendances)
+        return report
+
+    def update(self, instance, validated_data):
+        attendances = validated_data.pop('attendances', None)
+        report = super().update(instance, validated_data)
+        if attendances is not None:
+            report.attendances.all().delete()
+            self._sync_attendances(report, attendances)
+        return report
+
+    def _sync_attendances(self, report, attendances):
+        objs = []
+        for a in attendances:
+            member = a.get('member')
+            person_name = (a.get('person_name') or '').strip()
+            is_visitor = bool(a.get('is_visitor'))
+            present = bool(a.get('present'))
+            if member is None and not person_name:
+                continue
+            if member is not None and member.church_id != report.church_id:
+                continue
+            if member is not None and not person_name:
+                person_name = member.name
+            objs.append(GrowthGroupMeetingAttendance(
+                report=report, member=member, person_name=person_name,
+                is_visitor=is_visitor or member is None, present=present,
+            ))
+        if objs:
+            GrowthGroupMeetingAttendance.objects.bulk_create(objs)
+
+
+class GrowthGroupNoticeSerializer(serializers.ModelSerializer):
+    created_by_name = serializers.SerializerMethodField()
+    read_count = serializers.IntegerField(read_only=True, default=0)
+    my_read = serializers.SerializerMethodField()
+
+    class Meta:
+        model = GrowthGroupNotice
+        fields = [
+            'id', 'church', 'title', 'message', 'priority', 'pinned', 'expires_at',
+            'link_url', 'link_label', 'is_active', 'created_by', 'created_by_name',
+            'read_count', 'my_read', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'church', 'created_by', 'created_at', 'updated_at']
+
+    def get_created_by_name(self, obj):
+        return getattr(obj.created_by, 'name', '') or ''
+
+    def get_my_read(self, obj):
+        reads = getattr(obj, '_my_reads', None)
+        if reads is not None:
+            return bool(reads)
+        return False
+
+    def validate(self, attrs):
+        for k in ('title','message','link_url','link_label'):
+            if k in attrs and isinstance(attrs[k], str):
+                attrs[k] = attrs[k].strip()
+        if 'title' in attrs and not attrs['title']:
+            raise serializers.ValidationError({'title': ['Informe o título.']})
+        if 'message' in attrs and not attrs['message']:
+            raise serializers.ValidationError({'message': ['Informe a mensagem.']})
+        return attrs
+
+    def create(self, validated_data):
+        validated_data['church'] = self.context['church']
+        validated_data['created_by'] = self.context['request'].user
+        return super().create(validated_data)
+
 class GrowthGroupPublicSerializer(serializers.ModelSerializer):
     """Grupo de Crescimento exibido no card público do mapa de GCs.
 
@@ -1723,26 +2021,42 @@ class PublicInviteCreateSerializer(serializers.Serializer):
 
 
 class GrowthGroupMembershipSerializer(serializers.ModelSerializer):
-    """Inscrição de um membro no GC, com nome do grupo para a listagem."""
+    """Inscricao de um membro/avulso no GC, com nome para listagem."""
 
     member_name = serializers.CharField(source='member.name', read_only=True, default='')
     group_name = serializers.CharField(source='group.name', read_only=True, default='')
-    status_display = serializers.CharField(
-        source='get_status_display', read_only=True,
-    )
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    is_guest = serializers.BooleanField(read_only=True)
+    display_name = serializers.SerializerMethodField()
 
     class Meta:
         model = GrowthGroupMembership
         fields = [
             'id', 'group', 'group_name', 'member', 'member_name',
+            'guest_name', 'guest_birth_date', 'is_guest', 'display_name',
             'status', 'status_display', 'joined_at', 'left_at',
             'created_at', 'updated_at',
         ]
         read_only_fields = [
-            'id', 'group_name', 'member', 'member_name',
+            'id', 'group_name', 'member_name',
+            'is_guest', 'display_name',
             'status', 'status_display', 'joined_at', 'left_at',
             'created_at', 'updated_at',
         ]
+
+    def get_display_name(self, obj):
+        return obj.display_name
+
+
+class GrowthGroupGuestSerializer(serializers.Serializer):
+    guest_name = serializers.CharField(max_length=150)
+    guest_birth_date = serializers.DateField(required=False, allow_null=True, default=None)
+
+    def validate_guest_name(self, value):
+        value = (value or '').strip()
+        if not value:
+            raise serializers.ValidationError('Informe o nome.')
+        return value
 
 
 class SyncMemberGroupsSerializer(serializers.Serializer):
