@@ -1354,6 +1354,36 @@ class ChurchHierarchyTests(BaseChurchTestCase):
             'church-manage-profile', args=[self.congregation.id]
         )
 
+    def test_church_profile_cnpj_is_optional_and_normalized(self):
+        client, url = self._profile_client()
+
+        response = client.patch(url, {'cnpj': '26179257000146'}, format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data['cnpj'], '26.179.257/0001-46')
+
+        self.congregation.refresh_from_db()
+        self.assertEqual(self.congregation.cnpj, '26.179.257/0001-46')
+
+        alphanumeric = client.patch(
+            url,
+            {'cnpj': 'ab123cde456f78'},
+            format='json',
+        )
+        self.assertEqual(
+            alphanumeric.status_code,
+            status.HTTP_200_OK,
+            alphanumeric.data,
+        )
+        self.assertEqual(alphanumeric.data['cnpj'], 'AB.123.CDE/456F-78')
+
+        empty = client.patch(url, {'cnpj': ''}, format='json')
+        self.assertEqual(empty.status_code, status.HTTP_200_OK, empty.data)
+        self.assertEqual(empty.data['cnpj'], '')
+
+        invalid = client.patch(url, {'cnpj': '123'}, format='json')
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('cnpj', invalid.data)
+
     def test_church_profile_put_with_current_logo_url_is_accepted(self):
         """Regressão do 400 "Logo inválido.".
 
@@ -4288,6 +4318,8 @@ class PublicMemberFormAndQrTests(BaseChurchTestCase):
         self.assertNotEqual(resp2.data['hash'], hash1)
 
     def test_public_form_get_member_type(self):
+        self.sede.cnpj = '26.179.257/0001-46'
+        self.sede.save(update_fields=['cnpj'])
         resp = APIClient().get(self.form_url)
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data['type'], 'member')
@@ -4301,6 +4333,10 @@ class PublicMemberFormAndQrTests(BaseChurchTestCase):
         self.assertEqual(
             resp.data['church_contact']['phone'],
             self.sede.phone,
+        )
+        self.assertEqual(
+            resp.data['church_contact']['cnpj'],
+            self.sede.cnpj,
         )
         self.assertIsNone(resp.data['prefill'])
 

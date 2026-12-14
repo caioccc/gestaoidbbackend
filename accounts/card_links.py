@@ -1063,6 +1063,7 @@ def build_card_payload(link, session):
             'city': church.city or '',
             'state': church.state or '',
             'phone': church.phone or '',
+            'cnpj': church.cnpj or '',
             'street': church.street or '',
             'number': church.number or '',
             'neighborhood': church.neighborhood or '',

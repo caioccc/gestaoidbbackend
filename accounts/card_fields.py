@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any
 
-CARD_SCHEMA_VERSION = 2
+CARD_SCHEMA_VERSION = 3
 
 POLICY_RESEND = 'resend'
 POLICY_INFORMATIONAL = 'informational'
@@ -52,6 +52,7 @@ CARD_FIELDS = (
     CardField('church.city', 'church', 'city'),
     CardField('church.state', 'church', 'state'),
     CardField('church.phone', 'church', 'phone'),
+    CardField('church.cnpj', 'church', 'cnpj'),
     CardField('church.street', 'church', 'street'),
     CardField('church.number', 'church', 'number'),
     CardField('church.neighborhood', 'church', 'neighborhood'),
@@ -146,6 +147,8 @@ def diff_card_snapshot(snapshot: dict | None, current: dict) -> list[dict]:
     if snapshot and snapshot.get('schema_version', 1) < 2:
         old_values.setdefault('member.photo_position_x', '50')
         old_values.setdefault('member.photo_position_y', '50')
+    if snapshot and snapshot.get('schema_version', 1) < 3:
+        old_values.setdefault('church.cnpj', '')
     current_values = current.get('values', {})
     old_policies = snapshot_policies(snapshot)
     current_policies = current.get('policies', {})

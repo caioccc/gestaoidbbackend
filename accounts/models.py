@@ -110,6 +110,7 @@ class Church(models.Model):
     )
     pastor_name = models.CharField("Pastor Responsável", max_length=150, blank=True)
     treasurer_name = models.CharField("Tesoureiro Responsável", max_length=150, blank=True)
+    cnpj = models.CharField("CNPJ", max_length=18, blank=True, default='')
     phone = models.CharField("Telefone / WhatsApp", max_length=20, blank=True)
 
     # Regras contábeis da congregação.
