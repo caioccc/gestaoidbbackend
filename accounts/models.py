@@ -3009,6 +3009,7 @@ class AuditEvent(models.Model):
     class Action(models.TextChoices):
         USER_CREATED = 'USER_CREATED', 'Usuário criado'
         USER_ROLE_CHANGED = 'USER_ROLE_CHANGED', 'Papel alterado'
+        USER_MEMBER_LINK_CHANGED = 'USER_MEMBER_LINK_CHANGED', 'Membro associado ao usuário'
         USER_REMOVED = 'USER_REMOVED', 'Vínculo removido'
         USER_PASSWORD_RESET = 'USER_PASSWORD_RESET', 'Senha redefinida'
         USER_MANAGEMENT_DENIED = 'USER_MANAGEMENT_DENIED', 'Gestão negada'

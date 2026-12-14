@@ -2913,6 +2913,9 @@ AUDIT_METADATA_ALLOWED_KEYS = frozenset({
     'recipient_phone_masked',
     'attempts',
     'max_attempts',
+    'member_id',
+    'member_before',
+    'member_after',
 })
 
 

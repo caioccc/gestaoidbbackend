@@ -46,7 +46,11 @@ class Command(BaseCommand):
             self.stdout.write(self.style.SUCCESS(label))
 
         missing = (
-            CFOMembership.objects.filter(user__isnull=True, role__in=STAFF_ROLES)
+            CFOMembership.objects.filter(
+                user__isnull=True,
+                member__user__isnull=True,
+                role__in=STAFF_ROLES,
+            )
             .select_related('member', 'church')
             .order_by('id')
         )

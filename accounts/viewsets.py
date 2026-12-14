@@ -139,6 +139,7 @@ from .serializers import (
     PublicSubmissionSerializer,
     RegisterSerializer,
     StorageLocationSerializer,
+    UpdateChurchUserSerializer,
     UserSerializer,
     WorshipServiceSerializer,
     GrowthGroupSerializer,
@@ -721,6 +722,48 @@ def _record_user_management_event(
     request._request.audit_event_recorded = True
 
 
+def _update_user_member_link(user, church, member):
+    user = UserModel.objects.select_for_update().get(pk=user.pk)
+    current_member = Member.objects.select_for_update().filter(user=user).first()
+    if current_member is not None and current_member.church_id != church.id:
+        raise ValidationError({
+            'member': [
+                'A conta está vinculada a um membro de outra igreja.',
+            ],
+        })
+    if member is not None:
+        member = Member.objects.select_for_update().filter(pk=member.pk).first()
+        if member is None:
+            raise ValidationError({
+                'member': ['O membro selecionado não está mais disponível.'],
+            })
+        if (
+            member.church_id != church.id
+            or member.is_sentinel
+            or user.church_id != church.id
+        ):
+            raise ValidationError({
+                'member': ['Selecione um membro cadastrado nesta igreja.'],
+            })
+        if member.user_id and member.user_id != user.id:
+            raise ValidationError({
+                'member': ['Este membro já está vinculado a outra conta.'],
+            })
+
+    if member is None:
+        if current_member is not None:
+            current_member.user = None
+            current_member.save(update_fields=['user'])
+        return
+
+    if current_member is not None and current_member.id != member.id:
+        current_member.user = None
+        current_member.save(update_fields=['user'])
+    if member.user_id != user.id:
+        member.user = user
+        member.save(update_fields=['user'])
+
+
 class ChurchUsersView(APIView):
     """Usuários da igreja da rota.
 
@@ -746,7 +789,7 @@ class ChurchUsersView(APIView):
         church = self._church(request)
         memberships = (
             ChurchMembership.objects.filter(church=church)
-            .select_related('user')
+            .select_related('user', 'user__member_profile')
             .order_by('user__name')
         )
         serializer = ChurchMembershipSerializer(
@@ -757,13 +800,17 @@ class ChurchUsersView(APIView):
     @transaction.atomic
     def post(self, request, church_pk):
         church = self._church(request)
-        serializer = AddChurchUserSerializer(data=request.data)
+        serializer = AddChurchUserSerializer(
+            data=request.data,
+            context={'church': church},
+        )
         serializer.is_valid(raise_exception=True)
 
         email = serializer.validated_data['email'].lower()
         role = serializer.validated_data['role']
         name = serializer.validated_data.get('name', '')
         password = serializer.validated_data['password']
+        member = serializer.validated_data.get('member')
 
         if not services.can_assign_role(request.user, church, role):
             _record_user_management_event(
@@ -788,6 +835,20 @@ class ChurchUsersView(APIView):
                 metadata={'reason_code': 'protected_target'},
             )
             raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+
+        linked_member = getattr(user, 'member_profile', None) if user else None
+        member_before_id = linked_member.id if linked_member else None
+        member_provided = 'member' in serializer.validated_data
+        member_to_link = member if member_provided else linked_member
+        if (
+            role == ChurchMembership.Role.PROFESSOR_EBD
+            and member_to_link is None
+        ):
+            raise ValidationError({
+                'member': [
+                    'Associe um membro para atribuir o papel Professor(a) de EBD.',
+                ],
+            })
 
         password_reset = user is not None
         if user is None:
@@ -816,6 +877,26 @@ class ChurchUsersView(APIView):
             user.is_active = True
             user.save(update_fields=['church', 'is_active'])
 
+        if (
+            member_provided
+            or role == ChurchMembership.Role.PROFESSOR_EBD
+        ):
+            _update_user_member_link(user, church, member_to_link)
+
+        member_after_id = member_to_link.id if member_to_link else None
+        if member_before_id != member_after_id:
+            _record_user_management_event(
+                request, church,
+                AuditEvent.Action.USER_MEMBER_LINK_CHANGED,
+                AuditEvent.Result.SUCCESS,
+                membership=membership,
+                status_code=status.HTTP_201_CREATED,
+                metadata={
+                    'member_before': member_before_id,
+                    'member_after': member_after_id,
+                },
+            )
+
         _record_user_management_event(
             request, church,
             AuditEvent.Action.USER_CREATED,
@@ -825,6 +906,11 @@ class ChurchUsersView(APIView):
             role_after=membership.role,
             requested_role=role,
             status_code=status.HTTP_201_CREATED,
+            metadata=(
+                {'member_id': member_to_link.id}
+                if member_to_link is not None
+                else None
+            ),
         )
         if password_reset:
             _record_user_management_event(
@@ -843,7 +929,7 @@ class ChurchUsersView(APIView):
 
 
 class ChurchUserDetailView(APIView):
-    """Edita o papel ou remove o vínculo de um usuário (regras por ator/alvo)."""
+    """Edita o papel ou membro associado, ou remove o vínculo de usuário."""
 
     permission_classes = [IsChurchRole('PASTOR')]
 
@@ -858,49 +944,98 @@ class ChurchUserDetailView(APIView):
 
     def patch(self, request, church_pk, membership_pk):
         membership = self._target(request, church_pk, membership_pk)
-        role = request.data.get('role')
-        if role not in ChurchMembership.Role.values:
+        requested_role = request.data.get('role', '')
+        if (
+            'role' in request.data
+            and requested_role not in ChurchMembership.Role.values
+        ):
             return Response(
-                {'detail': 'Papel inválido.'}, status=status.HTTP_400_BAD_REQUEST,
+                {'detail': 'Papel inválido.'},
+                status=status.HTTP_400_BAD_REQUEST,
             )
-
+        if not isinstance(requested_role, str):
+            requested_role = ''
         if not services.can_manage_membership(request.user, membership):
             _record_user_management_event(
                 request, membership.church,
                 AuditEvent.Action.USER_MANAGEMENT_DENIED,
                 AuditEvent.Result.DENIED,
                 membership=membership,
-                requested_role=role,
+                requested_role=requested_role,
                 status_code=status.HTTP_403_FORBIDDEN,
                 metadata={'reason_code': 'protected_membership'},
             )
             raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
 
-        if not services.can_assign_role(request.user, membership.church, role):
+        serializer = UpdateChurchUserSerializer(
+            data=request.data,
+            context={
+                'church': membership.church,
+                'membership': membership,
+            },
+        )
+        serializer.is_valid(raise_exception=True)
+        updates = serializer.validated_data
+        role = updates.get('role', membership.role)
+        if 'role' in updates and not services.can_assign_role(
+            request.user, membership.church, role,
+        ):
             _record_user_management_event(
                 request, membership.church,
                 AuditEvent.Action.USER_MANAGEMENT_DENIED,
                 AuditEvent.Result.DENIED,
                 membership=membership,
-                requested_role=role,
                 status_code=status.HTTP_403_FORBIDDEN,
                 metadata={'reason_code': 'protected_role'},
             )
             raise PermissionDenied('Você não pode atribuir este papel.')
 
         role_before = membership.role
-        membership.role = role
-        membership.save(update_fields=['role'])
-        _record_user_management_event(
-            request, membership.church,
-            AuditEvent.Action.USER_ROLE_CHANGED,
-            AuditEvent.Result.SUCCESS,
-            membership=membership,
-            role_before=role_before,
-            role_after=role,
-            requested_role=role,
-            status_code=status.HTTP_200_OK,
-        )
+        current_member = getattr(membership.user, 'member_profile', None)
+        current_member_id = current_member.id if current_member else None
+        member = updates.get('member', current_member)
+        member_id = member.id if member else None
+        with transaction.atomic():
+            if (
+                'member' in updates
+                or role == ChurchMembership.Role.PROFESSOR_EBD
+            ):
+                _update_user_member_link(
+                    membership.user, membership.church, member,
+                )
+            if role != role_before:
+                membership.role = role
+                membership.save(update_fields=['role'])
+
+        if role != role_before:
+            _record_user_management_event(
+                request, membership.church,
+                AuditEvent.Action.USER_ROLE_CHANGED,
+                AuditEvent.Result.SUCCESS,
+                membership=membership,
+                role_before=role_before,
+                role_after=role,
+                requested_role=role,
+                status_code=status.HTTP_200_OK,
+            )
+        if member_id != current_member_id:
+            _record_user_management_event(
+                request, membership.church,
+                AuditEvent.Action.USER_MEMBER_LINK_CHANGED,
+                AuditEvent.Result.SUCCESS,
+                membership=membership,
+                role_before=role_before,
+                role_after=role,
+                requested_role=role,
+                status_code=status.HTTP_200_OK,
+                metadata={
+                    'member_before': current_member_id,
+                    'member_after': member_id,
+                },
+            )
+        membership = ChurchMembership.objects.select_related(
+            'user', 'user__member_profile',
+        ).get(pk=membership.pk)
         serializer = ChurchMembershipSerializer(
             membership, context={'request': request},
         )
@@ -2456,7 +2591,10 @@ class ChurchMembersViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         return apply_member_filters(
-            Member.objects.filter(church=self._church()).order_by('name'),
+            Member.objects.filter(
+                church=self._church(),
+                is_sentinel=False,
+            ).order_by('name'),
             self.request.query_params,
             self.request,
         )

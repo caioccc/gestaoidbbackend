@@ -555,6 +555,8 @@ class ChurchMembershipSerializer(serializers.ModelSerializer):
     user_name = serializers.CharField(source='user.name', read_only=True)
     user_is_active = serializers.BooleanField(source='user.is_active', read_only=True)
     role_display = serializers.CharField(source='get_role_display', read_only=True)
+    member_id = serializers.SerializerMethodField()
+    member_name = serializers.SerializerMethodField()
     can_change_role = serializers.SerializerMethodField()
     can_remove = serializers.SerializerMethodField()
 
@@ -562,10 +564,24 @@ class ChurchMembershipSerializer(serializers.ModelSerializer):
         model = ChurchMembership
         fields = [
             'id', 'user_id', 'user_email', 'user_name', 'user_is_active',
-            'role', 'role_display', 'created_at',
+            'role', 'role_display', 'member_id', 'member_name', 'created_at',
             'can_change_role', 'can_remove',
         ]
         read_only_fields = ['id', 'created_at']
+
+    def _member(self, instance):
+        member = getattr(instance.user, 'member_profile', None)
+        if member is not None and member.church_id == instance.church_id:
+            return member
+        return None
+
+    def get_member_id(self, instance):
+        member = self._member(instance)
+        return member.id if member else None
+
+    def get_member_name(self, instance):
+        member = self._member(instance)
+        return member.name if member else ''
 
     def _actor(self):
         request = self.context.get('request')
@@ -596,8 +612,25 @@ class AddChurchUserSerializer(serializers.Serializer):
     email = serializers.EmailField()
     name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     role = serializers.ChoiceField(choices=ChurchMembership.Role.choices)
+    member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(),
+        required=False,
+        allow_null=True,
+    )
     password = serializers.CharField(write_only=True)
     password2 = serializers.CharField(write_only=True)
+
+    def validate_member(self, value):
+        church = self.context.get('church')
+        if value is not None and (
+            church is None
+            or value.church_id != church.id
+            or value.is_sentinel
+        ):
+            raise serializers.ValidationError(
+                'Selecione um membro cadastrado nesta igreja.',
+            )
+        return value
 
     def validate_password(self, value):
         if not is_strong_password(value):
@@ -612,6 +645,50 @@ class AddChurchUserSerializer(serializers.Serializer):
             raise serializers.ValidationError({
                 'password2': ['As senhas não coincidem.'],
             })
+        return attrs
+
+
+class UpdateChurchUserSerializer(serializers.Serializer):
+    """Atualiza o papel e/ou o membro associado à conta."""
+    role = serializers.ChoiceField(
+        choices=ChurchMembership.Role.choices,
+        required=False,
+    )
+    member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+
+    def validate_member(self, value):
+        church = self.context.get('church')
+        if value is not None and (
+            church is None
+            or value.church_id != church.id
+            or value.is_sentinel
+        ):
+            raise serializers.ValidationError(
+                'Selecione um membro cadastrado nesta igreja.',
+            )
+        return value
+
+    def validate(self, attrs):
+        membership = self.context['membership']
+        role = attrs.get('role', membership.role)
+        if 'member' in attrs:
+            member = attrs['member']
+        else:
+            member = getattr(membership.user, 'member_profile', None)
+        if role == ChurchMembership.Role.PROFESSOR_EBD and member is None:
+            raise serializers.ValidationError({
+                'member': [
+                    'Associe um membro para atribuir o papel Professor(a) de EBD.',
+                ],
+            })
+        if not attrs:
+            raise serializers.ValidationError(
+                'Informe um papel ou membro para atualizar.',
+            )
         return attrs
 
 

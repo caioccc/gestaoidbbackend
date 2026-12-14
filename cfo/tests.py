@@ -2,8 +2,10 @@
 
 from datetime import date, time
 from decimal import Decimal
+from io import StringIO
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -419,6 +421,25 @@ class CFOAssessmentTestCase(CFOTestCase):
 
 
 class CFOAssessmentSetupTests(CFOAssessmentTestCase):
+    def test_sync_command_dry_run_does_not_report_repairable_membership_as_missing(self):
+        member = make_member(self.church, 'Professor Vinculado')
+        user = make_user('professor-vinculado@example.invalid', church=self.church)
+        member.user = user
+        member.save(update_fields=['user'])
+        CFOMembership.objects.create(
+            church=self.church,
+            member=member,
+            role=CFOMembership.Role.PROFESSOR_CFO,
+        )
+        output = StringIO()
+
+        call_command('sync_cfo_membership_users', dry_run=True, stdout=output)
+
+        self.assertIn(
+            'Seriam corrigidos: 1. Pendentes sem usuário (equipe): 0.',
+            output.getvalue(),
+        )
+
     def test_manager_creates_discipline_and_offering(self):
         _, curso, turma, _ = self.make_turma()
         teacher, membership = self.create_professor('professor-setup@example.invalid')
@@ -448,6 +469,37 @@ class CFOAssessmentSetupTests(CFOAssessmentTestCase):
         self.assertEqual(response.data['disciplina_name'], 'Hermenêutica')
         self.assertEqual(response.data['professor_name'], teacher.name)
         self.assertEqual(response.data['assessment_count'], 0)
+
+    def test_linking_member_user_updates_existing_cfo_professor_for_offering(self):
+        _, curso, turma, _ = self.make_turma()
+        disciplina = self.create_disciplina(curso)
+        member = make_member(self.church, 'Professor Vinculado')
+        membership = CFOMembership.objects.create(
+            church=self.church,
+            member=member,
+            role=CFOMembership.Role.PROFESSOR_CFO,
+        )
+        user = make_user('professor-vinculado@example.invalid', church=self.church)
+        member.user = user
+        member.save(update_fields=['user'])
+        self.auth(self.secretaria)
+
+        response = self.client.post(
+            '/api/cfo/ofertas/',
+            {
+                'turma': turma.id,
+                'disciplina': disciplina.id,
+                'professor': membership.id,
+                'calculation_method': 'MEDIA_SIMPLES',
+                'passing_grade': 6,
+                'is_active': True,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        membership.refresh_from_db()
+        self.assertEqual(membership.user_id, user.id)
 
     def test_offering_rejects_discipline_from_other_course(self):
         _, curso, turma, _ = self.make_turma()

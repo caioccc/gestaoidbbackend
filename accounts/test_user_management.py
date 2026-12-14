@@ -7,6 +7,7 @@ from accounts.factories import (
     add_membership,
     make_church,
     make_congregation,
+    make_member,
     make_user,
     make_user_with_membership,
 )
@@ -117,6 +118,98 @@ class UserManagementMatrixTests(TestCase):
         )
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.data['role'], 'TESOUREIRO')
+
+    def test_creating_ebd_professor_links_registered_member(self):
+        member = make_member(self.congregation, name='Professora EBD')
+        response = self._client(self.pastor).post(
+            self._list_url(),
+            {
+                **self._create_payload(
+                    'PROFESSOR_EBD', 'professora-ebd@exemplo.invalid',
+                ),
+                'member': member.id,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        member.refresh_from_db()
+        self.assertEqual(member.user.email, 'professora-ebd@exemplo.invalid')
+        self.assertEqual(response.data['member_id'], member.id)
+        self.assertEqual(response.data['member_name'], member.name)
+
+    def test_ebd_professor_requires_a_member_on_creation_and_role_change(self):
+        create_response = self._client(self.pastor).post(
+            self._list_url(),
+            self._create_payload(
+                'PROFESSOR_EBD', 'sem-membro@exemplo.invalid',
+            ),
+            format='json',
+        )
+        self.assertEqual(create_response.status_code, 400)
+        self.assertIn('member', create_response.data)
+
+        membership = ChurchMembership.objects.get(
+            user=self.membro, church=self.congregation,
+        )
+        update_response = self._client(self.pastor).patch(
+            self._detail_url(membership),
+            {'role': 'PROFESSOR_EBD'},
+            format='json',
+        )
+        self.assertEqual(update_response.status_code, 400)
+        self.assertIn('member', update_response.data)
+
+    def test_existing_user_can_be_linked_and_promoted_to_ebd_professor(self):
+        member = make_member(self.congregation, name='Membro Professor')
+        membership = ChurchMembership.objects.get(
+            user=self.membro, church=self.congregation,
+        )
+        response = self._client(self.pastor).patch(
+            self._detail_url(membership),
+            {'role': 'PROFESSOR_EBD', 'member': member.id},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        member.refresh_from_db()
+        membership.refresh_from_db()
+        self.assertEqual(membership.role, 'PROFESSOR_EBD')
+        self.assertEqual(member.user_id, self.membro.id)
+        self.assertEqual(response.data['member_id'], member.id)
+
+    def test_member_link_rejects_foreign_or_already_linked_member(self):
+        foreign_member = make_member(
+            self.other_congregation, name='Membro de outra igreja',
+        )
+        foreign_response = self._client(self.pastor).post(
+            self._list_url(),
+            {
+                **self._create_payload(
+                    'PROFESSOR_EBD', 'foreign-member@exemplo.invalid',
+                ),
+                'member': foreign_member.id,
+            },
+            format='json',
+        )
+        self.assertEqual(foreign_response.status_code, 400)
+
+        linked_member = make_member(
+            self.congregation, name='Membro já vinculado',
+        )
+        linked_member.user = self.membro
+        linked_member.save(update_fields=['user'])
+        linked_response = self._client(self.pastor).post(
+            self._list_url(),
+            {
+                **self._create_payload(
+                    'PROFESSOR_EBD', 'another-account@exemplo.invalid',
+                ),
+                'member': linked_member.id,
+            },
+            format='json',
+        )
+        self.assertEqual(linked_response.status_code, 400)
 
     def test_secretaria_and_member_cannot_create(self):
         for actor in (self.secretaria, self.membro):
