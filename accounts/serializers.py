@@ -13,6 +13,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from . import services
+from .validators import is_valid_cpf
 from .models import (
     AccountingCategory,
     CertificateTemplate,
@@ -435,6 +436,9 @@ class UserSerializer(serializers.ModelSerializer):
     can_manage_church_users = serializers.SerializerMethodField()
     assignable_roles = serializers.SerializerMethodField()
     can_access_sede_congregations = serializers.BooleanField(read_only=True)
+    cfo_roles = serializers.SerializerMethodField()
+    cfo_role_displays = serializers.SerializerMethodField()
+    cfo_capabilities = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -442,7 +446,8 @@ class UserSerializer(serializers.ModelSerializer):
             'id', 'email', 'name', 'is_staff', 'is_active', 'church', 'role',
             'role_display', 'can_manage_churches', 'can_approve_congregations',
             'can_manage_church_users', 'assignable_roles',
-            'can_access_sede_congregations',
+            'can_access_sede_congregations', 'cfo_roles', 'cfo_role_displays',
+            'cfo_capabilities',
         ]
 
     def get_role_display(self, instance):
@@ -457,6 +462,45 @@ class UserSerializer(serializers.ModelSerializer):
 
     def get_assignable_roles(self, instance):
         return services.assignable_roles(instance, instance.church)
+
+    def _cfo_module(self):
+        from cfo import permissions as cfo_permissions  # noqa: PLC0415
+        from cfo.models import CFOMembership  # noqa: PLC0415
+
+        return cfo_permissions, CFOMembership
+
+    def get_cfo_roles(self, instance):
+        if not instance.is_active:
+            return []
+        try:
+            cfo_permissions, _ = self._cfo_module()
+            return sorted(cfo_permissions.get_cfo_roles(instance, instance.church))
+        except Exception:  # pragma: no cover - módulo opcional
+            return []
+
+    def get_cfo_role_displays(self, instance):
+        roles = self.get_cfo_roles(instance)
+        try:
+            _, membership = self._cfo_module()
+            labels = dict(membership.Role.choices)
+            return {role: labels.get(role, role) for role in roles}
+        except Exception:  # pragma: no cover
+            return {}
+
+    def get_cfo_capabilities(self, instance):
+        if not instance.is_active:
+            return {}
+        try:
+            cfo_permissions, _ = self._cfo_module()
+            church = instance.church
+            return {
+                'access': cfo_permissions.has_cfo_access(instance, church),
+                'staff': cfo_permissions.is_cfo_staff(instance, church),
+                'manage': cfo_permissions.can_manage_cfo(instance, church),
+                'student': cfo_permissions.is_cfo_student(instance, church),
+            }
+        except Exception:  # pragma: no cover
+            return {}
 
 
 class PendingChurchSerializer(serializers.ModelSerializer):
@@ -2259,18 +2303,8 @@ PUBLIC_SUBMISSION_FIELDS = services.PUBLIC_MEMBER_EDIT_FIELDS
 
 
 def _valid_cpf(value: str) -> bool:
-    """Valida CPF (11 dígitos + dígitos verificadores)."""
-    digits = [int(c) for c in value if c.isdigit()]
-    if len(digits) != 11 or len(set(digits)) == 1:
-        return False
-    for length in (9, 10):
-        total = sum(d * (length + 1 - i) for i, d in enumerate(digits[:length]))
-        check = (total * 10) % 11
-        if check == 10:
-            check = 0
-        if check != digits[length]:
-            return False
-    return True
+    """Valida CPF (11 d��gitos + d��gitos verificadores)."""
+    return is_valid_cpf(value)
 
 
 class PublicSubmissionSerializer(serializers.Serializer):
