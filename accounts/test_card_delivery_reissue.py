@@ -57,7 +57,28 @@ class CardDeliveryReissueTests(TestCase):
             self.assertIn(f'member.{key}', CARD_FIELD_MAP)
         self.assertEqual(build_card_snapshot(self.member)['schema_version'], CARD_SCHEMA_VERSION)
         self.assertIn('church.card_valid_until', CARD_KEYS)
+        self.assertIn('church.cnpj', CARD_KEYS)
         self.assertTrue(CARD_CHURCH_KEYS)
+
+    def test_legacy_snapshot_without_cnpj_matches_empty_profile(self):
+        snapshot = build_card_snapshot(self.member)
+        snapshot['schema_version'] = 2
+        snapshot['values'].pop('church.cnpj')
+        snapshot['policies'].pop('church.cnpj')
+
+        self.assertEqual(
+            diff_card_snapshot(snapshot, build_card_snapshot(self.member)),
+            [],
+        )
+
+    def test_church_cnpj_change_requires_card_resend(self):
+        self._deliver()
+        self.church.cnpj = '26.179.257/0001-46'
+        self.church.save(update_fields=['cnpj'])
+        self.member.refresh_from_db()
+
+        self.assertTrue(self.member.card_digital_needs_resend)
+        self.assertIn('church.cnpj', self.member.card_digital_changed_fields)
 
     def test_legacy_snapshot_defaults_photo_position_to_center(self):
         snapshot = build_card_snapshot(self.member)

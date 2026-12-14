@@ -52,6 +52,22 @@ from .permissions import resolve_own_member, is_admin, can_edit_member_coordinat
 User = get_user_model()
 
 
+def normalize_church_cnpj(value):
+    value = (value or '').strip().upper()
+    if not value:
+        return ''
+    allowed_characters = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ./- '
+    if not all(char in allowed_characters for char in value):
+        raise serializers.ValidationError('Informe um CNPJ com 14 caracteres válidos.')
+    cnpj = ''.join(char for char in value if char.isalnum())
+    if len(cnpj) != 14 or not cnpj[-2:].isdigit():
+        raise serializers.ValidationError('Informe um CNPJ com 14 caracteres válidos.')
+    return (
+        f'{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/'
+        f'{cnpj[8:12]}-{cnpj[12:]}'
+    )
+
+
 class ChurchLogoField(serializers.Field):
     """Campo de logo da igreja: aceita data URL (base64) e devolve a URL.
 
@@ -95,7 +111,7 @@ class ChurchSerializer(serializers.ModelSerializer):
             'logo',
             'parent_church', 'is_approved', 'accounting_category',
             'responsible_user_id',
-            'pastor_name', 'treasurer_name', 'phone',
+            'pastor_name', 'treasurer_name', 'cnpj', 'phone',
             'cep', 'street', 'number', 'neighborhood', 'city', 'state',
             'latitude', 'longitude', 'status', 'created_at', 'updated_at',
             'pastoral_prebenda_percent',
@@ -103,6 +119,9 @@ class ChurchSerializer(serializers.ModelSerializer):
         read_only_fields = [
             'id', 'status', 'is_approved', 'created_at', 'updated_at',
         ]
+
+    def validate_cnpj(self, value):
+        return normalize_church_cnpj(value)
 
 
 class ChurchCreateSerializer(ChurchSerializer):
@@ -251,7 +270,7 @@ class ChurchProfileSerializer(serializers.ModelSerializer):
             'id', 'name', 'church_type', 'church_type_display',
             'parent_church', 'is_approved', 'accounting_category',
             'logo',
-            'pastor_name', 'treasurer_name', 'phone',
+            'pastor_name', 'treasurer_name', 'cnpj', 'phone',
             'cep', 'street', 'number', 'neighborhood', 'city', 'state',
             'latitude', 'longitude', 'pastoral_prebenda_percent',
             'card_primary_color', 'card_secondary_color', 'card_valid_until',
@@ -267,6 +286,9 @@ class ChurchProfileSerializer(serializers.ModelSerializer):
                 'A UF deve conter exatamente 2 letras.'
             )
         return value
+
+    def validate_cnpj(self, value):
+        return normalize_church_cnpj(value)
 
     def _validate_hex_color(self, value):
         value = (value or '').strip().upper()
@@ -2222,6 +2244,7 @@ class PublicCardConfigSerializer(serializers.Serializer):
 
 
 class PublicChurchContactSerializer(serializers.Serializer):
+    cnpj = serializers.CharField(allow_blank=True)
     pastor_name = serializers.CharField(allow_blank=True)
     phone = serializers.CharField(allow_blank=True)
     street = serializers.CharField(allow_blank=True)

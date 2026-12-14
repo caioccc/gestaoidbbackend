@@ -3645,6 +3645,7 @@ class PublicMemberFormView(APIView):
                 'card_theme': church.card_theme,
             },
             'church_contact': {
+                'cnpj': church.cnpj or '',
                 'pastor_name': church.pastor_name,
                 'phone': church.phone,
                 'street': church.street,
