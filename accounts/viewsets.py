@@ -1173,24 +1173,24 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
     pagination_class = None
 
     def get_permissions(self):
-        """INTERCESSAO e MEMBRO têm acesso de acolhimento (funil pastoral).
+        """INTERCESSAO e MEMBRO tǦm acesso de acolhimento (funil pastoral).
 
-        O MEMBRO atua somente sobre os visitantes sob sua responsabilidade —
-        o recorte é aplicado em `get_queryset` e nas actions, não aqui.
+        O MEMBRO atua somente sobre os visitantes sob sua responsabilidade �?"
+        o recorte Ǹ aplicado em `get_queryset` e nas actions, nǜo aqui.
 
         As actions com `permission_classes` no decorator (ex.: `stage`,
-        `disciplers`, `prepare-whatsapp`) mantêm as prórpias regras; o MEMBRO
-        é liberado nelas de forma pontual nos respectivos decorators.
+        `disciplers`, `prepare-whatsapp`) mantǦm as pr��rpias regras; o MEMBRO
+        Ǹ liberado nelas de forma pontual nos respectivos decorators.
         """
         if self.action == 'alerts':
             return [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')()]
         if self.action in ('create', 'update', 'partial_update', 'destroy'):
             return [IsChurchRole(
-                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'MEMBRO',
+                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'MEMBRO', 'LIDER_GC',
             )()]
         if self.request and self.request.method in SAFE_METHODS:
             return [IsChurchRole(
-                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'MEMBRO',
+                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'MEMBRO', 'LIDER_GC',
             )()]
         return super().get_permissions()
 
@@ -1219,6 +1219,9 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         )
         qs = _annotate_blocked_card_link(qs)
         if not can_view_all_members(user, church):
+            role = user.get_role_for(church)
+            if role == 'LIDER_GC':
+                return qs
             own = resolve_own_member(user)
             if own is None:
                 return Member.objects.none()
@@ -1276,6 +1279,10 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         )
         qs = _annotate_blocked_card_link(qs)
         if not can_view_all_members(user, church):
+            role = user.get_role_for(church)
+            if role == 'LIDER_GC':
+                # Líder de GC precisa listar membros cadastrados para adicioná-los ao seu GC.
+                return apply_member_filters(qs, self.request.query_params, self.request)
             # Membro comum: somente os visitantes sob sua responsabilidade.
             own = resolve_own_member(user)
             if own is None:
@@ -1294,17 +1301,10 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
                     self.request.query_params.get('unassigned', '')
                 ).strip() in ('1', 'true', 'True')
                 if unassigned:
-                    # Filtro explícito "sem responsável": o membro também
-                    # consegue acompanhar visitantes ainda não assumidos por
-                    # ninguém (somente as etapas de acolhimento do funil).
                     qs = qs.filter(unassigned_intake)
                 else:
                     qs = qs.filter(discipler_id=own.id)
             else:
-                # Detalhe/actions (PATCH, DELETE, stage, WhatsApp): o acesso
-                # por pk não carrega a query string do filtro `unassigned`, e
-                # o funil já lista esses visitantes ao MEMBRO — o escopo
-                # portanto cobre o próprio recorte + os sem responsável.
                 qs = qs.filter(Q(discipler_id=own.id) | unassigned_intake)
         return apply_member_filters(qs, self.request.query_params, self.request)
 
@@ -1988,6 +1988,8 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
             m.member_id: m
             for m in GrowthGroupMembership.objects.filter(group=group, member__isnull=False)
         }
+        role = request.user.get_role_for(request.user.church) if request.user.church else None
+        can_remove = is_admin(request.user) or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC')
         with transaction.atomic():
             for member_id, member in desired.items():
                 membership = existing.get(member_id)
@@ -2000,9 +2002,10 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
                     )
                 elif not membership.is_active:
                     membership.join()
-            for member_id, membership in existing.items():
-                if member_id not in desired and membership.is_active:
-                    membership.leave()
+            if can_remove:
+                for member_id, membership in existing.items():
+                    if member_id not in desired and membership.is_active:
+                        membership.leave()
         qs = GrowthGroupMembership.objects.filter(
             group=group,
             status=GrowthGroupMembership.Status.ACTIVE,
@@ -2053,6 +2056,10 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
             pk=membership_id, group=group, member__isnull=True,
         )
         if request.method.lower() == 'delete':
+            role = request.user.get_role_for(request.user.church) if request.user.church else None
+            can_remove = is_admin(request.user) or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC', 'LIDER_GC')
+            if not can_remove:
+                raise PermissionDenied('Você não tem permissão para remover participantes do GC.')
             membership.leave()
             return Response(status=status.HTTP_204_NO_CONTENT)
         serializer = GrowthGroupGuestSerializer(data=request.data)
@@ -2075,6 +2082,10 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
     def leave_member(self, request, pk=None, member_id=None):
         """Remove (marca saida) um membro cadastrado do GC."""
         group = self.get_object()
+        role = request.user.get_role_for(request.user.church) if request.user.church else None
+        can_remove = is_admin(request.user) or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC', 'LIDER_GC')
+        if not can_remove:
+            raise PermissionDenied('Você não tem permissão para remover participantes do GC.')
         membership = get_object_or_404(
             GrowthGroupMembership.objects.select_related('member', 'group'),
             group=group, member_id=member_id,
@@ -3790,18 +3801,6 @@ class GrowthGroupMaterialViewSet(viewsets.ModelViewSet):
             qs = qs.filter(is_active=False)
         return qs.order_by('-created_at')
 
-    def create(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().partial_update(request, *args, **kwargs)
-
     def get_serializer_context(self):
         ctx = super().get_serializer_context()
         ctx['church'] = self.request.user.church
@@ -3937,6 +3936,13 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 pass
         groups = GrowthGroup.objects.filter(church=church, is_active=True).order_by('weekday', 'name')
         reports = GrowthGroupMeetingReport.objects.filter(church=church, meeting_date__year=y, meeting_date__month=m).select_related('group').prefetch_related('attendances')
+        role = request.user.get_role_for(church)
+        if role == 'LIDER_GC' and not is_admin(request.user):
+            own = resolve_own_member(request.user)
+            if own is None:
+                return Response({'month': f'{y:04d}-{m:02d}', 'results': []})
+            groups = groups.filter(leader=own)
+            reports = reports.filter(group__leader=own)
         by_group = {}
         for r in reports:
             by_group.setdefault(r.group_id, []).append(r)
@@ -3945,10 +3951,18 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
             gr = by_group.get(g.id, [])
             present_total = 0
             visitors_total = 0
+            realized_count = 0
+            realized_present_total = 0
+            realized_visitors_total = 0
             last_date = None
             for r in gr:
-                present_total += sum(1 for a in r.attendances.all() if a.present)
+                present_count = sum(1 for a in r.attendances.all() if a.present)
+                present_total += present_count
                 visitors_total += (r.visitors_count or 0)
+                if r.status == GrowthGroupMeetingReport.Status.REALIZADO:
+                    realized_count += 1
+                    realized_present_total += present_count
+                    realized_visitors_total += (r.visitors_count or 0)
                 if last_date is None or r.meeting_date > last_date:
                     last_date = r.meeting_date
             results.append({
@@ -3958,6 +3972,10 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 'reports_count': len(gr),
                 'present_total': present_total,
                 'visitors_total': visitors_total,
+                'realized_count': realized_count,
+                'realized_present_total': realized_present_total,
+                'present_average': round(realized_present_total / realized_count, 1) if realized_count else 0,
+                'visitor_average': round(realized_visitors_total / realized_count, 1) if realized_count else 0,
                 'last_report_date': last_date,
                 'sent': len(gr) > 0,
             })
@@ -4002,18 +4020,6 @@ class GrowthGroupNoticeViewSet(viewsets.ModelViewSet):
         own = resolve_own_member(request.user)
         obj._my_reads = GrowthGroupNoticeRead.objects.filter(notice=obj, member=own).exists() if own else False
         return Response(self.get_serializer(obj).data)
-
-    def create(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().partial_update(request, *args, **kwargs)
 
     def get_serializer_context(self):
         ctx = super().get_serializer_context()

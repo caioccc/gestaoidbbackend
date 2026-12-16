@@ -1853,7 +1853,7 @@ class GrowthGroupMaterial(models.Model):
         YOUTUBE = 'YOUTUBE', 'YouTube'
 
     MAX_SIZES = {
-        'PDF': 15 * 1024 * 1024,
+        'PDF': 10 * 1024 * 1024,
         'IMAGE': 8 * 1024 * 1024,
         'VIDEO': 50 * 1024 * 1024,
     }
