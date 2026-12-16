@@ -331,13 +331,17 @@ class GrowthGroupPermission(permissions.BasePermission):
             return user.church is not None
         role = self._role(request)
         if request.method == 'DELETE':
-            return role in self.DELETE_ROLES
+            if role in self.DELETE_ROLES:
+                return True
+            if role in self.OWN_EDIT_ROLES:
+                return view.action == 'manage_guest'
+            return False
         if role in self.MANAGE_ROLES:
             return True
         if role in self.OWN_EDIT_ROLES:
             return view.action in (
-                'update', 'partial_update', 'members', 'sync_members', 'mine',
-                'member_groups', 'join', 'leave',
+                'update', 'partial_update', 'members', 'sync_members', 'add_guest', 'manage_guest',
+                'leave_member', 'mine', 'member_groups', 'join', 'leave',
             )
         return False
 
@@ -351,7 +355,7 @@ class GrowthGroupPermission(permissions.BasePermission):
             return True
         role = self._role(request)
         if request.method == 'DELETE':
-            return role in self.DELETE_ROLES
+            return role in self.DELETE_ROLES or (role in self.OWN_EDIT_ROLES and self._is_own_group_leader(request, obj))
         if role in self.MANAGE_ROLES:
             return True
         if role in self.OWN_EDIT_ROLES:

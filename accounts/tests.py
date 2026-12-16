@@ -27,6 +27,9 @@ from .models import (
     EcclesiasticalCertificate,
     GrowthGroup,
     GrowthGroupMembership,
+    GrowthGroupMaterial,
+    GrowthGroupMeetingAttendance,
+    GrowthGroupMeetingReport,
     Loan,
     MaterialItem,
     Member,
@@ -101,6 +104,119 @@ class BaseChurchTestCase(TestCase):
         client = APIClient()
         client.force_authenticate(user=user)
         return client
+
+
+class GrowthGroupViewSetTests(BaseChurchTestCase):
+    def setUp(self):
+        super().setUp()
+        pastor = self._user(
+            'gc-materials@teste.com',
+            church=self.sede,
+            role=ChurchMembership.Role.PASTOR,
+        )
+        self.client = self._client(pastor)
+
+    def test_create_material_upload(self):
+        uploaded_file = SimpleUploadedFile(
+            'estudo.pdf',
+            b'%PDF-1.4 test material',
+            content_type='application/pdf',
+        )
+        response = self.client.post(
+            reverse('gc-material-list'),
+            {'title': 'Estudo semanal', 'media_type': 'PDF', 'file': uploaded_file},
+            format='multipart',
+        )
+
+        if response.status_code == status.HTTP_201_CREATED:
+            material = GrowthGroupMaterial.objects.get(pk=response.data['id'])
+            self.addCleanup(material.file.delete, save=False)
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data['original_name'], 'estudo.pdf')
+
+    def test_create_material_rejects_pdf_over_cloudinary_limit(self):
+        uploaded_file = SimpleUploadedFile(
+            'estudo-grande.pdf',
+            b'x' * (10 * 1024 * 1024 + 1),
+            content_type='application/pdf',
+        )
+        response = self.client.post(
+            reverse('gc-material-list'),
+            {'title': 'Estudo semanal', 'media_type': 'PDF', 'file': uploaded_file},
+            format='multipart',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('10 MB', response.data['file'][0])
+
+    def test_create_notice(self):
+        response = self.client.post(
+            reverse('gc-notice-list'),
+            {'title': 'Aviso', 'message': 'Encontro nesta semana'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+
+class GrowthGroupReportSummaryTests(BaseChurchTestCase):
+    def setUp(self):
+        super().setUp()
+        self.pastor = self._user(
+            'gc-summary@teste.com',
+            church=self.sede,
+            role=ChurchMembership.Role.PASTOR,
+        )
+        self.leader = Member.objects.create(church=self.sede, name='Líder GC')
+        self.group = GrowthGroup.objects.create(
+            church=self.sede,
+            name='GC Esperança',
+            leader=self.leader,
+            weekday=GrowthGroup.DEFAULT_WEEKDAY,
+            time='19:30:00',
+        )
+
+    def test_summary_averages_presence_per_realized_meeting(self):
+        realized_reports = [
+            GrowthGroupMeetingReport.objects.create(
+                group=self.group,
+                church=self.sede,
+                meeting_date=date(2020, 5, day),
+                visitors_count=visitors,
+            )
+            for day, visitors in ((5, 1), (12, 3))
+        ]
+        cancelled_report = GrowthGroupMeetingReport.objects.create(
+            group=self.group,
+            church=self.sede,
+            meeting_date=date(2020, 5, 19),
+            status=GrowthGroupMeetingReport.Status.CANCELADO,
+            visitors_count=99,
+        )
+        for report, count in zip(realized_reports, (2, 4)):
+            for index in range(count):
+                GrowthGroupMeetingAttendance.objects.create(
+                    report=report,
+                    person_name=f'Participante {report.pk}-{index}',
+                    present=True,
+                )
+        GrowthGroupMeetingAttendance.objects.create(
+            report=cancelled_report,
+            person_name='Presença cancelada',
+            present=True,
+        )
+
+        response = self._client(self.pastor).get(
+            reverse('gc-meeting-report-summary'),
+            {'month': '2020-05'},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = response.data['results'][0]
+        self.assertEqual(row['reports_count'], 3)
+        self.assertEqual(row['realized_count'], 2)
+        self.assertEqual(row['present_average'], 3.0)
+        self.assertEqual(row['visitor_average'], 2.0)
 
 
 class LoginFlowTests(BaseChurchTestCase):
