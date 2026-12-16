@@ -70,6 +70,11 @@ urlpatterns = [
         name='church-user-detail',
     ),
     path(
+        'churches/<int:church_pk>/users/<int:membership_pk>/permissions/',
+        viewsets.MembershipPermissionsView.as_view(),
+        name='church-user-permissions',
+    ),
+    path(
         'churches/<int:church_pk>/members/',
         viewsets.ChurchMembersViewSet.as_view(
             {'get': 'list', 'post': 'create'}

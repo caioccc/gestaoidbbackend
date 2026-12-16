@@ -298,6 +298,8 @@ class ChurchMembership(models.Model):
         LOUVOR = 'LOUVOR', 'Líder de Louvor & Música'
         MUSICO = 'MUSICO', 'Músico / Voluntário'
         PROFESSOR_EBD = 'PROFESSOR_EBD', 'Professor(a) de EBD'
+        PROFESSOR_CFO = 'PROFESSOR_CFO', 'Professor(a) do CFO'
+        LIDER_CFO = 'LIDER_CFO', 'Líder do CFO'
         ADMIN_TECNICO = 'ADMIN_TECNICO', 'Administrador(a) Técnico(a)'
         LIDER_GERAL_GC = 'LIDER_GERAL_GC', 'Líder Geral de GCs'
         LIDER_GC = 'LIDER_GC', 'Líder de GC Específico'
@@ -2905,6 +2907,48 @@ class MinutesStorage(FileSystemStorage):
 minutes_storage = MinutesStorage()
 
 
+
+
+class UserModulePermission(models.Model):
+    """Override de permissao por modulo/acao para um vinculo (usuario+igreja).
+
+    Ausencia = usa o padrao do perfil. Registro = override explicito.
+    """
+
+    membership = models.ForeignKey(
+        ChurchMembership,
+        on_delete=models.CASCADE,
+        related_name='permission_overrides',
+        verbose_name='Vinculo',
+    )
+    code = models.CharField('Codigo da permissao', max_length=80)
+    allowed = models.BooleanField('Permitido', default=True)
+    updated_by = models.ForeignKey(
+        'User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='permission_overrides_updated',
+        verbose_name='Atualizado por',
+    )
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Permissao de usuario'
+        verbose_name_plural = 'Permissoes de usuario'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['membership', 'code'],
+                name='unique_membership_permission_code',
+            )
+        ]
+        indexes = [
+            models.Index(fields=['membership', 'code']),
+        ]
+
+    def __str__(self):
+        state = 'allow' if self.allowed else 'deny'
+        return f'{self.membership_id}:{self.code}:{state}'
 class ChurchMinutes(models.Model):
     """Ata de reunião/assembleia da igreja, com link público por hash."""
 

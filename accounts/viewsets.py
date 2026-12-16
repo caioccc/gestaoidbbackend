@@ -840,13 +840,18 @@ class ChurchUsersView(APIView):
         member_before_id = linked_member.id if linked_member else None
         member_provided = 'member' in serializer.validated_data
         member_to_link = member if member_provided else linked_member
-        if (
-            role == ChurchMembership.Role.PROFESSOR_EBD
-            and member_to_link is None
-        ):
+        roles_requiring_member = {
+            ChurchMembership.Role.PROFESSOR_EBD,
+            ChurchMembership.Role.PROFESSOR_CFO,
+        }
+        if role in roles_requiring_member and member_to_link is None:
+            labels = {
+                ChurchMembership.Role.PROFESSOR_EBD: 'Professor(a) de EBD',
+                ChurchMembership.Role.PROFESSOR_CFO: 'Professor(a) do CFO',
+            }
             raise ValidationError({
                 'member': [
-                    'Associe um membro para atribuir o papel Professor(a) de EBD.',
+                    f'Associe um membro para atribuir o papel {labels.get(role, role)}.',
                 ],
             })
 
@@ -1075,6 +1080,58 @@ class ChurchUserDetailView(APIView):
             status_code=status.HTTP_204_NO_CONTENT,
         )
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class MembershipPermissionsView(APIView):
+    permission_classes = [IsChurchRole('PASTOR')]
+
+    def _target(self, request, church_pk, membership_pk):
+        church = get_object_or_404(Church, pk=church_pk)
+        if not can_manage_church(request.user, church):
+            raise PermissionDenied('Voce nao pode gerenciar usuarios desta igreja.')
+        if not services.can_manage_church_users(request.user, church):
+            raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+        membership = get_object_or_404(
+            ChurchMembership.objects.select_related('user', 'user__member_profile'),
+            pk=membership_pk, church=church,
+        )
+        if not services.can_manage_membership(request.user, membership):
+            raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+        return church, membership
+
+    def get(self, request, church_pk, membership_pk):
+        _church, membership = self._target(request, church_pk, membership_pk)
+        items = services.get_membership_permissions(membership, actor=request.user)
+        return Response({
+            'membership_id': membership.id,
+            'user_id': membership.user_id,
+            'user_name': membership.user.name,
+            'user_email': membership.user.email,
+            'role': membership.role,
+            'role_display': membership.get_role_display(),
+            'permissions': items,
+        })
+
+    @transaction.atomic
+    def patch(self, request, church_pk, membership_pk):
+        _church, membership = self._target(request, church_pk, membership_pk)
+        from .serializers import MembershipPermissionsUpdateSerializer
+        serializer = MembershipPermissionsUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        items = services.set_membership_permissions(
+            membership,
+            serializer.validated_data['overrides'],
+            actor=request.user,
+        )
+        return Response({
+            'membership_id': membership.id,
+            'user_id': membership.user_id,
+            'user_name': membership.user.name,
+            'user_email': membership.user.email,
+            'role': membership.role,
+            'role_display': membership.get_role_display(),
+            'permissions': items,
+        })
 
 
 def apply_member_filters(qs, params, request=None):

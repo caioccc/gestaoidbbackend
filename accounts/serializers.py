@@ -461,6 +461,7 @@ class UserSerializer(serializers.ModelSerializer):
     cfo_roles = serializers.SerializerMethodField()
     cfo_role_displays = serializers.SerializerMethodField()
     cfo_capabilities = serializers.SerializerMethodField()
+    effective_permissions = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -469,7 +470,7 @@ class UserSerializer(serializers.ModelSerializer):
             'role_display', 'can_manage_churches', 'can_approve_congregations',
             'can_manage_church_users', 'assignable_roles',
             'can_access_sede_congregations', 'cfo_roles', 'cfo_role_displays',
-            'cfo_capabilities',
+            'cfo_capabilities', 'effective_permissions',
         ]
 
     def get_role_display(self, instance):
@@ -522,6 +523,13 @@ class UserSerializer(serializers.ModelSerializer):
                 'student': cfo_permissions.is_cfo_student(instance, church),
             }
         except Exception:  # pragma: no cover
+            return {}
+
+    def get_effective_permissions(self, instance):
+        try:
+            from .services import effective_permissions_map
+            return effective_permissions_map(instance, instance.church)
+        except Exception:
             return {}
 
 
@@ -670,6 +678,33 @@ class AddChurchUserSerializer(serializers.Serializer):
         return attrs
 
 
+
+class MembershipPermissionItemSerializer(serializers.Serializer):
+    code = serializers.CharField()
+    module = serializers.CharField()
+    module_label = serializers.CharField()
+    action_label = serializers.CharField()
+    default_allowed = serializers.BooleanField()
+    override = serializers.BooleanField(allow_null=True)
+    effective = serializers.BooleanField()
+
+
+class MembershipPermissionsUpdateSerializer(serializers.Serializer):
+    overrides = serializers.ListField(child=serializers.DictField(), allow_empty=True)
+
+    def validate_overrides(self, value):
+        from .permission_catalog import ALL_CODES
+        valid = set(ALL_CODES)
+        cleaned = []
+        for item in value:
+            code = item.get('code')
+            if code not in valid:
+                raise serializers.ValidationError(f'Código de permissão inválido: {code}')
+            if 'allowed' not in item:
+                raise serializers.ValidationError(f'Campo allowed obrigatório para {code}.')
+            cleaned.append({'code': code, 'allowed': bool(item.get('allowed'))})
+        return cleaned
+
 class UpdateChurchUserSerializer(serializers.Serializer):
     """Atualiza o papel e/ou o membro associado à conta."""
     role = serializers.ChoiceField(
@@ -701,10 +736,18 @@ class UpdateChurchUserSerializer(serializers.Serializer):
             member = attrs['member']
         else:
             member = getattr(membership.user, 'member_profile', None)
-        if role == ChurchMembership.Role.PROFESSOR_EBD and member is None:
+        roles_requiring_member = {
+            ChurchMembership.Role.PROFESSOR_EBD,
+            ChurchMembership.Role.PROFESSOR_CFO,
+        }
+        if role in roles_requiring_member and member is None:
+            labels = {
+                ChurchMembership.Role.PROFESSOR_EBD: 'Professor(a) de EBD',
+                ChurchMembership.Role.PROFESSOR_CFO: 'Professor(a) do CFO',
+            }
             raise serializers.ValidationError({
                 'member': [
-                    'Associe um membro para atribuir o papel Professor(a) de EBD.',
+                    f'Associe um membro para atribuir o papel {labels.get(role, role)}.',
                 ],
             })
         if not attrs:

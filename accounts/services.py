@@ -3107,3 +3107,119 @@ def can_manage_user_account(actor, church, target_user) -> bool:
         church=church,
         role__in=PROTECTED_MEMBERSHIP_ROLES,
     ).exists()
+
+
+# ---------------------------------------------------------------------------
+# Permissões por módulo/ação (overrides por vínculo)
+# ---------------------------------------------------------------------------
+
+def get_membership_permissions(membership, *, actor=None):
+    """Retorna catálogo com default/override/efetivo para o vínculo."""
+    from .models import UserModulePermission
+    from .permission_catalog import catalog, default_for_role
+    from .permissions import is_admin
+
+    role = membership.role
+    # Admin geral não tem membership; aqui tratamos por papel do vínculo.
+    overrides = {
+        row.code: row.allowed
+        for row in UserModulePermission.objects.filter(membership=membership).only('code', 'allowed')
+    }
+    items = []
+    for item in catalog():
+        code = item['code']
+        default_allowed = default_for_role(code, role, is_admin=False)
+        override = overrides.get(code)
+        effective = default_allowed if override is None else bool(override)
+        items.append({
+            **item,
+            'default_allowed': default_allowed,
+            'override': override,
+            'effective': effective,
+        })
+    return items
+
+
+def effective_permissions_map(user, church):
+    """Mapa {code: bool} efetivo para o usuário na igreja ativa."""
+    from .models import ChurchMembership, UserModulePermission
+    from .permission_catalog import ALL_CODES, default_for_role
+    from .permissions import is_admin
+
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return {code: False for code in ALL_CODES}
+    if is_admin(user):
+        return {code: True for code in ALL_CODES}
+    if church is None:
+        return {code: False for code in ALL_CODES}
+    role = user.get_role_for(church)
+    # se não há vínculo local, sem permissões
+    if role is None:
+        return {code: False for code in ALL_CODES}
+    membership = ChurchMembership.objects.filter(user=user, church=church).first()
+    overrides = {}
+    if membership is not None:
+        overrides = {
+            row.code: row.allowed
+            for row in UserModulePermission.objects.filter(membership=membership).only('code', 'allowed')
+        }
+    result = {}
+    for code in ALL_CODES:
+        default_allowed = default_for_role(code, role, is_admin=False)
+        override = overrides.get(code)
+        result[code] = default_allowed if override is None else bool(override)
+    return result
+
+
+def set_membership_permissions(membership, overrides, *, actor=None):
+    """Aplica overrides. overrides é lista de {code, allowed}.
+
+    Apenas códigos do catálogo são aceitos. Enviar allowed == default remove override.
+    """
+    from .models import UserModulePermission
+    from .permission_catalog import ALL_CODES, default_for_role
+
+    valid_codes = set(ALL_CODES)
+    role = membership.role
+    seen = set()
+    for item in overrides:
+        code = item.get('code')
+        if code not in valid_codes or code in seen:
+            continue
+        seen.add(code)
+        allowed = bool(item.get('allowed'))
+        default_allowed = default_for_role(code, role, is_admin=False)
+        if allowed == default_allowed:
+            UserModulePermission.objects.filter(membership=membership, code=code).delete()
+        else:
+            UserModulePermission.objects.update_or_create(
+                membership=membership,
+                code=code,
+                defaults={'allowed': allowed, 'updated_by': actor},
+            )
+    return get_membership_permissions(membership, actor=actor)
+
+
+def user_has_capability(user, church, code: str) -> bool:
+    """Checagem pontual (usa mapa efetivo)."""
+    from .permission_catalog import default_for_role
+    from .permissions import is_admin
+
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return False
+    if is_admin(user):
+        return True
+    if church is None:
+        return False
+    role = user.get_role_for(church)
+    if role is None:
+        return False
+    from .models import ChurchMembership, UserModulePermission
+    membership = ChurchMembership.objects.filter(user=user, church=church).first()
+    default_allowed = default_for_role(code, role, is_admin=False)
+    if membership is None:
+        return default_allowed
+    override = UserModulePermission.objects.filter(membership=membership, code=code).values_list('allowed', flat=True).first()
+    if override is None:
+        return default_allowed
+    return bool(override)

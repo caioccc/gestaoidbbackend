@@ -62,8 +62,15 @@ def get_cfo_roles(user, church=None):
     roles = set(
         get_cfo_memberships(user, church).values_list('role', flat=True)
     )
-    profile = resolve_own_member(user)
     church = church or get_active_church(user)
+    if church is not None:
+        church_role = user.get_role_for(church)
+        # Perfil de igreja concede acesso ao módulo CFO (overlay acadêmico).
+        if church_role == ChurchMembership.Role.LIDER_CFO:
+            roles.add(CFOMembership.Role.LIDER_CFO)
+        elif church_role == ChurchMembership.Role.PROFESSOR_CFO:
+            roles.add(CFOMembership.Role.PROFESSOR_CFO)
+    profile = resolve_own_member(user)
     if (
         profile is not None
         and church is not None
