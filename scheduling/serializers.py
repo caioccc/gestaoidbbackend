@@ -8,8 +8,24 @@ nem motivo de ausência.
 """
 from rest_framework import serializers
 
+from accounts.models import Member
+
 from scheduling.exceptions import ActiveChurchRequired
-from scheduling.models import Activity, ActivityDepartment, Department
+from scheduling.models import (
+    Activity,
+    ActivityDepartment,
+    ActivityPosition,
+    ActivityServiceRole,
+    Collaborator,
+    CollaboratorFunction,
+    Department,
+    DepartmentFunction,
+    Participation,
+    Scale,
+    ScaleSection,
+    Team,
+    TeamRole,
+)
 
 
 def get_active_church(request):
@@ -87,6 +103,16 @@ class OverviewPositionSerializer(serializers.Serializer):
     people = OverviewPositionPersonSerializer(many=True)
 
 
+class OverviewGroupAssignmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    team = serializers.IntegerField(allow_null=True)
+    team_name = serializers.CharField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    state = serializers.CharField()
+    state_label = serializers.CharField()
+
+
 class DepartmentCoverageSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
@@ -95,10 +121,14 @@ class DepartmentCoverageSerializer(serializers.Serializer):
     confirmed = serializers.IntegerField(min_value=0)
     pending_confirmation = serializers.IntegerField(min_value=0, required=False)
     status = serializers.CharField()
+    status_label = serializers.CharField(required=False, allow_blank=True)
     attention_details = serializers.ListField(
         child=serializers.CharField(), required=False,
     )
     positions = OverviewPositionSerializer(many=True, required=False)
+    group_assignments = OverviewGroupAssignmentSerializer(
+        many=True, required=False,
+    )
 
 
 class OverviewServiceRoleSerializer(serializers.Serializer):
@@ -164,6 +194,7 @@ class ParticipationPersonSerializer(serializers.Serializer):
     status = serializers.CharField()
     status_label = serializers.CharField()
     source = serializers.CharField()
+    can_update_status = serializers.BooleanField(required=False)
 
 
 class ActivityPositionDetailSerializer(serializers.Serializer):
@@ -176,6 +207,18 @@ class ActivityPositionDetailSerializer(serializers.Serializer):
     state = serializers.CharField()
     state_label = serializers.CharField()
     people = ParticipationPersonSerializer(many=True)
+
+
+class ActivityGroupAssignmentDetailSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    team = serializers.IntegerField(allow_null=True)
+    team_name = serializers.CharField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    state = serializers.CharField()
+    state_label = serializers.CharField()
+    source = serializers.CharField()
+    can_update_status = serializers.BooleanField(required=False)
 
 
 class ActivityDepartmentDetailSerializer(serializers.Serializer):
@@ -192,6 +235,9 @@ class ActivityDepartmentDetailSerializer(serializers.Serializer):
         child=serializers.CharField(), required=False,
     )
     positions = ActivityPositionDetailSerializer(many=True)
+    group_assignments = ActivityGroupAssignmentDetailSerializer(
+        many=True, required=False, default=list,
+    )
 
 
 class ActivityServiceRoleSerializer(serializers.Serializer):
@@ -201,6 +247,17 @@ class ActivityServiceRoleSerializer(serializers.Serializer):
     target_type = serializers.CharField(allow_blank=True)
     department_name = serializers.CharField(allow_blank=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
+    member_id = serializers.IntegerField(allow_null=True, required=False)
+    team_id = serializers.IntegerField(allow_null=True, required=False)
+    team_name = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
+    department_id = serializers.IntegerField(allow_null=True, required=False)
+    assigned_member_id = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
+    manual_name = serializers.CharField(allow_blank=True, required=False)
+    notes = serializers.CharField(allow_blank=True, required=False)
 
 
 class ActivityScaleInfoSerializer(serializers.Serializer):
@@ -232,6 +289,10 @@ class ActivityDetailSerializer(serializers.Serializer):
     scale = ActivityScaleInfoSerializer(allow_null=True)
     attention = serializers.ListField(child=serializers.CharField())
     updated_at = serializers.CharField(allow_null=True)
+    can_manage = serializers.BooleanField(required=False)
+    can_manage_scale = serializers.BooleanField(required=False)
+    can_manage_all_scale = serializers.BooleanField(required=False)
+    can_manage_service_roles = serializers.BooleanField(required=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -254,10 +315,22 @@ class ExportPositionSerializer(serializers.Serializer):
     people = ExportPositionPersonSerializer(many=True)
 
 
+class ExportGroupAssignmentSerializer(serializers.Serializer):
+    team = serializers.CharField(allow_blank=True)
+    team_name = serializers.CharField()
+    status = serializers.CharField()
+    state = serializers.CharField()
+    state_label = serializers.CharField()
+    line = serializers.CharField()
+
+
 class ExportDepartmentSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
     positions = ExportPositionSerializer(many=True)
+    group_assignments = ExportGroupAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
 
 
 class ExportServiceRoleSerializer(serializers.Serializer):
@@ -311,6 +384,33 @@ class ExportPreviewSerializer(serializers.Serializer):
 # --------------------------------------------------------------------------- #
 # Escrita de atividade avulsa
 # --------------------------------------------------------------------------- #
+class ScaleServiceRoleWriteSerializer(serializers.Serializer):
+    id = serializers.IntegerField(required=False)
+    name = serializers.CharField(max_length=100)
+    sort_order = serializers.IntegerField(required=False, default=0)
+    member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(), required=False, allow_null=True,
+    )
+    team = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.all(), required=False, allow_null=True,
+    )
+    team_name = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+    department = serializers.PrimaryKeyRelatedField(
+        queryset=Department.objects.all(), required=False, allow_null=True,
+    )
+    assigned_member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(), required=False, allow_null=True,
+    )
+    manual_name = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+    notes = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+
+
 class ActivityWriteSerializer(serializers.ModelSerializer):
     """Cria/edita atividades. A igreja e a origem são definidas pelo servidor."""
 
@@ -321,12 +421,16 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
         required=False,
         write_only=True,
     )
+    service_roles = ScaleServiceRoleWriteSerializer(
+        many=True, required=False, write_only=True,
+    )
 
     class Meta:
         model = Activity
         fields = [
             'id', 'date', 'start_time', 'end_time', 'title', 'category',
             'location', 'description', 'requires_scale', 'departments',
+            'service_roles',
         ]
         read_only_fields = ['id']
 
@@ -349,7 +453,9 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
             instance is not None
             and instance.source == Activity.Source.CALENDAR
         ):
-            allowed = {'requires_scale', 'location', 'description'}
+            allowed = {
+                'requires_scale', 'location', 'description', 'service_roles',
+            }
             requested = set(getattr(self, 'initial_data', {}).keys())
             blocked = requested - allowed
             if blocked:
@@ -376,14 +482,735 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
             })
         if request is None:
             return attrs
-        get_active_church(request)
+        church = get_active_church(request)
+        if 'service_roles' in attrs:
+            attrs['service_roles'] = self._validate_service_roles(
+                church, attrs.get('service_roles') or [],
+            )
         return attrs
+
+    @staticmethod
+    def _validate_service_roles(church, service_roles):
+        seen_names = set()
+        validated = []
+        for role in service_roles:
+            name = (role.get('name') or '').strip()
+            if not name:
+                raise serializers.ValidationError({
+                    'service_roles': 'Informe o nome da função de culto.',
+                })
+            if name in seen_names:
+                raise serializers.ValidationError({
+                    'service_roles': (
+                        f'A função de culto "{name}" aparece mais de uma vez.'
+                    ),
+                })
+            seen_names.add(name)
+            team = role.get('team')
+            team_name = (role.get('team_name') or '').strip()
+            if team is not None:
+                team_name = ''
+            targets = [
+                target for target in (
+                    role.get('member'),
+                    team,
+                    team_name,
+                    role.get('department'),
+                    role.get('manual_name'),
+                ) if target
+            ]
+            if len(targets) != 1:
+                raise serializers.ValidationError({
+                    'service_roles': (
+                        'Cada função de culto deve ter uma pessoa, equipe, '
+                        'departamento ou nome manual — nunca mais de um.'
+                    ),
+                })
+            member = role.get('member')
+            if member is not None and member.church_id != church.id:
+                raise serializers.ValidationError({
+                    'service_roles': 'A pessoa não pertence à igreja ativa.',
+                })
+            if team is not None and team.department.church_id != church.id:
+                raise serializers.ValidationError({
+                    'service_roles': 'A equipe não pertence à igreja ativa.',
+                })
+            department = role.get('department')
+            if (
+                department is not None
+                and department.church_id != church.id
+            ):
+                raise serializers.ValidationError({
+                    'service_roles': (
+                        'O departamento não pertence à igreja ativa.'
+                    ),
+                })
+            assigned_member = role.get('assigned_member')
+            if assigned_member is not None:
+                if department is None:
+                    raise serializers.ValidationError({
+                        'service_roles': (
+                            'A pessoa à frente só pode ser indicada quando '
+                            'a função é exercida por um departamento.'
+                        ),
+                    })
+                if assigned_member.church_id != church.id:
+                    raise serializers.ValidationError({
+                        'service_roles': (
+                            'A pessoa à frente não pertence à igreja ativa.'
+                        ),
+                    })
+            item = dict(role)
+            item['name'] = name
+            item['team_name'] = team_name
+            item['manual_name'] = (role.get('manual_name') or '').strip()
+            item['notes'] = role.get('notes', '')
+            validated.append(item)
+        return validated
+
+    @staticmethod
+    def _sync_service_roles(activity, service_roles):
+        activity.service_roles.all().delete()
+        for order, role in enumerate(service_roles):
+            ActivityServiceRole.objects.create(
+                activity=activity,
+                name=role['name'],
+                sort_order=role.get('sort_order', order),
+                member=role.get('member'),
+                team=role.get('team'),
+                team_name=role.get('team_name', ''),
+                department=role.get('department'),
+                assigned_member=role.get('assigned_member'),
+                manual_name=role.get('manual_name', ''),
+                notes=role.get('notes', ''),
+            )
 
     def create(self, validated_data):
         departments = validated_data.pop('departments', [])
+        service_roles = validated_data.pop('service_roles', None)
         activity = super().create(validated_data)
         for department in departments:
             ActivityDepartment.objects.get_or_create(
                 activity=activity, department=department,
             )
+        if service_roles is not None:
+            self._sync_service_roles(activity, service_roles)
         return activity
+
+    def update(self, instance, validated_data):
+        service_roles = validated_data.pop('service_roles', None)
+        activity = super().update(instance, validated_data)
+        if service_roles is not None:
+            self._sync_service_roles(activity, service_roles)
+        return activity
+
+
+# --------------------------------------------------------------------------- #
+# Departamentos, equipes, funções e colaboradores (US2)
+# --------------------------------------------------------------------------- #
+class DepartmentTeamSerializer(serializers.ModelSerializer):
+    leaders = serializers.SerializerMethodField()
+    can_manage = serializers.SerializerMethodField()
+    leader_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, write_only=True,
+    )
+
+    class Meta:
+        model = Team
+        fields = [
+            'id', 'department', 'name', 'is_active', 'sort_order',
+            'leaders', 'can_manage', 'leader_ids',
+        ]
+        validators = []
+
+    def get_leaders(self, obj):
+        return [
+            {
+                'id': role.user_id,
+                'name': role.user.name or 'Usuário sem nome',
+            }
+            for role in obj.roles.all()
+            if role.is_active and role.user_id
+        ]
+
+    def get_can_manage(self, obj):
+        from scheduling.permissions import can_manage_team
+        request = self.context.get('request')
+        if request is None:
+            return False
+        return can_manage_team(request.user, obj)
+
+    def validate(self, attrs):
+        # leader_ids é tratado pela view para permitir a checagem de escopo.
+        attrs.pop('leader_ids', None)
+        instance = self.instance
+        department = attrs.get(
+            'department', getattr(instance, 'department', None),
+        )
+        name = attrs.get('name', getattr(instance, 'name', ''))
+        duplicate = Team.objects.filter(
+            department=department, name=name,
+        )
+        if instance is not None:
+            duplicate = duplicate.exclude(pk=instance.pk)
+        duplicate = duplicate.first()
+        if duplicate is not None:
+            if duplicate.is_active:
+                raise serializers.ValidationError({
+                    'name': 'Já existe uma equipe com este nome.',
+                })
+            if instance is not None:
+                raise serializers.ValidationError({
+                    'name': (
+                        'Já existe uma equipe inativa com este nome. '
+                        'Reative-a em vez de renomear.'
+                    ),
+                })
+        return attrs
+
+
+class DepartmentFunctionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DepartmentFunction
+        fields = [
+            'id', 'department', 'team', 'name',
+            'is_active', 'sort_order',
+        ]
+        validators = []
+
+    def validate(self, attrs):
+        instance = self.instance
+        department = attrs.get(
+            'department', getattr(instance, 'department', None),
+        )
+        team = attrs.get('team', getattr(instance, 'team', None))
+        if team is not None and team.department_id != department.id:
+            raise serializers.ValidationError({
+                'team': 'A equipe deve ser do mesmo departamento.',
+            })
+        name = attrs.get('name', getattr(instance, 'name', ''))
+        duplicate = DepartmentFunction.objects.filter(
+            department=department, name=name,
+        )
+        if team is None:
+            duplicate = duplicate.filter(team__isnull=True)
+        else:
+            duplicate = duplicate.filter(team=team)
+        if instance is not None:
+            duplicate = duplicate.exclude(pk=instance.pk)
+        duplicate = duplicate.first()
+        if duplicate is not None:
+            if duplicate.is_active:
+                raise serializers.ValidationError({
+                    'name': 'Já existe uma função com este nome.',
+                })
+            if instance is not None:
+                raise serializers.ValidationError({
+                    'name': (
+                        'Já existe uma função inativa com este nome. '
+                        'Reative-a em vez de renomear.'
+                    ),
+                })
+        return attrs
+
+
+class CollaboratorFunctionReadSerializer(serializers.ModelSerializer):
+    function_name = serializers.CharField(
+        source='function.name', read_only=True,
+    )
+
+    class Meta:
+        model = CollaboratorFunction
+        fields = [
+            'id', 'function', 'function_name', 'is_primary', 'is_active',
+            'notes',
+        ]
+
+
+class CollaboratorFunctionWriteSerializer(serializers.Serializer):
+    function = serializers.PrimaryKeyRelatedField(
+        queryset=DepartmentFunction.objects.all(),
+    )
+    is_primary = serializers.BooleanField(required=False, default=False)
+    notes = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+
+
+class CollaboratorSerializer(serializers.ModelSerializer):
+    name = serializers.SerializerMethodField()
+    has_account = serializers.SerializerMethodField()
+    photo_url = serializers.SerializerMethodField()
+    manual_phone = serializers.SerializerMethodField()
+    team_name = serializers.SerializerMethodField()
+    functions = CollaboratorFunctionReadSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Collaborator
+        fields = [
+            'id', 'department', 'team', 'team_name', 'member', 'name',
+            'manual_name', 'manual_phone', 'source', 'has_account',
+            'is_active', 'photo_url', 'functions', 'joined_at', 'left_at',
+        ]
+
+    def get_team_name(self, obj):
+        return obj.team.name if obj.team_id else None
+
+    def get_name(self, obj):
+        return obj.member.name if obj.member_id else obj.manual_name
+
+    def get_has_account(self, obj):
+        return bool(obj.member_id and obj.member.user_id)
+
+    def get_photo_url(self, obj):
+        if not obj.member_id or not obj.member.photo:
+            return None
+        try:
+            return obj.member.photo.url
+        except Exception:  # noqa: BLE001 - storage indisponível
+            return None
+
+    def get_manual_phone(self, obj):
+        """Telefone manual só para quem pode gerir o departamento."""
+        from scheduling.permissions import can_manage_schedule
+        request = self.context.get('request')
+        if request is None or not can_manage_schedule(
+            request.user, obj.department,
+        ):
+            return ''
+        return obj.manual_phone
+
+
+class CollaboratorWriteSerializer(serializers.Serializer):
+    member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    manual_name = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+    manual_phone = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+    team = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    is_active = serializers.BooleanField(required=False, default=True)
+    functions = CollaboratorFunctionWriteSerializer(
+        many=True, required=False, default=list,
+    )
+
+    def validate(self, attrs):
+        member = attrs.get('member')
+        manual_name = (attrs.get('manual_name') or '').strip()
+        manual_phone = (attrs.get('manual_phone') or '').strip()
+        if bool(member) == bool(manual_name):
+            raise serializers.ValidationError({
+                'member': (
+                    'Informe um membro do diretório ou um nome manual, '
+                    'não ambos.'
+                ),
+            })
+        if member is not None:
+            request = self.context.get('request')
+            church = get_active_church(request)
+            if member.church_id != church.id:
+                raise serializers.ValidationError({
+                    'member': 'O membro não pertence à igreja ativa.',
+                })
+            if (
+                member.status != Member.Status.ACTIVE
+                or member.lifecycle_stage == Member.LifecycleStage.VISITOR
+            ):
+                raise serializers.ValidationError({
+                    'member': 'Só membros ativos podem ser vinculados.',
+                })
+            if manual_phone:
+                raise serializers.ValidationError({
+                    'manual_phone': (
+                        'O telefone manual só vale para cadastro manual.'
+                    ),
+                })
+        department = self.context.get('department')
+        team = attrs.get('team')
+        if team is not None and department is not None:
+            if team.department_id != department.id:
+                raise serializers.ValidationError({
+                    'team': 'O grupo deve ser do mesmo departamento.',
+                })
+        function_ids = [
+            item['function'].id for item in attrs.get('functions') or []
+        ]
+        if len(set(function_ids)) != len(function_ids):
+            raise serializers.ValidationError({
+                'functions': 'Uma função não pode aparecer duas vezes.',
+            })
+        if department is not None:
+            for function_id in function_ids:
+                if not department.functions.filter(pk=function_id).exists():
+                    raise serializers.ValidationError({
+                        'functions': (
+                            'A função não pertence a este departamento.'
+                        ),
+                    })
+        return attrs
+
+
+class CollaboratorUpdateSerializer(serializers.Serializer):
+    manual_name = serializers.CharField(
+        required=False, allow_blank=True,
+    )
+    manual_phone = serializers.CharField(
+        required=False, allow_blank=True,
+    )
+    team = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+    is_active = serializers.BooleanField(required=False)
+    functions = CollaboratorFunctionWriteSerializer(
+        many=True, required=False,
+    )
+
+    def validate_team(self, team):
+        department = self.context.get('department')
+        if team is not None and department is not None:
+            if team.department_id != department.id:
+                raise serializers.ValidationError(
+                    'O grupo deve ser do mesmo departamento.',
+                )
+        return team
+
+    def validate_functions(self, functions):
+        department = self.context.get('department')
+        function_ids = [item['function'].id for item in functions]
+        if len(set(function_ids)) != len(function_ids):
+            raise serializers.ValidationError(
+                'Uma função não pode aparecer duas vezes.',
+            )
+        if department is not None:
+            for function_id in function_ids:
+                if not department.functions.filter(pk=function_id).exists():
+                    raise serializers.ValidationError(
+                        'A função não pertence a este departamento.',
+                    )
+        return functions
+
+
+class DepartmentSummarySerializer(serializers.ModelSerializer):
+    active = serializers.BooleanField(source='is_active', read_only=True)
+    teams_count = serializers.SerializerMethodField()
+    collaborators_count = serializers.SerializerMethodField()
+    can_manage = serializers.SerializerMethodField()
+    leaders = serializers.SerializerMethodField()
+    managed_team_ids = serializers.SerializerMethodField()
+    ministry_areas = serializers.PrimaryKeyRelatedField(
+        many=True, read_only=True,
+    )
+
+    class Meta:
+        model = Department
+        fields = [
+            'id', 'name', 'color', 'active', 'planning_period',
+            'confirmation_required', 'substitution_approval_required',
+            'sector', 'ministry_areas', 'teams_count',
+            'collaborators_count', 'can_manage', 'leaders',
+            'managed_team_ids',
+        ]
+
+    def get_leaders(self, obj):
+        return [
+            {'id': role.user_id, 'name': role.user.name}
+            for role in obj.roles.all()
+            if role.is_active
+            and role.role == 'LEADER'
+            and role.user_id
+            and role.user.name
+        ]
+
+    def get_teams_count(self, obj):
+        return obj.teams.filter(is_active=True).count()
+
+    def get_collaborators_count(self, obj):
+        return obj.collaborators.filter(is_active=True).count()
+
+    def get_can_manage(self, obj):
+        from scheduling.permissions import can_manage_schedule
+        request = self.context.get('request')
+        if request is None:
+            return False
+        return can_manage_schedule(request.user, obj)
+
+    def get_managed_team_ids(self, obj):
+        from scheduling.permissions import get_managed_teams
+        request = self.context.get('request')
+        if request is None:
+            return []
+        return sorted(
+            get_managed_teams(
+                request.user, obj.church,
+            ).filter(department=obj).values_list('id', flat=True),
+        )
+
+
+class DepartmentDetailSerializer(DepartmentSummarySerializer):
+    teams = DepartmentTeamSerializer(many=True, read_only=True)
+    functions = DepartmentFunctionSerializer(many=True, read_only=True)
+    collaborators = CollaboratorSerializer(many=True, read_only=True)
+
+    class Meta(DepartmentSummarySerializer.Meta):
+        fields = [
+            *DepartmentSummarySerializer.Meta.fields,
+            'teams', 'functions', 'collaborators',
+        ]
+
+
+class DepartmentWriteSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Department
+        fields = [
+            'name', 'color', 'sector', 'planning_period',
+            'confirmation_required', 'substitution_approval_required',
+            'ministry_areas',
+        ]
+
+    def validate_sector(self, sector):
+        if sector is None:
+            return sector
+        request = self.context.get('request')
+        church = get_active_church(request)
+        if sector.church_id != church.id:
+            raise serializers.ValidationError(
+                'O setor não pertence à igreja ativa.',
+            )
+        return sector
+
+    def validate_ministry_areas(self, areas):
+        request = self.context.get('request')
+        church = get_active_church(request)
+        for area in areas:
+            if area.church_id != church.id:
+                raise serializers.ValidationError(
+                    'A área de atuação não pertence à igreja ativa.',
+                )
+        return areas
+
+
+# --------------------------------------------------------------------------- #
+# Importação assistida e candidatos (US2)
+# --------------------------------------------------------------------------- #
+class ImportPreviewRequestSerializer(serializers.Serializer):
+    ministry_areas = serializers.ListField(
+        child=serializers.IntegerField(), required=False, default=list,
+    )
+    include_inactive = serializers.BooleanField(
+        required=False, default=False,
+    )
+
+
+class ImportCommitRequestSerializer(serializers.Serializer):
+    member_ids = serializers.ListField(
+        child=serializers.IntegerField(), allow_empty=False,
+    )
+    functions_by_member = serializers.DictField(
+        required=False, default=dict,
+    )
+    team = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.all(), required=False, allow_null=True,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Escala (US2)
+# --------------------------------------------------------------------------- #
+class ScalePositionWriteSerializer(serializers.Serializer):
+    id = serializers.IntegerField(required=False)
+    function = serializers.PrimaryKeyRelatedField(
+        queryset=DepartmentFunction.objects.all(),
+    )
+    team = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.all(), required=False, allow_null=True,
+    )
+    required_count = serializers.IntegerField(min_value=1)
+    sort_order = serializers.IntegerField(required=False, default=0)
+    notes = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+    collaborators = serializers.PrimaryKeyRelatedField(
+        queryset=Collaborator.objects.all(),
+        many=True,
+        required=False,
+        default=list,
+    )
+
+
+class ScaleGroupAssignmentWriteSerializer(serializers.Serializer):
+    team = serializers.PrimaryKeyRelatedField(
+        queryset=Team.objects.all(),
+    )
+
+
+class ScaleDepartmentWriteSerializer(serializers.Serializer):
+    department = serializers.PrimaryKeyRelatedField(
+        queryset=Department.objects.all(),
+    )
+    notes = serializers.CharField(
+        required=False, allow_blank=True, default='',
+    )
+    positions = ScalePositionWriteSerializer(
+        many=True, required=False, default=list,
+    )
+    group_assignments = ScaleGroupAssignmentWriteSerializer(
+        many=True, required=False, default=list,
+    )
+
+
+class ScaleWriteSerializer(serializers.Serializer):
+    departments = ScaleDepartmentWriteSerializer(
+        many=True, allow_empty=False,
+    )
+    service_roles = ScaleServiceRoleWriteSerializer(
+        many=True, required=False,
+    )
+    notes = serializers.CharField(
+        required=False, allow_blank=True,
+    )
+    partial = serializers.BooleanField(required=False, default=False)
+
+
+class ScaleParticipationSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    collaborator = serializers.IntegerField()
+    collaborator_name = serializers.CharField()
+    collaborator_photo = serializers.CharField(
+        required=False, allow_null=True,
+    )
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    source = serializers.CharField()
+
+
+class ScalePositionSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    function = serializers.IntegerField()
+    function_name = serializers.CharField()
+    team = serializers.IntegerField(allow_null=True)
+    team_name = serializers.CharField(allow_blank=True)
+    required_count = serializers.IntegerField(min_value=0)
+    sort_order = serializers.IntegerField()
+    notes = serializers.CharField(allow_blank=True)
+    participations = ScaleParticipationSerializer(many=True)
+
+
+class ScaleGroupAssignmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    team = serializers.IntegerField(allow_null=True)
+    team_name = serializers.CharField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    source = serializers.CharField()
+
+
+class ScaleSectionSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    department = serializers.IntegerField()
+    department_name = serializers.CharField()
+    notes = serializers.CharField(allow_blank=True)
+    positions = ScalePositionSerializer(many=True)
+    group_assignments = ScaleGroupAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
+
+
+class ScaleServiceRoleSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    name = serializers.CharField()
+    sort_order = serializers.IntegerField()
+    member = serializers.IntegerField(allow_null=True)
+    member_name = serializers.CharField(allow_blank=True)
+    team = serializers.IntegerField(allow_null=True)
+    team_name = serializers.CharField(allow_blank=True)
+    department = serializers.IntegerField(allow_null=True)
+    department_name = serializers.CharField(allow_blank=True)
+    assigned_member = serializers.IntegerField(allow_null=True)
+    assigned_member_name = serializers.CharField(allow_blank=True)
+    manual_name = serializers.CharField(allow_blank=True)
+    notes = serializers.CharField(allow_blank=True)
+
+
+class ScaleSerializer(serializers.Serializer):
+    id = serializers.IntegerField(allow_null=True)
+    activity = serializers.IntegerField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    version = serializers.IntegerField(min_value=0)
+    published_at = serializers.CharField(allow_null=True)
+    updated_at = serializers.CharField(allow_null=True)
+    exists = serializers.BooleanField()
+    notes = serializers.CharField(allow_blank=True)
+    sections = ScaleSectionSerializer(many=True)
+    service_roles = ScaleServiceRoleSerializer(many=True)
+    can_manage = serializers.BooleanField()
+    warnings = serializers.ListField(
+        child=serializers.CharField(), required=False,
+    )
+    official_url = serializers.CharField(
+        required=False, allow_blank=True,
+    )
+
+
+
+# --------------------------------------------------------------------------- #
+# Participação (confirmação pela liderança / minha escala)
+# --------------------------------------------------------------------------- #
+class ParticipationStatusSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    source = serializers.CharField()
+    confirmed_at = serializers.CharField(allow_null=True)
+    confirmed_by_name = serializers.CharField(allow_blank=True)
+
+
+class MyScheduleItemSerializer(serializers.Serializer):
+    participation = serializers.IntegerField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    source = serializers.CharField()
+    confirmed_at = serializers.CharField(allow_null=True)
+    activity = serializers.IntegerField()
+    activity_title = serializers.CharField()
+    date = serializers.CharField()
+    start_time = serializers.CharField(allow_null=True)
+    end_time = serializers.CharField(allow_null=True)
+    location = serializers.CharField(allow_blank=True)
+    department_name = serializers.CharField()
+    function_name = serializers.CharField()
+    team_name = serializers.CharField(allow_blank=True)
+    can_respond = serializers.BooleanField(required=False)
+
+
+class GroupAssignmentStatusSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    source = serializers.CharField()
+    confirmed_at = serializers.CharField(allow_null=True)
+    confirmed_by_name = serializers.CharField(allow_blank=True)
+
+
+class AbsenceNoticeResponseSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    created_at = serializers.CharField()
+    participation = ParticipationStatusSerializer(
+        required=False, allow_null=True,
+    )
+    group_assignment = GroupAssignmentStatusSerializer(
+        required=False, allow_null=True,
+    )

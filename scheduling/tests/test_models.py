@@ -200,10 +200,10 @@ class TeamAndFunctionModelTests(TestCase):
             make_team(self.other_department, name='Câmera').name, 'Câmera',
         )
 
-    def test_function_unique_and_competency_default(self):
+    def test_function_unique(self):
         function = make_function(self.department, name='Fotografia')
 
-        self.assertTrue(function.requires_competency)
+        self.assertFalse(hasattr(function, 'requires_competency'))
         self.assertIsNone(function.team)
 
         with self.assertRaises(IntegrityError):

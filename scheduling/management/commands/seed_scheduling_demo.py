@@ -16,7 +16,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 
-from accounts.models import Church, Member
+from accounts.models import Church, ChurchMembership, Member, User
 from finance.models import CalendarEvent
 from scheduling.models import (
     Activity,
@@ -32,6 +32,7 @@ from scheduling.models import (
     SchedulingSettings,
     Sector,
     Team,
+    TeamRole,
 )
 
 DEMO_CHURCH_NAME = 'Igreja Demonstração Fictícia'
@@ -163,7 +164,7 @@ class Command(BaseCommand):
     def _seed_service_roles(self, activities, department, members):
         """Demonstra os três modos de alvo de uma função de culto.
 
-        - Culto da Manhã: dirigente por departamento (Missões) com pessoa
+        - Culto da Manhã: dirigente por departamento (Mídia) com pessoa
           assignada para estar à frente;
         - Culto da Noite: dirigente por departamento (Mocidade) sem pessoa;
         - Conferência: dirigente por pessoa, sem departamento.
@@ -197,9 +198,9 @@ class Command(BaseCommand):
         morning = activities[0]
         upsert(
             morning,
-            'Dirigente do culto',
+            'Dirigente',
             {
-                'department': missions,
+                'department': department,
                 'assigned_member': members[0],
             },
         )
@@ -222,13 +223,13 @@ class Command(BaseCommand):
         if len(activities) > 1:
             upsert(
                 activities[1],
-                'Dirigente do culto',
+                'Dirigente',
                 {'department': mocidade},
             )
         if len(activities) > 2:
             upsert(
                 activities[2],
-                'Dirigente do culto',
+                'Dirigente',
                 {'member': members[1]},
             )
 
@@ -383,11 +384,23 @@ class Command(BaseCommand):
                 name=name,
                 defaults={'color': color},
             )
-            function, _ = DepartmentFunction.objects.get_or_create(
-                department=department,
-                name=function_name,
-                defaults={'requires_competency': False, 'sort_order': 1},
-            )
+            function = DepartmentFunction.objects.filter(
+                department=department, name=function_name,
+            ).order_by('id').first()
+            if function is None:
+                function = DepartmentFunction.objects.create(
+                    department=department,
+                    name=function_name,
+                            sort_order=1,
+                )
+            if name == 'Louvor':
+                self._seed_worship_groups(
+                    department, function, members,
+                )
+                self._seed_worship_group_positions(
+                    activity, scale, department, members,
+                )
+                continue
             section, _ = ScaleSection.objects.get_or_create(
                 scale=scale, department=department,
             )
@@ -420,6 +433,157 @@ class Command(BaseCommand):
                         ),
                     },
                 )
+
+    def _seed_worship_group_positions(
+        self, activity, scale, department, members,
+    ):
+        """Vaga por grupo do Louvor com pessoa do próprio grupo.
+
+        Cada grupo tem a sua função Vocal e a sua vaga na atividade, para que
+        a liderança de grupo enxergue e edite só o seu grupo na escala.
+        """
+        section, _ = ScaleSection.objects.get_or_create(
+            scale=scale, department=department,
+        )
+        assignments = (
+            ('Águia da Paz', members[3]),
+            ('Frutos do Espírito', members[4]),
+        )
+        for team_name, member in assignments:
+            team = Team.objects.filter(
+                department=department, name=team_name,
+            ).first()
+            if team is None:
+                continue
+            function = DepartmentFunction.objects.filter(
+                department=department, team=team, name='Vocal',
+            ).first()
+            if function is None:
+                function = DepartmentFunction.objects.create(
+                    department=department,
+                    team=team,
+                    name='Vocal',
+                            sort_order=1,
+                )
+            position, _ = ActivityPosition.objects.get_or_create(
+                activity=activity,
+                department=department,
+                function=function,
+                defaults={'team': team, 'required_count': 1},
+            )
+            if position.team_id != team.id:
+                position.team = team
+                position.save(update_fields=['team', 'updated_at'])
+            collaborator, _ = Collaborator.objects.get_or_create(
+                department=department,
+                member=member,
+                defaults={
+                    'team': team,
+                    'source': Collaborator.Source.MEMBER,
+                },
+            )
+            if collaborator.team_id != team.id:
+                collaborator.team = team
+                collaborator.save(update_fields=['team', 'updated_at'])
+            Participation.objects.get_or_create(
+                scale=scale,
+                collaborator=collaborator,
+                defaults={
+                    'scale_section': section,
+                    'position': position,
+                    'status': Participation.Status.CONFIRMED,
+                    'source': Participation.Source.APP,
+                    'confirmed_at': timezone.now(),
+                },
+            )
+
+    def _seed_worship_groups(self, department, function, members):
+        """Grupos fictícios de Louvor com funções iguais e pessoas no Geral."""
+        aguia, _ = Team.objects.get_or_create(
+            department=department, name='Águia da Paz',
+            defaults={'sort_order': 1},
+        )
+        frutos, _ = Team.objects.get_or_create(
+            department=department, name='Frutos do Espírito',
+            defaults={'sort_order': 2},
+        )
+        siloe, _ = Team.objects.get_or_create(
+            department=department, name='Siloé',
+            defaults={'sort_order': 3},
+        )
+        # A função Vocal criada pela orquestração passa a pertencer ao
+        # primeiro grupo; os demais grupos têm a própria função Vocal.
+        if function.team_id != aguia.id:
+            function.team = aguia
+            function.save(update_fields=['team', 'updated_at'])
+        vocal_aguia = function
+        vocal_frutos, _ = DepartmentFunction.objects.get_or_create(
+            department=department, team=frutos, name='Vocal',
+            defaults={'sort_order': 1},
+        )
+        # Siloé fica sem funções internas: as pessoas ficam só no Geral.
+        siloe_functions = DepartmentFunction.objects.filter(
+            department=department, team=siloe,
+        )
+        CollaboratorFunction.objects.filter(
+            function__in=siloe_functions,
+        ).delete()
+        siloe_functions.update(is_active=False)
+        assignments = (
+            (4, aguia, vocal_aguia, True),
+            (5, frutos, vocal_frutos, False),
+            (6, frutos, None, False),
+            (7, siloe, None, False),
+        )
+        for index, team, linked_function, primary in assignments:
+            member = members[(index - 1) % len(members)]
+            collaborator, _ = Collaborator.objects.get_or_create(
+                department=department,
+                member=member,
+                defaults={'source': Collaborator.Source.MEMBER},
+            )
+            if collaborator.team_id != team.id:
+                collaborator.team = team
+                collaborator.save(update_fields=['team', 'updated_at'])
+            if linked_function is not None:
+                CollaboratorFunction.objects.get_or_create(
+                    collaborator=collaborator,
+                    function=linked_function,
+                    defaults={'is_primary': primary},
+                )
+        self._seed_worship_group_leaders(department, (
+            (aguia, 'lider.aguia@exemplo.invalid',
+             'Liderança Águia da Paz Fictícia'),
+            (frutos, 'lider.frutos@exemplo.invalid',
+             'Liderança Frutos do Espírito Fictícia'),
+            (siloe, 'lider.siloe@exemplo.invalid',
+             'Liderança Siloé Fictícia'),
+        ))
+
+    def _seed_worship_group_leaders(self, department, leaders):
+        """Lideranças fictícias por grupo, sem papel de liderança do depto."""
+        church = department.church
+        for team, email, name in leaders:
+            user = User.objects.filter(email=email).first()
+            if user is None:
+                user = User.objects.create_user(
+                    email=email,
+                    password='senha123',
+                    name=name,
+                    church=church,
+                    is_active=True,
+                )
+            ChurchMembership.objects.get_or_create(
+                user=user,
+                church=church,
+                defaults={'role': ChurchMembership.Role.MEMBRO},
+            )
+            TeamRole.objects.get_or_create(
+                team=team,
+                user=user,
+                role=TeamRole.Role.LEADER,
+                defaults={'is_active': True},
+            )
 
     def _seed_scale(self, activity, department, collaborators):
         scale, _ = Scale.objects.get_or_create(activity=activity)

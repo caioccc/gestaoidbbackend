@@ -367,7 +367,7 @@ class ExportApiTests(TestCase):
             '(Pessoa Fictícia Confirmada)',
             text,
         )
-        self.assertNotIn('1/1', text)
+        self.assertNotRegex(text, r'(?<![\d/])1/1(?![\d/])')
         self.assertNotIn('confirmadas', text)
         self.assertNotIn(' vagas', text)
 
@@ -383,7 +383,7 @@ class ExportApiTests(TestCase):
         self.assertIn('Apoio', plain)
         self.assertIn('Pessoa Manual Ficticia', plain)
         self.assertIn('aguardando confirmacao', plain)
-        self.assertNotIn('1/1', plain)
+        self.assertNotRegex(plain, r'(?<![\d/])1/1(?![\d/])')
         self.assertNotIn(' vagas', plain)
 
     def test_pdf_accepts_cards_and_matrix_formats(self):
@@ -413,7 +413,7 @@ class ExportApiTests(TestCase):
         self.assertIn('Louvor', plain)
         self.assertIn('Dirigente', plain)
         self.assertIn('Pessoa Ficticia Confirmada', plain)
-        self.assertNotIn('1/1', plain)
+        self.assertNotRegex(plain, r'(?<![\d/])1/1(?![\d/])')
         self.assertNotIn(' vagas', plain)
 
     def test_pdf_rejects_unknown_format(self):

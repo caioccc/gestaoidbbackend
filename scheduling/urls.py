@@ -4,21 +4,37 @@ from rest_framework.routers import DefaultRouter
 
 from .viewsets import (
     ActivityViewSet,
+    CollaboratorViewSet,
+    DepartmentFunctionViewSet,
+    DepartmentViewSet,
     ExportPdfView,
     ExportPreviewView,
     ExportTextView,
+    GroupAssignmentViewSet,
     HealthView,
+    MyScheduleView,
     OverviewView,
+    ParticipationViewSet,
+    TeamViewSet,
 )
 
 app_name = 'scheduling'
 
 router = DefaultRouter()
 router.register('activities', ActivityViewSet, basename='activity')
+router.register('departments', DepartmentViewSet, basename='department')
+router.register('teams', TeamViewSet, basename='team')
+router.register('functions', DepartmentFunctionViewSet, basename='function')
+router.register('collaborators', CollaboratorViewSet, basename='collaborator')
+router.register('participations', ParticipationViewSet, basename='participation')
+router.register(
+    'group-assignments', GroupAssignmentViewSet, basename='group-assignment',
+)
 
 urlpatterns = [
     path('health/', HealthView.as_view(), name='health'),
     path('overview/', OverviewView.as_view(), name='overview'),
+    path('my-schedule/', MyScheduleView.as_view(), name='my-schedule'),
     path(
         'exports/monthly/preview/',
         ExportPreviewView.as_view(),

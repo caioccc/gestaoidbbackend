@@ -212,9 +212,13 @@
                       <div class="person">• {{ person.name }}{% if person.display_state == 'PENDING' %}<span class="pending"> · aguardando</span>{% endif %}</div>
                     {% endfor %}
                     {% for _ in position.open_range %}<div class="open-slot">+ Vaga aberta</div>{% endfor %}
-                  {% empty %}
-                    <div class="empty-cell">·</div>
                   {% endfor %}
+                  {% for group in cell.group_assignments %}
+                    <div class="function">{{ group.line }}</div>
+                  {% endfor %}
+                  {% if not cell.positions and not cell.group_assignments %}
+                    <div class="empty-cell">·</div>
+                  {% endif %}
                 </td>
               {% endfor %}
             </tr>

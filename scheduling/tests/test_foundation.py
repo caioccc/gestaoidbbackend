@@ -61,7 +61,6 @@ class BusinessErrorEnvelopeTests(TestCase):
         (exceptions.ActivityDuplicate, 409, 'scheduling.activity_duplicate'),
         (exceptions.PositionConflict, 409, 'scheduling.position_conflict'),
         (exceptions.TimeConflict, 409, 'scheduling.time_conflict'),
-        (exceptions.CompetencyRequired, 422, 'scheduling.competency_required'),
         (exceptions.ScaleNotPublished, 422, 'scheduling.scale_not_published'),
         (exceptions.AbsenceAlreadyOpen, 409, 'scheduling.absence_already_open'),
         (exceptions.CoverageClosed, 409, 'scheduling.coverage_closed'),

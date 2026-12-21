@@ -373,19 +373,40 @@ class OverviewApiTests(TestCase):
         self.assertEqual(absent_position['people'], [])
         self.assertEqual(by_id[declined.id]['status'], 'OPEN_SLOTS')
 
-    def test_activity_without_positions_is_ready_not_incomplete(self):
+    def test_required_activity_without_positions_needs_attention(self):
         activity = self._activity(6, 'Atividade sem vagas definidas')
 
         response = self._get(self.secretaria)
         row = response.data['activities'][0]
 
-        self.assertEqual(row['status'], 'READY')
+        self.assertEqual(row['status'], 'OPEN_SLOTS')
+        self.assertEqual(row['status_label'], 'Faltam pessoas')
         self.assertEqual(
             row['coverage'],
             {'required': 0, 'filled': 0, 'confirmed': 0,
              'pending_confirmation': 0},
         )
-        self.assertEqual(row['attention'], [])
+        self.assertEqual(row['attention'], ['Escala ainda não montada.'])
+        self.assertEqual(response.data['summary']['attention'], 1)
+        self.assertEqual(response.data['summary']['ready'], 0)
+
+    def test_overview_department_exposes_status_label(self):
+        activity = self._activity(20, 'Culto com Confirmação Pendente')
+        self._add_position(
+            activity, self.media, self.sound,
+            people=[(
+                self._member_collaborator(
+                    self.media, 'Pessoa Fictícia 12',
+                ),
+                Participation.Status.PENDING,
+            )],
+        )
+
+        response = self._get(self.secretaria)
+        department = response.data['activities'][0]['departments'][0]
+
+        self.assertEqual(department['status'], 'PENDING_CONFIRMATION')
+        self.assertEqual(department['status_label'], 'Aguardando confirmação')
 
     def test_no_scale_activity_is_never_incomplete(self):
         activity = self._activity(6, 'Aviso Geral', requires_scale=False)
@@ -475,7 +496,10 @@ class OverviewApiTests(TestCase):
             [row['id'] for row in calendar_response.data['activities']],
         )
         self.assertEqual(
-            calendar_response.data['activities'][0]['status'], 'READY',
+            list_response.data['activities'][0]['status'], 'OPEN_SLOTS',
+        )
+        self.assertEqual(
+            calendar_response.data['activities'][0]['status'], 'OPEN_SLOTS',
         )
 
     # ------------------------------------------------------------------ #
@@ -488,7 +512,13 @@ class OverviewApiTests(TestCase):
         response = self._get(self.secretaria)
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data['activities'][0]['status'], 'READY')
+        self.assertEqual(
+            response.data['activities'][0]['status'], 'OPEN_SLOTS',
+        )
+        self.assertEqual(
+            response.data['activities'][0]['attention'],
+            ['Escala ainda não montada.'],
+        )
 
     def test_cross_church_activities_are_never_listed(self):
         own = self._activity(6, 'Culto da Igreja Ativa')
@@ -573,7 +603,7 @@ class OverviewApiTests(TestCase):
              general_notice.id, linked_notice.id},
         )
 
-    def test_leader_status_considers_only_their_department(self):
+    def test_activity_status_is_global_and_department_status_is_scoped(self):
         activity = self._activity(6, 'Atividade Mista')
         self._add_position(
             activity, self.media, self.photography,
@@ -589,12 +619,29 @@ class OverviewApiTests(TestCase):
 
         leader_response = self._get(self.leader)
         secretaria_response = self._get(self.secretaria)
+        scoped_response = self._get(
+            self.secretaria,
+            {'month': MONTH, 'scope': f'department:{self.media.id}'},
+        )
 
+        for response in (leader_response, secretaria_response, scoped_response):
+            row = response.data['activities'][0]
+            self.assertEqual(row['status'], 'OPEN_SLOTS')
+            self.assertEqual(row['status_label'], 'Faltam pessoas')
+        leader_row = leader_response.data['activities'][0]
         self.assertEqual(
-            leader_response.data['activities'][0]['status'], 'READY',
+            [department['name'] for department in leader_row['departments']],
+            ['Mídia'],
         )
         self.assertEqual(
-            secretaria_response.data['activities'][0]['status'], 'OPEN_SLOTS',
+            leader_row['departments'][0]['status'], 'READY',
+        )
+        self.assertEqual(
+            leader_row['departments'][0]['status_label'], 'Tudo pronto',
+        )
+        scoped_row = scoped_response.data['activities'][0]
+        self.assertEqual(
+            scoped_row['departments'][0]['status_label'], 'Tudo pronto',
         )
 
     def test_department_scope_param_filters_and_requires_permission(self):

@@ -3056,6 +3056,7 @@ class AuditEvent(models.Model):
         ACTIVITY = 'ACTIVITY', 'Atividade'
         DEPARTMENT = 'DEPARTMENT', 'Departamento'
         PARTICIPATION = 'PARTICIPATION', 'Participação'
+        GROUP_ASSIGNMENT = 'GROUP_ASSIGNMENT', 'Grupo escalado'
         ABSENCE = 'ABSENCE', 'Ausência'
         COVERAGE = 'COVERAGE', 'Cobertura'
         SCOPE = 'SCOPE', 'Escopo'

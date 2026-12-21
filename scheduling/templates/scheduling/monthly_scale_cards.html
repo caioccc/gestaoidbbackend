@@ -208,6 +208,9 @@
                         {% endfor %}
                         {% for _ in position.open_range %}<div class="open-slot">+ Vaga aberta</div>{% endfor %}
                       {% endfor %}
+                      {% for group in department.group_assignments %}
+                        <div class="function">{{ group.line }}</div>
+                      {% endfor %}
                     {% endfor %}
                   </td>
                 {% endfor %}

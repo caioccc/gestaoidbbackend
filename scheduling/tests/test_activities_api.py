@@ -114,7 +114,10 @@ class ActivityApiTests(TestCase):
         self.assertEqual(activity.occurrence_date, date(2026, 12, 13))
         self.assertEqual(activity.start_time, time(18, 30))
         self.assertEqual(response.data['source'], 'AVULSA')
-        self.assertEqual(response.data['status'], 'READY')
+        self.assertEqual(response.data['status'], 'OPEN_SLOTS')
+        self.assertEqual(
+            response.data['attention'], ['Escala ainda não montada.'],
+        )
         self.assertIsNone(response.data['duplicate_warning'])
         self.assertEqual(
             [department['id'] for department in response.data['departments']],

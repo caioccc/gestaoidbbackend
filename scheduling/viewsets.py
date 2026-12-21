@@ -5,7 +5,12 @@ ampla; a liderança de departamento lê e edita apenas no seu escopo; ADMIN
 passa. Toda negação é auditada. Nenhum payload de leitura inclui telefone,
 e-mail, CPF ou motivo de ausência.
 """
-from django.http import HttpResponse
+from datetime import date
+
+from django.db import transaction
+from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -13,30 +18,93 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.models import AuditEvent
+from accounts.models import AuditEvent, ChurchMembership, Member, User
 
-from scheduling.exceptions import ActiveChurchRequired, ScopeDenied
-from scheduling.models import Activity, Department, ExportSnapshot, Scale
+from scheduling.exceptions import (
+    AbsenceAlreadyOpen,
+    ActiveChurchRequired,
+    CollaboratorMustBeInactive,
+    FunctionMustBeInactive,
+    GroupAssignmentNotConfirmed,
+    ParticipationNotConfirmed,
+    ScaleNotPublished,
+    ScopeDenied,
+    TeamFunctionNameConflict,
+    TeamMustBeInactive,
+)
+from scheduling.models import (
+    AbsenceNotice,
+    Activity,
+    ActivityPosition,
+    ActivityServiceRole,
+    Collaborator,
+    CollaboratorFunction,
+    Coverage,
+    CoverageInvite,
+    Department,
+    DepartmentFunction,
+    ExportSnapshot,
+    GroupAssignment,
+    Participation,
+    Scale,
+    Team,
+    TeamRole,
+)
 from scheduling.permissions import (
+    _record_activity_denied,
+    can_manage_church_activities,
+    can_manage_department_people,
+    can_manage_group_assignment,
+    can_manage_participation,
+    can_manage_schedule,
+    can_manage_scale,
+    can_manage_team,
     can_read_church,
+    get_activity_scale_scope,
+    get_manageable_departments,
+    get_team_manage_scope,
+    is_activity_scale_coordinator,
+    is_scale_coordinator_in_church,
     get_visible_activity_queryset,
     get_visible_departments,
     require_activity_manage,
     require_activity_read,
     require_create_activity,
     require_department_scope,
+    require_scale_manage,
+    require_team_manage,
 )
 from scheduling.serializers import (
+    AbsenceNoticeResponseSerializer,
     ActivityDetailSerializer,
     ActivityWriteSerializer,
+    CollaboratorSerializer,
+    CollaboratorUpdateSerializer,
+    CollaboratorWriteSerializer,
+    DepartmentDetailSerializer,
+    DepartmentFunctionSerializer,
+    DepartmentSummarySerializer,
+    DepartmentTeamSerializer,
+    DepartmentWriteSerializer,
     ExportPreviewSerializer,
+    GroupAssignmentStatusSerializer,
+    ImportCommitRequestSerializer,
+    ImportPreviewRequestSerializer,
+    MyScheduleItemSerializer,
     OverviewSerializer,
+    ParticipationStatusSerializer,
+    ScaleSerializer,
+    ScaleWriteSerializer,
     get_active_church,
 )
 from scheduling.services import audit
+from scheduling.services import members as member_service
+from scheduling.services.audit import record_scope_denied
+from scheduling.services import scales as scale_service
 from scheduling.services.alerts import (
     build_activity_detail,
     build_overview,
+    iso_utc,
     load_activity_rows,
 )
 from scheduling.services.calendar import month_start_from_value
@@ -99,6 +167,18 @@ def _department_in_church(church, department_id, request, user):
     return department
 
 
+def _can_manage_activity(user, activity):
+    """Capacidade de editar a programação da atividade (sem levantar erro)."""
+    church = activity.church
+    if can_manage_church_activities(user, church):
+        return True
+    manageable = get_manageable_departments(user, church)
+    return (
+        activity.departments.filter(department__in=manageable).exists()
+        or activity.positions.filter(department__in=manageable).exists()
+    )
+
+
 def _explicit_department_id(request):
     """Departamento pedido por `scope=department:<id>` ou `department=<id>`."""
     scope = request.query_params.get('scope')
@@ -114,6 +194,130 @@ def _explicit_department_id(request):
     if raw_department:
         return _parse_department_id(raw_department)
     return None
+
+
+def _scale_scope_args(user, church, visible_department_ids, activity=None):
+    """Argumentos de escopo para payload de escala (departamento ou grupo)."""
+    scope = (
+        get_activity_scale_scope(user, activity)
+        if activity is not None
+        else get_team_manage_scope(user, church)
+    )
+    if scope:
+        return {
+            'visible_department_ids': None,
+            'team_scope': scope,
+        }
+    return {
+        'visible_department_ids': visible_department_ids,
+        'team_scope': None,
+    }
+
+
+def _sync_team_leaders(team, leader_ids, request):
+    """Atualiza lideranças ativas do grupo; exige gestão do departamento."""
+    if leader_ids is None:
+        return
+    if not can_manage_schedule(request.user, team.department):
+        raise ScopeDenied()
+    unique_ids = list(dict.fromkeys(int(value) for value in leader_ids))
+    church = team.department.church
+    eligible_ids = set(
+        User.objects.filter(
+            id__in=unique_ids,
+            is_active=True,
+            church_memberships__church=church,
+        ).values_list('id', flat=True),
+    )
+    if eligible_ids != set(unique_ids):
+        raise ValidationError({
+            'leader_ids': (
+                'Escolha pessoas com acesso ativo à igreja.'
+            ),
+        })
+    existing = {
+        role.user_id: role
+        for role in TeamRole.objects.filter(
+            team=team, role=TeamRole.Role.LEADER,
+        )
+    }
+    for user_id, role in existing.items():
+        if user_id not in unique_ids and role.is_active:
+            role.is_active = False
+            role.save(update_fields=['is_active', 'updated_at'])
+    for user_id in unique_ids:
+        role = existing.get(user_id)
+        if role is None:
+            TeamRole.objects.create(
+                team=team, user_id=user_id,
+                role=TeamRole.Role.LEADER,
+            )
+        elif not role.is_active:
+            role.is_active = True
+            role.save(update_fields=['is_active', 'updated_at'])
+
+
+def _participation_payload(participation):
+    return {
+        'id': participation.id,
+        'status': participation.status,
+        'status_label': participation.get_status_display(),
+        'source': participation.source,
+        'confirmed_at': iso_utc(participation.confirmed_at),
+        'confirmed_by_name': (
+            participation.confirmed_by.name
+            if participation.confirmed_by_id
+            and participation.confirmed_by
+            else ''
+        ),
+    }
+
+
+def _group_assignment_payload(assignment):
+    return {
+        'id': assignment.id,
+        'status': assignment.status,
+        'status_label': assignment.get_status_display(),
+        'source': assignment.source,
+        'confirmed_at': iso_utc(assignment.confirmed_at),
+        'confirmed_by_name': (
+            assignment.confirmed_by.name
+            if assignment.confirmed_by_id and assignment.confirmed_by
+            else ''
+        ),
+    }
+
+
+def _record_group_assignment_denied(user, assignment, request):
+    audit.record_event(
+        action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+        result=AuditEvent.Result.DENIED,
+        actor=user,
+        church=(
+            assignment.scale.activity.church
+            if assignment is not None else None
+        ),
+        entity_type=AuditEvent.EntityType.GROUP_ASSIGNMENT,
+        entity_id=getattr(assignment, 'pk', None),
+        metadata={'reason_code': 'scope_denied'},
+        request=request,
+    )
+
+
+def _record_participation_denied(user, participation, request):
+    audit.record_event(
+        action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+        result=AuditEvent.Result.DENIED,
+        actor=user,
+        church=(
+            participation.scale.activity.church
+            if participation is not None else None
+        ),
+        entity_type=AuditEvent.EntityType.PARTICIPATION,
+        entity_id=getattr(participation, 'pk', None),
+        metadata={'reason_code': 'scope_denied'},
+        request=request,
+    )
 
 
 class ChurchScopedModelViewSet(viewsets.ModelViewSet):
@@ -199,7 +403,9 @@ class ActivityViewSet(viewsets.GenericViewSet):
     """Atividades do mês: leitura, criação avulsa, edição e cancelamento."""
 
     permission_classes = [IsAuthenticated]
-    http_method_names = ['get', 'post', 'patch', 'head', 'options']
+    http_method_names = [
+        'get', 'post', 'put', 'patch', 'head', 'options',
+    ]
 
     def get_church(self):
         return get_active_church(self.request)
@@ -224,13 +430,27 @@ class ActivityViewSet(viewsets.GenericViewSet):
         )
 
     def _detail_payload(self, activity):
-        return ActivityDetailSerializer(
-            build_activity_detail(
-                activity,
-                department_ids=self._scoped_department_ids(),
-                request=self.request,
+        coordinator = is_activity_scale_coordinator(
+            self.request.user, activity,
+        )
+        payload = build_activity_detail(
+            activity,
+            department_ids=(
+                None if coordinator else self._scoped_department_ids()
             ),
-        ).data
+            request=self.request,
+        )
+        payload['can_manage'] = _can_manage_activity(
+            self.request.user, activity,
+        )
+        payload['can_manage_scale'] = can_manage_scale(
+            self.request.user, activity,
+        )
+        payload['can_manage_all_scale'] = coordinator
+        payload['can_manage_service_roles'] = can_manage_church_activities(
+            self.request.user, activity.church,
+        )
+        return ActivityDetailSerializer(payload).data
 
     @staticmethod
     def _duplicate_warning(activity):
@@ -289,6 +509,12 @@ class ActivityViewSet(viewsets.GenericViewSet):
             serializer.validated_data.get('departments', []),
             request=request,
         )
+        if (
+            'service_roles' in serializer.validated_data
+            and not can_manage_church_activities(request.user, church)
+        ):
+            _record_scope_denied(request.user, church, request)
+            raise ScopeDenied()
         activity = serializer.save(
             church=church, source=Activity.Source.AVULSA,
         )
@@ -308,6 +534,14 @@ class ActivityViewSet(viewsets.GenericViewSet):
     def partial_update(self, request, pk=None):
         activity = self.get_object()
         require_activity_manage(request.user, activity, request)
+        if (
+            'service_roles' in request.data
+            and not can_manage_church_activities(
+                request.user, activity.church,
+            )
+        ):
+            _record_activity_denied(request.user, activity, request)
+            raise ScopeDenied()
         serializer = ActivityWriteSerializer(
             activity,
             data=request.data,
@@ -357,6 +591,138 @@ class ActivityViewSet(viewsets.GenericViewSet):
         scale.version += 1
         scale.updated_by = actor
         scale.save(update_fields=['version', 'updated_by', 'updated_at'])
+
+    # ------------------------------------------------------------------ #
+    # Escala (US2)
+    # ------------------------------------------------------------------ #
+    @action(detail=True, methods=['get', 'put'], url_path='scale')
+    def scale(self, request, pk=None):
+        activity = self.get_object()
+        church = self.get_church()
+        scope_args = _scale_scope_args(
+            request.user,
+            church,
+            self._scoped_department_ids(),
+            activity=activity,
+        )
+        if request.method == 'GET':
+            require_activity_read(request.user, activity, request)
+            current = Scale.objects.filter(activity=activity).first()
+            payload = scale_service.build_scale_payload(
+                activity,
+                current,
+                can_manage=can_manage_scale(request.user, activity),
+                request=request,
+                **scope_args,
+            )
+            return Response(ScaleSerializer(payload).data)
+
+        serializer = ScaleWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        department_ids = [
+            item['department'].id for item in data['departments']
+        ]
+        require_scale_manage(
+            request.user,
+            activity,
+            department_ids=department_ids,
+            request=request,
+        )
+        payload = scale_service.save_scale(
+            activity,
+            data,
+            request.user,
+            request=request,
+            visible_department_ids=scope_args['visible_department_ids'],
+            team_scope=scope_args['team_scope'],
+            partial=bool(data.get('partial')),
+        )
+        return Response(ScaleSerializer(payload).data)
+
+    @action(detail=True, methods=['post'], url_path='scale/publish')
+    def scale_publish(self, request, pk=None):
+        activity = self.get_object()
+        if not Scale.objects.filter(activity=activity).exists():
+            raise Http404
+        require_scale_manage(request.user, activity, request=request)
+        scope_args = _scale_scope_args(
+            request.user,
+            self.get_church(),
+            self._scoped_department_ids(),
+            activity=activity,
+        )
+        payload = scale_service.publish_scale(
+            activity,
+            request.user,
+            request=request,
+            **scope_args,
+        )
+        return Response(ScaleSerializer(payload).data)
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path=r'scale/copy-from/(?P<source_activity_id>[0-9]+)',
+    )
+    def scale_copy_from(self, request, pk=None, source_activity_id=None):
+        activity = self.get_object()
+        church = self.get_church()
+        source = get_object_or_404(
+            Activity, pk=source_activity_id, church=church,
+        )
+        source_scale = Scale.objects.filter(activity=source).first()
+        manage_scope = get_activity_scale_scope(request.user, activity)
+        if source_scale is not None:
+            copy_ids = set(
+                source_scale.sections.values_list(
+                    'department_id', flat=True,
+                ),
+            ) & set(manage_scope.keys())
+            if not copy_ids:
+                audit.record_event(
+                    action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                    result=AuditEvent.Result.DENIED,
+                    actor=request.user,
+                    church=church,
+                    entity_type=AuditEvent.EntityType.ACTIVITY,
+                    entity_id=source.id,
+                    metadata={'reason_code': 'scope_denied'},
+                    request=request,
+                )
+                raise ScopeDenied()
+            require_scale_manage(
+                request.user,
+                activity,
+                department_ids=copy_ids,
+                request=request,
+            )
+        elif not manage_scope:
+            audit.record_event(
+                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                result=AuditEvent.Result.DENIED,
+                actor=request.user,
+                church=church,
+                entity_type=AuditEvent.EntityType.ACTIVITY,
+                entity_id=source.id,
+                metadata={'reason_code': 'scope_denied'},
+                request=request,
+            )
+            raise ScopeDenied()
+        scope_args = _scale_scope_args(
+            request.user,
+            church,
+            self._scoped_department_ids(),
+            activity=activity,
+        )
+        payload = scale_service.copy_scale(
+            activity,
+            source,
+            request.user,
+            request=request,
+            **scope_args,
+        )
+        return Response(ScaleSerializer(payload).data)
 
 
 class _ExportBaseView(APIView):
@@ -453,3 +819,1178 @@ class ExportTextView(_ExportBaseView):
             'updated_at': data['updated_at'],
             'official_url': data['official_url'],
         })
+
+
+# --------------------------------------------------------------------------- #
+# Departamentos, equipes, funções e colaboradores (US2)
+# --------------------------------------------------------------------------- #
+def _record_department_change(department, actor, request, reason_code=None):
+    metadata = {'source': 'app', 'count': 1}
+    if reason_code:
+        metadata['reason_code'] = reason_code
+    audit.record_event(
+        action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
+        actor=actor,
+        church=department.church,
+        entity_type=AuditEvent.EntityType.DEPARTMENT,
+        entity_id=department.id,
+        metadata=metadata,
+        request=request,
+    )
+
+
+def _wants_permanent_delete(request):
+    raw = request.query_params.get('permanent', '')
+    return str(raw).strip().lower() in {'1', 'true', 'yes'}
+
+
+def _collaborator_display_name(collaborator):
+    if collaborator.member_id:
+        return collaborator.member.name
+    return collaborator.manual_name
+
+
+def _sync_collaborator_functions(collaborator, functions):
+    desired = {}
+    for item in functions or []:
+        desired[item['function'].id] = item
+    existing = {
+        link.function_id: link
+        for link in collaborator.functions.all()
+    }
+    for function_id, item in desired.items():
+        link = existing.get(function_id)
+        if link is None:
+            CollaboratorFunction.objects.create(
+                collaborator=collaborator,
+                function_id=function_id,
+                is_primary=item.get('is_primary', False),
+                notes=item.get('notes', ''),
+            )
+        else:
+            link.is_primary = item.get('is_primary', link.is_primary)
+            link.is_active = True
+            link.notes = item.get('notes', link.notes)
+            link.save(update_fields=[
+                'is_primary', 'is_active', 'notes', 'updated_at',
+            ])
+    for function_id, link in existing.items():
+        if function_id not in desired:
+            link.delete()
+
+
+def _create_collaborator(department, data, actor, request):
+    member = data.get('member')
+    created = True
+    collaborator = None
+    if member is not None:
+        collaborator = Collaborator.objects.filter(
+            department=department, member=member,
+        ).first()
+        if collaborator is not None and collaborator.is_active:
+            raise ValidationError({
+                'member': 'Esta pessoa já está vinculada ao departamento.',
+            })
+        if collaborator is not None:
+            collaborator.is_active = True
+            collaborator.left_at = None
+            collaborator.source = Collaborator.Source.MEMBER
+            update_fields = ['is_active', 'left_at', 'source', 'updated_at']
+            if 'team' in data:
+                collaborator.team = data.get('team')
+                update_fields.append('team')
+            collaborator.save(update_fields=update_fields)
+            created = False
+    if collaborator is None:
+        collaborator = Collaborator.objects.create(
+            department=department,
+            team=data.get('team'),
+            member=member,
+            manual_name=(data.get('manual_name') or '').strip(),
+            manual_phone=(data.get('manual_phone') or '').strip(),
+            source=(
+                Collaborator.Source.MEMBER
+                if member is not None else Collaborator.Source.MANUAL
+            ),
+            is_active=data.get('is_active', True),
+        )
+    elif collaborator.member_id is None:
+        collaborator.manual_name = (data.get('manual_name') or '').strip()
+        collaborator.manual_phone = (
+            data.get('manual_phone') or ''
+        ).strip()
+        collaborator.save(update_fields=[
+            'manual_name', 'manual_phone', 'updated_at',
+        ])
+
+    _sync_collaborator_functions(
+        collaborator, data.get('functions') or [],
+    )
+    _record_department_change(department, actor, request)
+    return collaborator, created
+
+
+class DepartmentViewSet(viewsets.GenericViewSet):
+    """Departamentos no escopo de leitura/gestão do usuário."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = DepartmentSummarySerializer
+
+    def get_church(self):
+        return get_active_church(self.request)
+
+    def _base_queryset(self):
+        return Department.objects.filter(
+            church=self.get_church(),
+        ).select_related('sector').prefetch_related(
+            'ministry_areas',
+            'roles__user',
+            'teams__roles__user',
+            'functions',
+            'collaborators__member',
+            'collaborators__team',
+            'collaborators__functions__function',
+        )
+
+    def _department(self, pk, *, manage=False):
+        department = self._base_queryset().filter(pk=pk).first()
+        if department is None:
+            _record_scope_denied(
+                self.request.user,
+                self.get_church(),
+                self.request,
+                entity_id=pk,
+            )
+            raise ScopeDenied()
+        if manage:
+            require_department_scope(
+                self.request.user,
+                department,
+                manage=True,
+                request=self.request,
+            )
+        elif not is_scale_coordinator_in_church(
+            self.request.user, department.church,
+        ):
+            require_department_scope(
+                self.request.user,
+                department,
+                request=self.request,
+            )
+        return department
+
+    def list(self, request):
+        church = self.get_church()
+        visible = get_visible_departments(request.user, church)
+        if is_scale_coordinator_in_church(request.user, church):
+            visible = Department.objects.filter(church=church)
+        if not can_read_church(request.user, church) and not visible.exists():
+            _record_scope_denied(request.user, church, request)
+            raise ScopeDenied()
+        queryset = self._base_queryset().filter(
+            pk__in=visible.values('pk'),
+        ).order_by('name')
+        page = self.paginate_queryset(queryset)
+        items = list(page if page is not None else queryset)
+        serializer = DepartmentSummarySerializer(
+            items, many=True, context=self.get_serializer_context(),
+        )
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
+
+    def _department_for_people(self, pk):
+        """Departamento visível para quem gerencia pessoas (dept ou grupo)."""
+        department = self._base_queryset().filter(pk=pk).first()
+        if department is None:
+            _record_scope_denied(
+                self.request.user,
+                self.get_church(),
+                self.request,
+                entity_id=pk,
+            )
+            raise ScopeDenied()
+        if (
+            not can_manage_department_people(self.request.user, department)
+            and not is_scale_coordinator_in_church(
+                self.request.user, department.church,
+            )
+        ):
+            record_scope_denied(
+                actor=self.request.user,
+                department=department,
+                request=self.request,
+            )
+            raise ScopeDenied()
+        return department
+
+    def retrieve(self, request, pk=None):
+        department = self._department(pk)
+        serializer = DepartmentDetailSerializer(
+            department, context=self.get_serializer_context(),
+        )
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get'], url_path='leader-candidates')
+    def leader_candidates(self, request, pk=None):
+        department = self._department(pk, manage=True)
+        users = User.objects.filter(
+            is_active=True,
+            church_memberships__church=department.church,
+        ).distinct().order_by('name', 'id')
+        return Response([
+            {'id': user.id, 'name': user.name or 'Usuário sem nome'}
+            for user in users
+        ])
+
+    def partial_update(self, request, pk=None):
+        department = self._department(pk, manage=True)
+        serializer = DepartmentWriteSerializer(
+            department,
+            data=request.data,
+            partial=True,
+            context=self.get_serializer_context(),
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        _record_department_change(department, request.user, request)
+        return Response(DepartmentDetailSerializer(
+            department, context=self.get_serializer_context(),
+        ).data)
+
+    @action(detail=True, methods=['get'], url_path='teams')
+    def teams(self, request, pk=None):
+        department = self._department(pk)
+        queryset = department.teams.all().order_by('sort_order', 'name')
+        serializer = DepartmentTeamSerializer(
+            queryset, many=True, context=self.get_serializer_context(),
+        )
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get'], url_path='functions')
+    def functions(self, request, pk=None):
+        department = self._department(pk)
+        queryset = department.functions.select_related(
+            'team',
+        ).order_by('sort_order', 'name')
+        serializer = DepartmentFunctionSerializer(
+            queryset, many=True, context=self.get_serializer_context(),
+        )
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get', 'post'], url_path='collaborators')
+    def collaborators(self, request, pk=None):
+        if request.method == 'POST':
+            department = self._department_for_people(pk)
+            serializer = CollaboratorWriteSerializer(
+                data=request.data,
+                context={'request': request, 'department': department},
+            )
+            serializer.is_valid(raise_exception=True)
+            data = serializer.validated_data
+            team = data.get('team')
+            if (
+                not can_manage_schedule(request.user, department)
+                and not is_scale_coordinator_in_church(
+                    request.user, department.church,
+                )
+            ):
+                if team is None or not can_manage_team(request.user, team):
+                    record_scope_denied(
+                        actor=request.user,
+                        department=department,
+                        request=request,
+                    )
+                    raise ScopeDenied()
+                for item in data.get('functions') or []:
+                    if item['function'].team_id != team.id:
+                        raise ValidationError({
+                            'functions': (
+                                'A função deve pertencer ao seu grupo.'
+                            ),
+                        })
+            collaborator, created = _create_collaborator(
+                department, data, request.user, request,
+            )
+            payload = CollaboratorSerializer(
+                collaborator, context=self.get_serializer_context(),
+            ).data
+            return Response(
+                payload,
+                status=(
+                    status.HTTP_201_CREATED
+                    if created else status.HTTP_200_OK
+                ),
+            )
+
+        department = self._department(pk)
+        queryset = department.collaborators.select_related(
+            'member',
+        ).prefetch_related('functions__function').order_by(
+            'member__name', 'manual_name',
+        )
+        serializer = CollaboratorSerializer(
+            queryset, many=True, context=self.get_serializer_context(),
+        )
+        return Response(serializer.data)
+
+    @action(detail=True, methods=['get'], url_path='candidates')
+    def candidates(self, request, pk=None):
+        department = self._department_for_people(pk)
+        payload = member_service.search_candidates(
+            department, request.query_params.get('search', ''),
+        )
+        return Response(payload)
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='import-members/preview',
+    )
+    def import_members_preview(self, request, pk=None):
+        department = self._department_for_people(pk)
+        serializer = ImportPreviewRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload = member_service.preview_import(
+            department,
+            ministry_area_ids=serializer.validated_data.get(
+                'ministry_areas', [],
+            ),
+            include_inactive=serializer.validated_data.get(
+                'include_inactive', False,
+            ),
+        )
+        return Response(payload)
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='import-members/commit',
+    )
+    def import_members_commit(self, request, pk=None):
+        department = self._department_for_people(pk)
+        serializer = ImportCommitRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        team = data.get('team')
+        if team is not None and team.department_id != department.id:
+            raise ValidationError({
+                'team': 'O grupo não pertence a este departamento.',
+            })
+        if (
+            not can_manage_schedule(request.user, department)
+            and not is_scale_coordinator_in_church(
+                request.user, department.church,
+            )
+        ):
+            if team is None or not can_manage_team(request.user, team):
+                record_scope_denied(
+                    actor=request.user,
+                    department=department,
+                    request=request,
+                )
+                raise ScopeDenied()
+        payload = member_service.commit_import(
+            department,
+            data['member_ids'],
+            data.get('functions_by_member', {}),
+            request.user,
+            request=request,
+            team=team,
+        )
+        return Response(payload)
+
+
+class TeamViewSet(viewsets.ModelViewSet):
+    """CRUD de equipes opcionais; exclusão desativa, sem apagar histórico."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = DepartmentTeamSerializer
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
+
+    def get_church(self):
+        return get_active_church(self.request)
+
+    def get_queryset(self):
+        queryset = Team.objects.filter(
+            department__church=self.get_church(),
+        ).select_related('department')
+        if self.action == 'list':
+            visible = get_visible_departments(
+                self.request.user, self.get_church(),
+            )
+            return queryset.filter(department__in=visible).order_by(
+                'department__name', 'sort_order', 'name',
+            )
+        return queryset
+
+    def retrieve(self, request, pk=None):
+        team = self.get_object()
+        require_department_scope(
+            request.user, team.department, request=request,
+        )
+        return Response(self.get_serializer(team).data)
+
+    def create(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        department = serializer.validated_data['department']
+        require_department_scope(
+            request.user, department, manage=True, request=request,
+        )
+        name = serializer.validated_data.get('name')
+        existing = Team.objects.filter(
+            department=department, name=name, is_active=False,
+        ).first()
+        if existing is not None:
+            for field, value in serializer.validated_data.items():
+                setattr(existing, field, value)
+            existing.is_active = True
+            existing.save()
+            team = existing
+        else:
+            team = serializer.save()
+        if 'leader_ids' in request.data:
+            _sync_team_leaders(
+                team, request.data.get('leader_ids') or [], request,
+            )
+        _record_department_change(department, request.user, request)
+        return Response(
+            self.get_serializer(team).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def partial_update(self, request, pk=None):
+        team = self.get_object()
+        if not can_manage_schedule(request.user, team.department):
+            can_reactivate = (
+                can_manage_team(request.user, team)
+                and set(request.data.keys()) == {'is_active'}
+                and request.data.get('is_active') is True
+            )
+            if not can_reactivate:
+                require_department_scope(
+                    request.user,
+                    team.department,
+                    manage=True,
+                    request=request,
+                )
+        serializer = self.get_serializer(
+            team, data=request.data, partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        if 'leader_ids' in request.data:
+            _sync_team_leaders(
+                team, request.data.get('leader_ids') or [], request,
+            )
+        _record_department_change(team.department, request.user, request)
+        return Response(self.get_serializer(team).data)
+
+    def destroy(self, request, pk=None):
+        team = self.get_object()
+        require_department_scope(
+            request.user, team.department, manage=True, request=request,
+        )
+        if _wants_permanent_delete(request):
+            self._destroy_permanently(request, team)
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        if team.is_active:
+            team.is_active = False
+            team.save(update_fields=['is_active', 'updated_at'])
+            _record_department_change(
+                team.department, request.user, request,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @staticmethod
+    def _destroy_permanently(request, team):
+        if team.is_active:
+            raise TeamMustBeInactive()
+        department = team.department
+        functions = list(
+            DepartmentFunction.objects.filter(
+                department=department, team=team,
+            ),
+        )
+        department_names = set(
+            DepartmentFunction.objects.filter(
+                department=department, team__isnull=True,
+            ).values_list('name', flat=True),
+        )
+        for function in functions:
+            if function.name in department_names:
+                raise TeamFunctionNameConflict(
+                    'Já existe uma função com este nome no departamento. '
+                    'Ajuste o nome antes de excluir o grupo.',
+                )
+        with transaction.atomic():
+            ActivityPosition.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
+            ActivityServiceRole.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
+            GroupAssignment.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
+            Collaborator.objects.filter(team=team).update(team=None)
+            DepartmentFunction.objects.filter(team=team).update(team=None)
+            team.delete()
+            _record_department_change(
+                department,
+                request.user,
+                request,
+                reason_code='group_deleted_permanently',
+            )
+
+
+class DepartmentFunctionViewSet(viewsets.ModelViewSet):
+    """CRUD de funções; exclusão desativa, sem apagar histórico."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = DepartmentFunctionSerializer
+    http_method_names = ['get', 'post', 'patch', 'delete', 'head', 'options']
+
+    def get_church(self):
+        return get_active_church(self.request)
+
+    def get_queryset(self):
+        queryset = DepartmentFunction.objects.filter(
+            department__church=self.get_church(),
+        ).select_related('department', 'team')
+        if self.action == 'list':
+            visible = get_visible_departments(
+                self.request.user, self.get_church(),
+            )
+            return queryset.filter(department__in=visible).order_by(
+                'department__name', 'sort_order', 'name',
+            )
+        return queryset
+
+    def retrieve(self, request, pk=None):
+        function = self.get_object()
+        require_department_scope(
+            request.user, function.department, request=request,
+        )
+        return Response(self.get_serializer(function).data)
+
+    def create(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        department = serializer.validated_data['department']
+        team = serializer.validated_data.get('team')
+        if team is not None:
+            require_team_manage(request.user, team, request=request)
+        else:
+            require_department_scope(
+                request.user, department, manage=True, request=request,
+            )
+        name = serializer.validated_data.get('name')
+        existing_query = DepartmentFunction.objects.filter(
+            department=department, name=name, is_active=False,
+        )
+        if team is None:
+            existing_query = existing_query.filter(team__isnull=True)
+        else:
+            existing_query = existing_query.filter(team=team)
+        existing = existing_query.first()
+        if existing is not None:
+            for field, value in serializer.validated_data.items():
+                setattr(existing, field, value)
+            existing.is_active = True
+            existing.save()
+            function = existing
+        else:
+            function = serializer.save()
+        _record_department_change(department, request.user, request)
+        return Response(
+            self.get_serializer(function).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+    def _require_function_manage(self, request, function):
+        if function.team_id:
+            require_team_manage(request.user, function.team, request=request)
+        else:
+            require_department_scope(
+                request.user,
+                function.department,
+                manage=True,
+                request=request,
+            )
+
+    def partial_update(self, request, pk=None):
+        function = self.get_object()
+        self._require_function_manage(request, function)
+        if 'team' in request.data:
+            new_team = request.data.get('team')
+            if new_team is None:
+                require_department_scope(
+                    request.user,
+                    function.department,
+                    manage=True,
+                    request=request,
+                )
+            else:
+                target = Team.objects.filter(
+                    pk=new_team, department=function.department,
+                ).first()
+                if target is not None:
+                    require_team_manage(
+                        request.user, target, request=request,
+                    )
+        serializer = self.get_serializer(
+            function, data=request.data, partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        _record_department_change(
+            function.department, request.user, request,
+        )
+        return Response(serializer.data)
+
+    def destroy(self, request, pk=None):
+        function = self.get_object()
+        if _wants_permanent_delete(request):
+            require_department_scope(
+                request.user,
+                function.department,
+                manage=True,
+                request=request,
+            )
+            if function.is_active:
+                raise FunctionMustBeInactive()
+            with transaction.atomic():
+                CollaboratorFunction.objects.filter(
+                    function=function,
+                ).delete()
+                ActivityPosition.objects.filter(function=function).update(
+                    function_name=function.name, function=None,
+                )
+                department = function.department
+                function.delete()
+                _record_department_change(
+                    department,
+                    request.user,
+                    request,
+                    reason_code='function_deleted_permanently',
+                )
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        self._require_function_manage(request, function)
+        if function.is_active:
+            function.is_active = False
+            function.save(update_fields=['is_active', 'updated_at'])
+            _record_department_change(
+                function.department, request.user, request,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class CollaboratorViewSet(viewsets.ModelViewSet):
+    """Colaboradores: leitura, edição de funções e desativação auditada."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = CollaboratorSerializer
+    http_method_names = ['get', 'patch', 'delete', 'head', 'options']
+
+    def get_church(self):
+        return get_active_church(self.request)
+
+    def get_queryset(self):
+        queryset = Collaborator.objects.filter(
+            department__church=self.get_church(),
+        ).select_related('department', 'member', 'team').prefetch_related(
+            'functions__function',
+        )
+        if self.action == 'list':
+            visible = get_visible_departments(
+                self.request.user, self.get_church(),
+            )
+            queryset = queryset.filter(department__in=visible)
+            department_id = self.request.query_params.get('department')
+            if department_id:
+                queryset = queryset.filter(department_id=department_id)
+        return queryset
+
+    def retrieve(self, request, pk=None):
+        collaborator = self.get_object()
+        require_department_scope(
+            request.user, collaborator.department, request=request,
+        )
+        return Response(self.get_serializer(collaborator).data)
+
+    def _require_collaborator_manage(self, request, collaborator, data=None):
+        department = collaborator.department
+        if can_manage_schedule(request.user, department):
+            return
+        if collaborator.team_id is None or not can_manage_team(
+            request.user, collaborator.team,
+        ):
+            record_scope_denied(
+                actor=request.user, department=department, request=request,
+            )
+            raise ScopeDenied()
+        if data is not None:
+            if 'team' in data:
+                target_team = data.get('team')
+                if target_team is None or not can_manage_team(
+                    request.user, target_team,
+                ):
+                    record_scope_denied(
+                        actor=request.user,
+                        department=department,
+                        request=request,
+                    )
+                    raise ScopeDenied()
+            for item in data.get('functions') or []:
+                if item['function'].team_id != collaborator.team_id:
+                    raise ValidationError({
+                        'functions': (
+                            'A função deve pertencer ao seu grupo.'
+                        ),
+                    })
+
+    def partial_update(self, request, pk=None):
+        collaborator = self.get_object()
+        if not can_manage_schedule(request.user, collaborator.department):
+            self._require_collaborator_manage(request, collaborator)
+        serializer = CollaboratorUpdateSerializer(
+            data=request.data,
+            context={
+                'request': request,
+                'department': collaborator.department,
+            },
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if not can_manage_schedule(request.user, collaborator.department):
+            self._require_collaborator_manage(
+                request, collaborator, data,
+            )
+
+        if collaborator.member_id is None and 'manual_name' in data:
+            manual_name = (data['manual_name'] or '').strip()
+            if not manual_name:
+                raise ValidationError({
+                    'manual_name': (
+                        'Informe o nome da pessoa no cadastro manual.'
+                    ),
+                })
+            collaborator.manual_name = manual_name
+        if collaborator.member_id is None and 'manual_phone' in data:
+            collaborator.manual_phone = (data['manual_phone'] or '').strip()
+        if 'is_active' in data:
+            collaborator.is_active = data['is_active']
+            collaborator.left_at = None if data['is_active'] else date.today()
+        if 'team' in data:
+            collaborator.team = data['team']
+        if 'functions' in data:
+            _sync_collaborator_functions(
+                collaborator, data['functions'],
+            )
+        collaborator.save()
+        _record_department_change(
+            collaborator.department, request.user, request,
+        )
+        return Response(self.get_serializer(collaborator).data)
+
+    def destroy(self, request, pk=None):
+        collaborator = self.get_object()
+        if _wants_permanent_delete(request):
+            department = collaborator.department
+            if not can_manage_schedule(request.user, department):
+                record_scope_denied(
+                    actor=request.user,
+                    department=department,
+                    request=request,
+                )
+                raise ScopeDenied()
+            if collaborator.is_active:
+                raise CollaboratorMustBeInactive()
+            display_name = _collaborator_display_name(collaborator)
+            with transaction.atomic():
+                Participation.objects.filter(
+                    collaborator=collaborator,
+                ).update(
+                    collaborator_name=display_name, collaborator=None,
+                )
+                CoverageInvite.objects.filter(
+                    collaborator=collaborator,
+                ).update(
+                    collaborator_name=display_name, collaborator=None,
+                )
+                Coverage.objects.filter(
+                    substitute_collaborator=collaborator,
+                ).update(
+                    substitute_collaborator_name=display_name,
+                    substitute_collaborator=None,
+                )
+                collaborator.delete()
+                _record_department_change(
+                    department,
+                    request.user,
+                    request,
+                    reason_code='collaborator_deleted_permanently',
+                )
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        self._require_collaborator_manage(request, collaborator)
+        if collaborator.is_active:
+            collaborator.is_active = False
+            collaborator.left_at = date.today()
+            collaborator.save(update_fields=[
+                'is_active', 'left_at', 'updated_at',
+            ])
+            _record_department_change(
+                collaborator.department, request.user, request,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# --------------------------------------------------------------------------- #
+# Minha escala e respostas pela liderança (US3 — fluxo simplificado)
+# --------------------------------------------------------------------------- #
+class MyScheduleView(APIView):
+    """Participações publicadas da própria pessoa (consulta somente leitura)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        church = get_active_church(request)
+        member_ids = Member.objects.filter(
+            user=request.user, church=church,
+        ).values_list('id', flat=True)
+        participations = Participation.objects.filter(
+            scale__activity__church=church,
+            scale__status=Scale.Status.PUBLISHED,
+            scale__activity__status=Activity.Status.ACTIVE,
+            collaborator__member_id__in=member_ids,
+            collaborator__is_active=True,
+        ).select_related(
+            'scale__activity',
+            'position__department',
+            'position__function',
+            'position__team',
+            'confirmed_by',
+        ).order_by(
+            'scale__activity__occurrence_date',
+            'scale__activity__start_time',
+            'id',
+        )
+        rows = []
+        for participation in participations:
+            activity = participation.scale.activity
+            position = participation.position
+            rows.append({
+                'participation': participation.id,
+                'status': participation.status,
+                'status_label': participation.get_status_display(),
+                'source': participation.source,
+                'confirmed_at': iso_utc(participation.confirmed_at),
+                'activity': activity.id,
+                'activity_title': activity.title,
+                'date': activity.occurrence_date.isoformat(),
+                'start_time': (
+                    activity.start_time.strftime('%H:%M')
+                    if activity.start_time else None
+                ),
+                'end_time': (
+                    activity.end_time.strftime('%H:%M')
+                    if activity.end_time else None
+                ),
+                'location': activity.location,
+                'department_name': position.department.name,
+                'function_name': (
+                    position.function.name
+                    if position.function_id else position.function_name
+                ),
+                'team_name': (
+                    position.team.name if position.team_id
+                    else position.team_name
+                ),
+                'can_respond': False,
+            })
+        return Response(MyScheduleItemSerializer(rows, many=True).data)
+
+
+class ParticipationViewSet(viewsets.GenericViewSet):
+    """Confirmação e aviso de ausência da participação.
+
+    A liderança do departamento ou do grupo registra em nome da pessoa; a
+    própria pessoa pode confirmar/desfazer pela API do contrato. Toda ação é
+    auditada sem expor motivo ou dados pessoais.
+    """
+
+    permission_classes = [IsAuthenticated]
+    http_method_names = ['post', 'head', 'options']
+
+    def _participation(self, pk):
+        church = get_active_church(self.request)
+        participation = Participation.objects.filter(
+            pk=pk, scale__activity__church=church,
+        ).select_related(
+            'scale__activity',
+            'scale_section',
+            'position__department',
+            'position__team',
+            'collaborator__member',
+            'confirmed_by',
+        ).first()
+        if participation is None:
+            raise Http404
+        return participation
+
+    def _require_leader_scope(self, participation, request):
+        if not can_manage_participation(request.user, participation):
+            _record_participation_denied(
+                request.user, participation, request,
+            )
+            raise ScopeDenied()
+
+    @staticmethod
+    def _require_published(participation):
+        if participation.scale.status != Scale.Status.PUBLISHED:
+            raise ScaleNotPublished()
+
+    @action(detail=True, methods=['post'])
+    def confirm(self, request, pk=None):
+        participation = self._participation(pk)
+        member = participation.collaborator.member
+        if (
+            member is None
+            or member.user_id is None
+            or member.user_id != request.user.id
+        ):
+            _record_participation_denied(
+                request.user, participation, request,
+            )
+            raise ScopeDenied()
+        self._require_published(participation)
+        undo = bool(request.data.get('undo'))
+        if undo:
+            participation.status = Participation.Status.PENDING
+            participation.source = Participation.Source.APP
+            participation.confirmed_by = None
+            participation.confirmed_at = None
+        else:
+            participation.status = Participation.Status.CONFIRMED
+            participation.source = Participation.Source.APP
+            participation.confirmed_by = request.user
+            participation.confirmed_at = timezone.now()
+        participation.save(update_fields=[
+            'status', 'source', 'confirmed_by', 'confirmed_at', 'updated_at',
+        ])
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_CONFIRMED,
+            actor=request.user,
+            church=participation.scale.activity.church,
+            entity_type=AuditEvent.EntityType.PARTICIPATION,
+            entity_id=participation.id,
+            metadata={
+                'source': 'app',
+                'reason_code': 'undo' if undo else '',
+            },
+            request=request,
+        )
+        return Response(
+            ParticipationStatusSerializer(
+                _participation_payload(participation),
+            ).data,
+        )
+
+    @action(detail=True, methods=['post'], url_path='confirm-on-behalf')
+    def confirm_on_behalf(self, request, pk=None):
+        participation = self._participation(pk)
+        self._require_leader_scope(participation, request)
+        self._require_published(participation)
+        undo = bool(request.data.get('undo'))
+        if undo:
+            if participation.status != Participation.Status.CONFIRMED:
+                raise ParticipationNotConfirmed()
+            participation.status = Participation.Status.PENDING
+            participation.source = Participation.Source.APP
+            participation.confirmed_by = None
+            participation.confirmed_at = None
+        else:
+            participation.status = Participation.Status.CONFIRMED
+            participation.source = Participation.Source.LEADER
+            participation.confirmed_by = request.user
+            participation.confirmed_at = timezone.now()
+        participation.save(update_fields=[
+            'status', 'source', 'confirmed_by', 'confirmed_at', 'updated_at',
+        ])
+        metadata = {'source': 'leader'}
+        if undo:
+            metadata['reason_code'] = 'undo'
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_CONFIRMED_ON_BEHALF,
+            actor=request.user,
+            church=participation.scale.activity.church,
+            entity_type=AuditEvent.EntityType.PARTICIPATION,
+            entity_id=participation.id,
+            metadata=metadata,
+            request=request,
+        )
+        return Response(
+            ParticipationStatusSerializer(
+                _participation_payload(participation),
+            ).data,
+        )
+
+    @action(detail=True, methods=['post'])
+    def absence(self, request, pk=None):
+        participation = self._participation(pk)
+        self._require_leader_scope(participation, request)
+        self._require_published(participation)
+        if AbsenceNotice.objects.filter(
+            participation=participation,
+        ).exists():
+            raise AbsenceAlreadyOpen()
+        reason = (request.data.get('reason') or '').strip()
+        with transaction.atomic():
+            notice = AbsenceNotice.objects.create(
+                participation=participation,
+                requested_by=request.user,
+                owner=request.user,
+                reason_text=reason,
+            )
+            participation.status = Participation.Status.ABSENCE_NOTICED
+            participation.save(update_fields=['status', 'updated_at'])
+        audit.record_event(
+            action=AuditEvent.Action.ABSENCE_NOTICED,
+            actor=request.user,
+            church=participation.scale.activity.church,
+            entity_type=AuditEvent.EntityType.ABSENCE,
+            entity_id=notice.id,
+            metadata={'source': 'leader'},
+            request=request,
+        )
+        payload = {
+            'id': notice.id,
+            'status': notice.status,
+            'status_label': notice.get_status_display(),
+            'created_at': iso_utc(notice.created_at),
+            'participation': _participation_payload(participation),
+        }
+        return Response(
+            AbsenceNoticeResponseSerializer(payload).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class GroupAssignmentViewSet(viewsets.GenericViewSet):
+    """Confirmação e ausência de um grupo escalado como unidade.
+
+    A liderança do grupo, do departamento ou a coordenação da atividade
+    registra em nome do grupo. Toda ação é auditada sem expor motivo ou
+    dados pessoais.
+    """
+
+    permission_classes = [IsAuthenticated]
+    http_method_names = ['post', 'head', 'options']
+
+    def _assignment(self, pk):
+        church = get_active_church(self.request)
+        assignment = GroupAssignment.objects.filter(
+            pk=pk, scale__activity__church=church,
+        ).select_related(
+            'scale__activity',
+            'scale_section__department',
+            'team',
+            'confirmed_by',
+        ).first()
+        if assignment is None:
+            raise Http404
+        return assignment
+
+    def _require_leader_scope(self, assignment, request):
+        if not can_manage_group_assignment(request.user, assignment):
+            _record_group_assignment_denied(
+                request.user, assignment, request,
+            )
+            raise ScopeDenied()
+
+    @staticmethod
+    def _require_published(assignment):
+        if assignment.scale.status != Scale.Status.PUBLISHED:
+            raise ScaleNotPublished()
+
+    @action(detail=True, methods=['post'])
+    def confirm(self, request, pk=None):
+        assignment = self._assignment(pk)
+        self._require_leader_scope(assignment, request)
+        self._require_published(assignment)
+        undo = bool(request.data.get('undo'))
+        if undo:
+            if assignment.status != GroupAssignment.Status.CONFIRMED:
+                raise GroupAssignmentNotConfirmed()
+            assignment.status = GroupAssignment.Status.PENDING
+            assignment.source = GroupAssignment.Source.APP
+            assignment.confirmed_by = None
+            assignment.confirmed_at = None
+        else:
+            assignment.status = GroupAssignment.Status.CONFIRMED
+            assignment.source = GroupAssignment.Source.LEADER
+            assignment.confirmed_by = request.user
+            assignment.confirmed_at = timezone.now()
+        assignment.save(update_fields=[
+            'status', 'source', 'confirmed_by', 'confirmed_at', 'updated_at',
+        ])
+        metadata = {'source': 'leader'}
+        if undo:
+            metadata['reason_code'] = 'undo'
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_CONFIRMED_ON_BEHALF,
+            actor=request.user,
+            church=assignment.scale.activity.church,
+            entity_type=AuditEvent.EntityType.GROUP_ASSIGNMENT,
+            entity_id=assignment.id,
+            metadata=metadata,
+            request=request,
+        )
+        return Response(
+            GroupAssignmentStatusSerializer(
+                _group_assignment_payload(assignment),
+            ).data,
+        )
+
+    @action(detail=True, methods=['post'])
+    def absence(self, request, pk=None):
+        assignment = self._assignment(pk)
+        self._require_leader_scope(assignment, request)
+        self._require_published(assignment)
+        if AbsenceNotice.objects.filter(
+            group_assignment=assignment,
+        ).exists():
+            raise AbsenceAlreadyOpen()
+        reason = (request.data.get('reason') or '').strip()
+        with transaction.atomic():
+            notice = AbsenceNotice.objects.create(
+                group_assignment=assignment,
+                requested_by=request.user,
+                owner=request.user,
+                reason_text=reason,
+            )
+            assignment.status = GroupAssignment.Status.ABSENCE_NOTICED
+            assignment.save(update_fields=['status', 'updated_at'])
+        audit.record_event(
+            action=AuditEvent.Action.ABSENCE_NOTICED,
+            actor=request.user,
+            church=assignment.scale.activity.church,
+            entity_type=AuditEvent.EntityType.ABSENCE,
+            entity_id=notice.id,
+            metadata={'source': 'leader'},
+            request=request,
+        )
+        payload = {
+            'id': notice.id,
+            'status': notice.status,
+            'status_label': notice.get_status_display(),
+            'created_at': iso_utc(notice.created_at),
+            'participation': None,
+            'group_assignment': _group_assignment_payload(assignment),
+        }
+        return Response(
+            AbsenceNoticeResponseSerializer(payload).data,
+            status=status.HTTP_201_CREATED,
+        )

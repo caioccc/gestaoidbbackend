@@ -186,6 +186,11 @@ def position_line(position):
     return f'{_position_label(position)} — ' + '; '.join(segments)
 
 
+def group_assignment_line(assignment):
+    """Linha de um grupo-unidade: sem nomes, sem quantidade e sem contador."""
+    return f'Grupo {assignment["team_name"]} — {assignment["state_label"]}'
+
+
 def _export_activity(row):
     return {
         'id': row['id'],
@@ -214,6 +219,19 @@ def _export_activity(row):
                         ),
                     }
                     for position in department['positions']
+                ],
+                'group_assignments': [
+                    {
+                        'team': assignment['team_name'],
+                        'team_name': assignment['team_name'],
+                        'status': assignment['status'],
+                        'state': assignment['state'],
+                        'state_label': assignment['state_label'],
+                        'line': group_assignment_line(assignment),
+                    }
+                    for assignment in department.get(
+                        'group_assignments', [],
+                    )
                 ],
             }
             for department in row['departments']
@@ -256,6 +274,14 @@ def _scoped_activities(church, first, last, department):
         ).filter(positions__department=department).values_list(
             'id', flat=True,
         ),
+    )
+    activity_ids |= set(
+        Activity.objects.filter(
+            church=church,
+            occurrence_date__range=(first, last),
+        ).filter(
+            scale__group_assignments__scale_section__department=department,
+        ).values_list('id', flat=True),
     )
     return [activity for activity in activities if activity.id in activity_ids]
 
@@ -382,6 +408,11 @@ def build_text(data):
                 parts = [
                     position['line']
                     for position in department['positions']
+                ] + [
+                    assignment['line']
+                    for assignment in department.get(
+                        'group_assignments', [],
+                    )
                 ]
                 if parts:
                     lines.append(f'{department["name"]}: ' + '; '.join(parts))
@@ -477,6 +508,14 @@ def _position_context(position):
     }
 
 
+def _group_assignment_context(assignment):
+    return {
+        'team_name': assignment['team_name'],
+        'state_label': assignment['state_label'],
+        'line': assignment['line'],
+    }
+
+
 def _department_blocks(activity):
     blocks = []
     for department in activity.get('departments', []):
@@ -485,6 +524,10 @@ def _department_blocks(activity):
             'positions': [
                 _position_context(position)
                 for position in department['positions']
+            ],
+            'group_assignments': [
+                _group_assignment_context(assignment)
+                for assignment in department.get('group_assignments', [])
             ],
         })
     return blocks
@@ -586,6 +629,13 @@ def _matrix_row(activity, departments):
                 [
                     _position_context(position)
                     for position in department['positions']
+                ]
+                if department is not None else []
+            ),
+            'group_assignments': (
+                [
+                    _group_assignment_context(assignment)
+                    for assignment in department.get('group_assignments', [])
                 ]
                 if department is not None else []
             ),

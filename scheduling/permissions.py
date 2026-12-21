@@ -12,10 +12,14 @@ from accounts.permissions import is_admin
 from scheduling.exceptions import ScopeDenied
 from scheduling.models import (
     Activity,
+    ActivityServiceRole,
     Department,
     DepartmentRole,
+    Scale,
     SchedulingSettings,
     SectorRole,
+    Team,
+    TeamRole,
 )
 from scheduling.services import audit
 from scheduling.services.audit import record_scope_denied
@@ -67,7 +71,12 @@ def get_visible_departments(user, church=None):
         return departments
     if user.get_role_for(church) in CHURCH_READ_ROLES:
         return departments
-    return departments.filter(_scope_filter(user, church)).distinct()
+    team_dept_ids = TeamRole.objects.filter(
+        user=user, is_active=True, team__department__church=church,
+    ).values_list('team__department_id', flat=True)
+    return departments.filter(
+        _scope_filter(user, church) | Q(id__in=team_dept_ids),
+    ).distinct()
 
 
 def get_manageable_departments(user, church=None):
@@ -84,6 +93,103 @@ def get_manageable_departments(user, church=None):
     if is_admin(user):
         return departments
     return departments.filter(_scope_filter(user, church)).distinct()
+
+
+def get_team_manage_scope(user, church=None):
+    """Mapa departamento -> None (gestão plena) ou conjunto de grupos.
+
+    O líder de grupo gerencia apenas os grupos indicados dentro do
+    departamento; quem tem escopo de departamento ou setor (ou ADMIN) gerencia
+    o departamento inteiro.
+    """
+    church = _active_church(user, church)
+    if (
+        church is None
+        or user is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return {}
+    departments = Department.objects.filter(church=church)
+    if is_admin(user):
+        return {
+            dept_id: None
+            for dept_id in departments.values_list('id', flat=True)
+        }
+    scope = {
+        dept_id: None
+        for dept_id in departments.filter(
+            _scope_filter(user, church),
+        ).values_list('id', flat=True)
+    }
+    team_roles = TeamRole.objects.filter(
+        user=user, is_active=True, team__department__church=church,
+    ).values_list('team_id', 'team__department_id')
+    for team_id, dept_id in team_roles:
+        if scope.get(dept_id, set()) is None:
+            continue
+        scope.setdefault(dept_id, set()).add(team_id)
+    return scope
+
+
+def get_managed_teams(user, church=None):
+    """Grupos que o usuário pode editar (departamento inteiro ou grupo)."""
+    church = _active_church(user, church)
+    if (
+        church is None
+        or user is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return Team.objects.none()
+    queryset = Team.objects.filter(department__church=church)
+    if is_admin(user):
+        return queryset
+    full_departments = get_manageable_departments(user, church).values_list(
+        'id', flat=True,
+    )
+    team_ids = TeamRole.objects.filter(
+        user=user, is_active=True, team__department__church=church,
+    ).values_list('team_id', flat=True)
+    return queryset.filter(
+        Q(department_id__in=full_departments) | Q(id__in=team_ids),
+    ).distinct()
+
+
+def get_managed_team_ids(user, church=None):
+    return set(
+        get_managed_teams(user, church).values_list('id', flat=True),
+    )
+
+
+def can_manage_team(user, team):
+    if team is None or user is None:
+        return False
+    church = team.department.church
+    return get_managed_teams(user, church).filter(pk=team.pk).exists()
+
+
+def require_team_manage(user, team, request=None):
+    """Autoriza editar um grupo específico; nega e audita fora do escopo."""
+    if not can_manage_team(user, team):
+        if team is not None:
+            record_scope_denied(
+                actor=user, department=team.department, request=request,
+            )
+        raise ScopeDenied()
+    return True
+
+
+def can_manage_department_people(user, department):
+    """Gerencia o departamento inteiro ou pelo menos um grupo dele."""
+    if department is None or user is None:
+        return False
+    if can_manage_schedule(user, department):
+        return True
+    active_church = _active_church(user)
+    if active_church is None or department.church_id != active_church.id:
+        return False
+    return TeamRole.objects.filter(
+        user=user, is_active=True, team__department=department,
+    ).exists()
 
 
 def require_department_scope(user, department, *, manage=False, request=None):
@@ -124,6 +230,216 @@ def can_manage_schedule(user, department):
     ).exists()
 
 
+def get_scale_coordinator_department_ids(user, church=None):
+    """Departamentos gerenciados pelo usuário designados em funções de culto.
+
+    Qualquer função de culto de uma atividade cujo alvo seja um departamento
+    torna a liderança desse departamento coordenadora da escala da atividade.
+    """
+    church = _active_church(user, church)
+    if (
+        church is None
+        or user is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return set()
+    manageable = set(
+        get_manageable_departments(user, church).values_list('id', flat=True),
+    )
+    if not manageable:
+        return set()
+    return set(
+        ActivityServiceRole.objects.filter(
+            activity__church=church,
+            department_id__in=manageable,
+        ).values_list('department_id', flat=True),
+    )
+
+
+def is_scale_coordinator_in_church(user, church=None):
+    return bool(get_scale_coordinator_department_ids(user, church))
+
+
+def is_activity_scale_coordinator(user, activity):
+    if (
+        activity is None
+        or user is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return False
+    active_church = _active_church(user)
+    if active_church is None or activity.church_id != active_church.id:
+        return False
+    target_ids = ActivityServiceRole.objects.filter(
+        activity=activity,
+        department__isnull=False,
+    ).values_list('department_id', flat=True)
+    for department in Department.objects.filter(
+        church=activity.church, id__in=target_ids,
+    ):
+        if can_manage_schedule(user, department):
+            return True
+    return False
+
+
+def get_activity_scale_scope(user, activity):
+    """Escopo de departamentos para a escala de uma atividade.
+
+    Departamento designado em função de culto coordena a escala inteira;
+    os demais mantêm o escopo normal (departamento/setor/grupo).
+    """
+    if is_activity_scale_coordinator(user, activity):
+        return {
+            dept_id: None
+            for dept_id in Department.objects.filter(
+                church=activity.church,
+            ).values_list('id', flat=True)
+        }
+    return get_team_manage_scope(user, activity.church)
+
+
+def can_manage_scale(user, activity):
+    """Se o usuário pode montar/publicar a escala desta atividade.
+
+    A matriz de permissões exige escopo de departamento, setor ou grupo (ou
+    ADMIN); papéis da igreja sem escopo não editam escala. Quando a escala
+    ainda não tem seções, os departamentos exigidos pela atividade servem de
+    ponto de partida. Liderança de grupo só edita as vagas do seu grupo.
+    """
+    if activity is None:
+        return False
+    active_church = _active_church(user)
+    if active_church is None or activity.church_id != active_church.id:
+        return False
+    if is_admin(user):
+        return True
+    if is_activity_scale_coordinator(user, activity):
+        return True
+
+    scope = get_team_manage_scope(user, active_church)
+    if not scope:
+        return False
+    full_departments = {
+        dept_id for dept_id, teams in scope.items() if teams is None
+    }
+    team_ids = set()
+    for teams in scope.values():
+        if teams:
+            team_ids.update(teams)
+    partial_departments = {
+        dept_id for dept_id, teams in scope.items() if teams is not None
+    }
+
+    scale = Scale.objects.filter(activity=activity).first()
+    if scale is not None and scale.sections.exists():
+        if full_departments and (
+            scale.sections.filter(
+                department_id__in=full_departments,
+            ).exists()
+            or scale.participations.filter(
+                position__department_id__in=full_departments,
+            ).exists()
+        ):
+            return True
+        if partial_departments:
+            if scale.sections.filter(
+                department_id__in=partial_departments,
+            ).exists():
+                return True
+            if activity.positions.filter(
+                Q(team_id__in=team_ids)
+                | Q(team__isnull=True, function__team_id__in=team_ids),
+            ).exists():
+                return True
+        return False
+    if full_departments and activity.departments.filter(
+        department_id__in=full_departments,
+    ).exists():
+        return True
+    if partial_departments and (
+        activity.positions.filter(
+            Q(team_id__in=team_ids)
+            | Q(team__isnull=True, function__team_id__in=team_ids),
+        ).exists()
+        or activity.departments.filter(
+            department_id__in=partial_departments,
+        ).exists()
+    ):
+        return True
+    return False
+
+
+def require_scale_manage(user, activity, department_ids=None, request=None):
+    """Autoriza editar/publicar a escala; audita e nega fora do escopo.
+
+    `department_ids` é o conjunto de departamentos que a requisição pretende
+    alterar. Todos precisam estar no escopo de gestão do usuário (pleno ou de
+    grupo). A validação fina de cada vaga/grupo é feita no serviço de escala.
+    """
+    allowed = can_manage_scale(user, activity)
+    active_church = _active_church(user)
+    if is_activity_scale_coordinator(user, activity):
+        if department_ids is None:
+            allowed = True
+        else:
+            church_departments = set(
+                Department.objects.filter(
+                    church=activity.church,
+                ).values_list('id', flat=True),
+            )
+            allowed = bool(department_ids) and set(department_ids).issubset(
+                church_departments,
+            )
+    elif department_ids is not None and active_church is not None:
+        scope = get_team_manage_scope(user, active_church)
+        allowed = bool(department_ids) and all(
+            department_id in scope
+            for department_id in department_ids
+        )
+    if not allowed:
+        _record_activity_denied(user, activity, request)
+        raise ScopeDenied()
+    return True
+
+
+def can_manage_participation(user, participation):
+    """Se o usuário pode confirmar/registrar ausência desta participação.
+
+    Gestão plena do departamento permite qualquer participação; liderança de
+    grupo só atua nas participações das vagas do seu grupo.
+    """
+    if participation is None or user is None:
+        return False
+    position = participation.position
+    if can_manage_schedule(user, position.department):
+        return True
+    if is_activity_scale_coordinator(user, position.activity):
+        return True
+    if position.team_id:
+        return can_manage_team(user, position.team)
+    if position.function_id and position.function.team_id:
+        return can_manage_team(user, position.function.team)
+    return False
+
+
+def can_manage_group_assignment(user, assignment):
+    """Se o usuário pode confirmar/registrar ausência de um grupo-unidade.
+
+    Mesma regra das participações: gestão plena do departamento, coordenação
+    da atividade ou liderança do próprio grupo.
+    """
+    if assignment is None or user is None:
+        return False
+    department = assignment.scale_section.department
+    if can_manage_schedule(user, department):
+        return True
+    if is_activity_scale_coordinator(user, assignment.scale.activity):
+        return True
+    if assignment.team_id:
+        return can_manage_team(user, assignment.team)
+    return False
+
+
 def can_view_reason(user, absence_notice):
     """Quem pode ler o motivo de uma ausência (matriz de permissões)."""
     if (
@@ -133,7 +449,10 @@ def can_view_reason(user, absence_notice):
     ):
         return False
 
-    department = absence_notice.participation.scale_section.department
+    if absence_notice.participation_id:
+        department = absence_notice.participation.scale_section.department
+    else:
+        department = absence_notice.group_assignment.scale_section.department
     church = department.church
     if is_admin(user):
         return True
@@ -187,6 +506,11 @@ def get_visible_activity_queryset(user, church, queryset=None):
     return queryset.filter(
         Q(departments__department__in=departments)
         | Q(positions__department__in=departments)
+        | Q(
+            scale__group_assignments__scale_section__department__in=(
+                departments
+            ),
+        )
         | Q(
             departments__isnull=True,
             positions__isnull=True,

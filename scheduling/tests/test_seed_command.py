@@ -100,14 +100,14 @@ class SeedSchedulingDemoCommandTests(TestCase):
             )
         }
         self.assertEqual(
-            set(roles), {'Dirigente do culto', 'Preletor', 'Ofertório'},
+            set(roles), {'Dirigente', 'Preletor', 'Ofertório'},
         )
-        self.assertIsNotNone(roles['Dirigente do culto'].department_id)
-        self.assertEqual(roles['Dirigente do culto'].department.name, 'Missões')
+        self.assertIsNotNone(roles['Dirigente'].department_id)
+        self.assertEqual(roles['Dirigente'].department.name, 'Mídia')
         self.assertIsNotNone(
-            roles['Dirigente do culto'].assigned_member_id,
+            roles['Dirigente'].assigned_member_id,
         )
-        self.assertIsNone(roles['Dirigente do culto'].member_id)
+        self.assertIsNone(roles['Dirigente'].member_id)
         self.assertTrue(roles['Preletor'].manual_name)
         self.assertTrue(
             roles['Ofertório'].member_id or roles['Ofertório'].team_id,
@@ -117,7 +117,7 @@ class SeedSchedulingDemoCommandTests(TestCase):
             church=self.church, title='Culto da Noite',
         )
         night_role = ActivityServiceRole.objects.get(
-            activity=night, name='Dirigente do culto',
+            activity=night, name='Dirigente',
         )
         self.assertEqual(night_role.department.name, 'Mocidade')
         self.assertIsNone(night_role.assigned_member_id)
@@ -126,7 +126,7 @@ class SeedSchedulingDemoCommandTests(TestCase):
             church=self.church, title='Conferência Fictícia',
         )
         conference_role = ActivityServiceRole.objects.get(
-            activity=conference, name='Dirigente do culto',
+            activity=conference, name='Dirigente',
         )
         self.assertIsNotNone(conference_role.member_id)
         self.assertIsNone(conference_role.department_id)

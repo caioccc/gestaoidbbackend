@@ -318,6 +318,58 @@ class Team(models.Model):
         return f'{self.name} ({self.department.name})'
 
 
+class TeamRole(models.Model):
+    """Liderança de um grupo (equipe) do departamento.
+
+    Permite que cada grupo tenha liderança própria, inclusive quando o
+    departamento não tem uma liderança única. O escopo do líder de grupo é
+    restrito ao(s) seu(s) grupo(s): pessoas, funções e vagas do grupo,
+    mantendo a leitura da escala geral do departamento.
+    """
+
+    class Role(models.TextChoices):
+        LEADER = 'LEADER', 'Líder do grupo'
+        COORDINATOR = 'COORDINATOR', 'Coordenação do grupo'
+
+    team = models.ForeignKey(
+        Team,
+        on_delete=models.CASCADE,
+        related_name='roles',
+        verbose_name='Equipe',
+    )
+    user = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.CASCADE,
+        related_name='scheduling_team_roles',
+        verbose_name='Usuário',
+    )
+    role = models.CharField(
+        'Papel', max_length=20, choices=Role.choices, default=Role.LEADER,
+    )
+    is_active = models.BooleanField('Ativo', default=True)
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Liderança de Grupo'
+        verbose_name_plural = 'Lideranças de Grupo'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['team', 'user', 'role'],
+                name='sched_unique_team_role',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['user', 'is_active'],
+                name='sched_teamrole_user_active',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.user} — {self.team} ({self.get_role_display()})'
+
+
 class DepartmentFunction(models.Model):
     """Função operacional de um departamento."""
 
@@ -336,7 +388,6 @@ class DepartmentFunction(models.Model):
         verbose_name='Equipe',
     )
     name = models.CharField('Nome', max_length=120)
-    requires_competency = models.BooleanField('Exige competência', default=True)
     is_active = models.BooleanField('Ativa', default=True)
     sort_order = models.PositiveIntegerField('Ordem', default=0)
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
@@ -348,8 +399,14 @@ class DepartmentFunction(models.Model):
         ordering = ['sort_order', 'name']
         constraints = [
             models.UniqueConstraint(
+                fields=['department', 'team', 'name'],
+                condition=models.Q(team__isnull=False),
+                name='sched_unique_function_department_team_name',
+            ),
+            models.UniqueConstraint(
                 fields=['department', 'name'],
-                name='sched_unique_function_department_name',
+                condition=models.Q(team__isnull=True),
+                name='sched_unique_function_department_name_no_team',
             ),
         ]
 
@@ -369,6 +426,15 @@ class Collaborator(models.Model):
         on_delete=models.CASCADE,
         related_name='collaborators',
         verbose_name='Departamento',
+    )
+    team = models.ForeignKey(
+        Team,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='collaborators',
+        verbose_name='Equipe',
+        help_text='Grupo do departamento; vazio fica no Geral sem função.',
     )
     member = models.ForeignKey(
         'accounts.Member',
@@ -578,9 +644,15 @@ class ActivityPosition(models.Model):
     )
     function = models.ForeignKey(
         DepartmentFunction,
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='positions',
         verbose_name='Função',
+    )
+    function_name = models.CharField(
+        'Nome da função (histórico)', max_length=120, blank=True, default='',
+        help_text='Cópia do nome para preservar escalas antigas após exclusão.',
     )
     team = models.ForeignKey(
         Team,
@@ -589,6 +661,10 @@ class ActivityPosition(models.Model):
         blank=True,
         related_name='positions',
         verbose_name='Equipe',
+    )
+    team_name = models.CharField(
+        'Nome do grupo (histórico)', max_length=120, blank=True, default='',
+        help_text='Cópia do nome do grupo para preservar o histórico.',
     )
     required_count = models.PositiveIntegerField(
         'Quantidade exigida', default=1,
@@ -618,7 +694,10 @@ class ActivityPosition(models.Model):
         ]
 
     def __str__(self):
-        return f'{self.activity.title} — {self.function.name}'
+        function_name = (
+            self.function.name if self.function_id else self.function_name
+        )
+        return f'{self.activity.title} — {function_name}'
 
 
 class ActivityServiceRole(models.Model):
@@ -647,6 +726,10 @@ class ActivityServiceRole(models.Model):
         blank=True,
         related_name='service_roles',
         verbose_name='Equipe',
+    )
+    team_name = models.CharField(
+        'Nome do grupo (histórico)', max_length=120, blank=True, default='',
+        help_text='Cópia do nome do grupo quando ele é excluído.',
     )
     department = models.ForeignKey(
         Department,
@@ -690,6 +773,7 @@ class ActivityServiceRole(models.Model):
                 condition=(
                     Q(member__isnull=False)
                     | Q(team__isnull=False)
+                    | ~Q(team_name='')
                     | Q(department__isnull=False)
                     | ~Q(manual_name='')
                 ),
@@ -718,6 +802,7 @@ class Scale(models.Model):
         'Situação', max_length=10, choices=Status.choices, default=Status.DRAFT,
     )
     version = models.PositiveIntegerField('Versão', default=0)
+    notes = models.TextField('Observações', blank=True, default='')
     published_at = models.DateTimeField('Publicada em', null=True, blank=True)
     created_by = models.ForeignKey(
         'accounts.User',
@@ -788,6 +873,111 @@ class ScaleSection(models.Model):
         return f'{self.scale.activity.title} — {self.department.name}'
 
 
+class GroupAssignment(models.Model):
+    """Grupo (equipe) escalado como unidade em uma atividade.
+
+    Representa "Louvor · Grupo Águia da Paz — confirmado": sem pessoas
+    nominais nem quantidade. Coexiste com as vagas por função na mesma
+    atividade. A confirmação é registrada pela liderança (grupo, departamento
+    ou coordenação da atividade).
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'PENDING', 'Aguardando confirmação'
+        CONFIRMED = 'CONFIRMED', 'Confirmado'
+        ABSENCE_NOTICED = 'ABSENCE_NOTICED', 'Ausência avisada'
+
+    class Source(models.TextChoices):
+        APP = 'APP', 'Aplicativo'
+        LEADER = 'LEADER', 'Registrada pelo líder'
+
+    scale = models.ForeignKey(
+        Scale,
+        on_delete=models.CASCADE,
+        related_name='group_assignments',
+        verbose_name='Escala',
+    )
+    scale_section = models.ForeignKey(
+        ScaleSection,
+        on_delete=models.CASCADE,
+        related_name='group_assignments',
+        verbose_name='Seção',
+    )
+    team = models.ForeignKey(
+        Team,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='group_assignments',
+        verbose_name='Equipe',
+    )
+    team_name = models.CharField(
+        'Nome do grupo (histórico)', max_length=120, blank=True, default='',
+        help_text='Cópia do nome para preservar o histórico após exclusão.',
+    )
+    status = models.CharField(
+        'Situação', max_length=20, choices=Status.choices,
+        default=Status.PENDING,
+    )
+    source = models.CharField(
+        'Origem da resposta', max_length=10, choices=Source.choices,
+        default=Source.APP,
+    )
+    confirmed_by = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='scheduling_group_assignments_confirmed',
+        verbose_name='Confirmado por',
+    )
+    confirmed_at = models.DateTimeField(
+        'Confirmado em', null=True, blank=True,
+    )
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Grupo Escalado'
+        verbose_name_plural = 'Grupos Escalados'
+        ordering = ['id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['scale_section', 'team'],
+                condition=Q(team__isnull=False),
+                name='sched_unique_group_assignment_team',
+            ),
+            models.UniqueConstraint(
+                fields=['scale_section', 'team_name'],
+                condition=Q(team__isnull=True) & ~Q(team_name=''),
+                name='sched_unique_group_assignment_team_name',
+            ),
+            models.CheckConstraint(
+                condition=Q(team__isnull=False) | ~Q(team_name=''),
+                name='sched_group_assignment_requires_team',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['scale', 'status'],
+                name='sched_groupassign_scale_stat',
+            ),
+        ]
+
+    def clean(self):
+        """Garante que seção e escala descrevem a mesma atividade."""
+        super().clean()
+        if self.scale_id and self.scale_section_id:
+            if self.scale_section.scale_id != self.scale_id:
+                raise ValidationError({
+                    'scale_section': 'A seção deve pertencer à mesma escala.',
+                })
+
+    def __str__(self):
+        team = self.team.name if self.team_id else self.team_name
+        return f'{team} — {self.scale.activity.title}'
+
+
 class Participation(models.Model):
     """Participação de uma pessoa em uma função/atividade."""
 
@@ -822,9 +1012,15 @@ class Participation(models.Model):
     )
     collaborator = models.ForeignKey(
         Collaborator,
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='participations',
         verbose_name='Colaborador',
+    )
+    collaborator_name = models.CharField(
+        'Nome da pessoa (histórico)', max_length=150, blank=True, default='',
+        help_text='Cópia do nome para preservar o histórico após exclusão.',
     )
     status = models.CharField(
         'Situação', max_length=20, choices=Status.choices,
@@ -890,7 +1086,8 @@ class Participation(models.Model):
             })
 
     def __str__(self):
-        return f'{self.collaborator} — {self.scale.activity.title}'
+        person = self.collaborator or self.collaborator_name
+        return f'{person} — {self.scale.activity.title}'
 
 
 class AbsenceNotice(models.Model):
@@ -910,8 +1107,18 @@ class AbsenceNotice(models.Model):
     participation = models.OneToOneField(
         Participation,
         on_delete=models.CASCADE,
+        null=True,
+        blank=True,
         related_name='absence_notice',
         verbose_name='Participação',
+    )
+    group_assignment = models.OneToOneField(
+        GroupAssignment,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='absence_notice',
+        verbose_name='Grupo escalado',
     )
     requested_by = models.ForeignKey(
         'accounts.User',
@@ -962,6 +1169,15 @@ class AbsenceNotice(models.Model):
     class Meta:
         verbose_name = 'Aviso de Ausência'
         verbose_name_plural = 'Avisos de Ausência'
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(participation__isnull=False, group_assignment__isnull=True)
+                    | Q(participation__isnull=True, group_assignment__isnull=False)
+                ),
+                name='sched_absence_requires_one_target',
+            ),
+        ]
         indexes = [
             models.Index(
                 fields=['status', 'deadline'],
@@ -974,7 +1190,8 @@ class AbsenceNotice(models.Model):
         ]
 
     def __str__(self):
-        return f'Ausência — {self.participation}'
+        target = self.participation or self.group_assignment
+        return f'Ausência — {target}'
 
 
 class Coverage(models.Model):
@@ -1019,6 +1236,10 @@ class Coverage(models.Model):
         blank=True,
         related_name='coverages',
         verbose_name='Colaborador substituto',
+    )
+    substitute_collaborator_name = models.CharField(
+        'Nome do substituto (histórico)', max_length=150, blank=True,
+        default='',
     )
     approved_by = models.ForeignKey(
         'accounts.User',
@@ -1080,9 +1301,14 @@ class CoverageInvite(models.Model):
     )
     collaborator = models.ForeignKey(
         Collaborator,
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='coverage_invites',
         verbose_name='Colaborador',
+    )
+    collaborator_name = models.CharField(
+        'Nome da pessoa (histórico)', max_length=150, blank=True, default='',
     )
     status = models.CharField(
         'Situação', max_length=10, choices=Status.choices,
@@ -1110,7 +1336,8 @@ class CoverageInvite(models.Model):
         ]
 
     def __str__(self):
-        return f'{self.collaborator} — {self.coverage}'
+        person = self.collaborator or self.collaborator_name
+        return f'{person} — {self.coverage}'
 
 
 class LegacyScale(models.Model):

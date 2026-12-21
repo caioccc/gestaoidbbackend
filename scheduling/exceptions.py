@@ -50,24 +50,32 @@ class TimeConflict(SchedulingError):
     default_message = 'Esta pessoa já tem outra escala no mesmo horário.'
 
 
-class CompetencyRequired(SchedulingError):
-    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
-    code = 'scheduling.competency_required'
-    default_message = (
-        'Esta função exige uma competência que a pessoa ainda não possui.'
-    )
-
-
 class ScaleNotPublished(SchedulingError):
     status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
     code = 'scheduling.scale_not_published'
     default_message = 'A escala ainda não foi publicada.'
 
 
+class ParticipationNotConfirmed(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.participation_not_confirmed'
+    default_message = (
+        'Esta participação não está confirmada para ser desfeita.'
+    )
+
+
+class GroupAssignmentNotConfirmed(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.group_assignment_not_confirmed'
+    default_message = (
+        'Este grupo não está confirmado para ser desfeito.'
+    )
+
+
 class AbsenceAlreadyOpen(SchedulingError):
     status_code = status.HTTP_409_CONFLICT
     code = 'scheduling.absence_already_open'
-    default_message = 'Já existe um aviso de ausência para esta participação.'
+    default_message = 'Já existe um aviso de ausência registrado.'
 
 
 class CoverageClosed(SchedulingError):
@@ -100,3 +108,34 @@ class ActiveChurchRequired(SchedulingError):
     status_code = status.HTTP_400_BAD_REQUEST
     code = 'scheduling.active_church_required'
     default_message = 'Selecione uma igreja ativa antes de continuar.'
+
+
+class FunctionMustBeInactive(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.function_must_be_inactive'
+    default_message = (
+        'Desative a função antes de excluí-la definitivamente.'
+    )
+
+
+class TeamMustBeInactive(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.team_must_be_inactive'
+    default_message = 'Desative o grupo antes de excluí-lo definitivamente.'
+
+
+class TeamFunctionNameConflict(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.team_function_name_conflict'
+    default_message = (
+        'Já existe uma função com este nome no departamento. '
+        'Ajuste o nome antes de excluir o grupo.'
+    )
+
+
+class CollaboratorMustBeInactive(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.collaborator_must_be_inactive'
+    default_message = (
+        'Desative a pessoa antes de excluí-la definitivamente.'
+    )
