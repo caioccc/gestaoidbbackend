@@ -4822,6 +4822,100 @@ class PublicMemberFormAndQrTests(BaseChurchTestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_public_form_get_exposes_leader_area_options(self):
+        area = MinistryArea.objects.create(church=self.sede, name='Louvor')
+        MinistryArea.objects.create(church=self.congregation, name='Alheia')
+        church_hash = self.sede.ensure_member_form_hash()
+        self.sede.save(update_fields=['member_form_hash'])
+        resp = APIClient().get(reverse('public-member-form', args=[church_hash]))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['leader_area_options'], [{'id': area.pk, 'name': 'Louvor'}])
+
+    def test_public_completion_prefill_and_update_gender_and_leader_area(self):
+        area = MinistryArea.objects.create(church=self.sede, name='Ensino')
+        self.member.gender = Member.Gender.FEMININO
+        self.member.is_leader = True
+        self.member.leader_area = area
+        self.member.save(update_fields=['gender', 'is_leader', 'leader_area'])
+        resp = APIClient().get(
+            reverse('public-member-form', args=[self.member.form_completion_hash])
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['prefill']['gender'], 'F')
+        self.assertTrue(resp.data['prefill']['is_leader'])
+        self.assertEqual(resp.data['prefill']['leader_area'], area.pk)
+
+        resp = self._submit(
+            self.member.form_completion_hash,
+            gender='M',
+            is_leader=False,
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.gender, 'M')
+        self.assertFalse(self.member.is_leader)
+        self.assertIsNone(self.member.leader_area)
+        self.assertEqual(self.member.leader_area_other, '')
+
+    def test_public_candidate_approval_applies_gender_and_leader_area(self):
+        area = MinistryArea.objects.create(church=self.sede, name='Louvor')
+        church_hash = self.sede.ensure_member_form_hash()
+        self.sede.save(update_fields=['member_form_hash'])
+        resp = self._submit(
+            church_hash,
+            name='Candidato Líder',
+            gender='M',
+            is_leader=True,
+            leader_area=area.pk,
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        sub = MemberSubmission.objects.get(pk=resp.data['id'])
+        self.assertEqual(sub.data['leader_area'], area.pk)
+        self.assertEqual(sub.data['leader_area_name'], 'Louvor')
+        approval = self._client(self.pastor).post(
+            reverse('member-submission-review', args=[sub.pk]),
+            {'action': 'approve'},
+            format='json',
+        )
+        self.assertEqual(approval.status_code, status.HTTP_200_OK)
+        created = Member.objects.get(name='Candidato Líder')
+        self.assertEqual(created.gender, 'M')
+        self.assertTrue(created.is_leader)
+        self.assertEqual(created.leader_area_id, area.pk)
+
+    def test_public_submission_validates_leader_area(self):
+        church_hash = self.sede.ensure_member_form_hash()
+        self.sede.save(update_fields=['member_form_hash'])
+        resp = self._submit(church_hash, is_leader=True, leader_area='')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        alien = MinistryArea.objects.create(church=self.congregation, name='Alheia')
+        resp = self._submit(church_hash, is_leader=True, leader_area=alien.pk)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        resp = self._submit(
+            church_hash,
+            name='Líder Outra Área',
+            gender='F',
+            is_leader=True,
+            leader_area='__OTHER__',
+            leader_area_other='Mídias',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        sub = MemberSubmission.objects.get(pk=resp.data['id'])
+        self.assertIsNone(sub.data['leader_area'])
+        self.assertEqual(sub.data['leader_area_other'], 'Mídias')
+        approval = self._client(self.pastor).post(
+            reverse('member-submission-review', args=[sub.pk]),
+            {'action': 'approve'},
+            format='json',
+        )
+        self.assertEqual(approval.status_code, status.HTTP_200_OK)
+        created = Member.objects.get(name='Líder Outra Área')
+        self.assertTrue(created.is_leader)
+        self.assertIsNone(created.leader_area)
+        self.assertEqual(created.leader_area_other, 'Mídias')
+
 class ChurchPublicLinkTests(BaseChurchTestCase):
     """Agregador de links público por igreja (painel + página pública)."""
 

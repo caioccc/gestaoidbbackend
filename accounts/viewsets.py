@@ -3683,6 +3683,10 @@ class PublicMemberFormView(APIView):
                 'city': church.city,
                 'state': church.state,
             },
+            'leader_area_options': [
+                {'id': area.id, 'name': area.name}
+                for area in MinistryArea.objects.filter(church=church).order_by('name')
+            ],
         }
         if resolved['member'] is not None:
             meta['member_name'] = resolved['member'].name
@@ -3698,7 +3702,9 @@ class PublicMemberFormView(APIView):
         resolved = self._resolve(hash)
         if resolved is None:
             raise NotFound('Formulário não encontrado.')
-        serializer = PublicSubmissionSerializer(data=request.data)
+        serializer = PublicSubmissionSerializer(
+            data=request.data, context={'church': resolved['church']},
+        )
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data['data']
         if resolved['mode'] == 'completion':
@@ -4201,12 +4207,15 @@ class MemberSubmissionReviewView(APIView):
             return
         member_kwargs = {k: v for k, v in data.items() if k in (
             'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-            'born_in_city', 'born_in_state', 'profession',
+            'born_in_city', 'born_in_state', 'profession', 'gender',
+            'is_leader', 'leader_area_other',
             'education_level', 'marital_status', 'marriage_date',
             'father_name', 'mother_name', 'church_entry',
             'church_entry_other', 'street', 'number', 'complement',
             'neighborhood', 'city', 'state', 'cep', 'notes',
         )}
+        if 'leader_area' in data:
+            member_kwargs['leader_area_id'] = data['leader_area']
         if photo_file is not None:
             member_kwargs['photo'] = photo_file
         submission.member = Member.objects.create(

@@ -2301,13 +2301,17 @@ class PublicMemberFormPrefillSerializer(serializers.ModelSerializer):
     baptism_date = serializers.DateField(format='%Y-%m-%d', read_only=True)
     marriage_date = serializers.DateField(format='%Y-%m-%d', read_only=True)
     photo = MemberPhotoField(read_only=True)
+    leader_area = serializers.IntegerField(
+        source='leader_area_id', read_only=True, allow_null=True,
+    )
     relatives = PublicMemberRelativeSerializer(many=True, read_only=True)
 
     class Meta:
         model = Member
         fields = [
             'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-            'born_in_city', 'born_in_state', 'profession', 'education_level',
+            'born_in_city', 'born_in_state', 'profession', 'gender',
+            'is_leader', 'leader_area', 'leader_area_other', 'education_level',
             'marital_status', 'marriage_date', 'father_name', 'mother_name',
             'church_entry', 'church_entry_other', 'street', 'number', 'complement',
             'neighborhood', 'city', 'state', 'cep', 'latitude', 'longitude',
@@ -2354,6 +2358,9 @@ class PublicMemberFormSerializer(serializers.Serializer):
     member_name = serializers.CharField(read_only=True, default=None)
     card_number = serializers.CharField(read_only=True, default=None)
     qr_hash = serializers.CharField(read_only=True, allow_null=True, default=None)
+    leader_area_options = serializers.ListField(
+        child=serializers.DictField(), read_only=True, default=list,
+    )
     prefill = PublicMemberFormPrefillSerializer(
         read_only=True, required=False, allow_null=True,
     )
@@ -2504,7 +2511,50 @@ class PublicSubmissionSerializer(serializers.Serializer):
                 })
         data['relatives'] = clean_relatives
 
+        gender = (data.get('gender') or '').strip().upper()
+        if gender and gender not in Member.Gender.values:
+            raise serializers.ValidationError(
+                {'data': [f'Gênero inválido: {gender}.']}
+            )
+
+        raw_leader = data.get('is_leader')
+        is_leader = (
+            raw_leader if isinstance(raw_leader, bool)
+            else str(raw_leader or '').lower() in ('true', '1')
+        )
+        leader_area = data.get('leader_area')
+        leader_area_other = (data.get('leader_area_other') or '').strip()
+        leader_area_name = ''
+        church = self.context.get('church')
+        if not is_leader:
+            leader_area = None
+            leader_area_other = ''
+        elif leader_area in (None, '', '__OTHER__'):
+            leader_area = None
+            if not leader_area_other:
+                raise serializers.ValidationError(
+                    {'data': ['Selecione a área de liderança ou informe outra área.']}
+                )
+        else:
+            area_qs = MinistryArea.objects.filter(pk=leader_area)
+            if church is not None:
+                area_qs = area_qs.filter(church=church)
+            area = area_qs.first()
+            if area is None:
+                raise serializers.ValidationError(
+                    {'data': ['Área de liderança inválida.']}
+                )
+            leader_area = area.pk
+            leader_area_name = area.name
+            leader_area_other = ''
+
         data = {k: (data.get(k) or '') for k in PUBLIC_SUBMISSION_FIELDS}
+        data['gender'] = gender
+        data['is_leader'] = is_leader
+        data['leader_area'] = leader_area
+        data['leader_area_other'] = leader_area_other
+        if leader_area_name or leader_area_other:
+            data['leader_area_name'] = leader_area_name or leader_area_other
         if notes := data.get('notes'):
             data['notes'] = notes
         if photo := data.get('photo'):
