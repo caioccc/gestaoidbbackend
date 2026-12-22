@@ -303,6 +303,7 @@ class ChurchMembership(models.Model):
         ADMIN_TECNICO = 'ADMIN_TECNICO', 'Administrador(a) Técnico(a)'
         LIDER_GERAL_GC = 'LIDER_GERAL_GC', 'Líder Geral de GCs'
         LIDER_GC = 'LIDER_GC', 'Líder de GC Específico'
+        LIDER = 'LIDER', 'Líder'
 
     user = models.ForeignKey(
         'User',

@@ -1191,7 +1191,10 @@ def visitor_waiting_days(visitor, today=None):
     return max((today - entered).days, 0)
 
 
-def compute_church_alerts(church, today=None, include_loans=False, visitor_scope=None):
+def compute_church_alerts(
+    church, today=None, include_loans=False, visitor_scope=None,
+    include_library_loans=False,
+):
     """Alerta computado da igreja ativa: aniversários e validade da carteirinha.
 
     Devolve lista de dicionários (já serializáveis):
@@ -1384,6 +1387,33 @@ def compute_church_alerts(church, today=None, include_loans=False, visitor_scope
                 'loan_id': loan.id,
                 'item_id': loan.item_id,
                 'item_name': loan.item.name,
+            'borrower_name': loan.borrower_display,
+            'date': loan.expected_return.isoformat(),
+        })
+
+    if include_library_loans and church is not None:
+        from library.models import BookLoan
+
+        open_book_loans = (
+            BookLoan.objects.filter(church=church, returned_at__isnull=True)
+            .select_related('book', 'member')
+        )
+        for loan in open_book_loans:
+            if loan.expected_return == today:
+                alert_type = 'library_loan_return_today'
+            elif loan.expected_return < today:
+                alert_type = 'library_loan_return_overdue'
+            elif loan.expected_return <= today + datetime.timedelta(
+                days=ALERT_UPCOMING_DAYS - 1,
+            ):
+                alert_type = 'library_loan_return_soon'
+            else:
+                continue
+            alerts.append({
+                'type': alert_type,
+                'loan_id': loan.id,
+                'book_id': loan.book_id,
+                'book_title': loan.book.title,
                 'borrower_name': loan.borrower_display,
                 'date': loan.expected_return.isoformat(),
             })

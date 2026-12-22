@@ -4,9 +4,10 @@ from datetime import date, time
 from decimal import Decimal
 from io import StringIO
 
+from django.core.management.base import CommandError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from accounts.factories import (
@@ -21,11 +22,14 @@ from .models import (
     AvaliacaoCFO,
     CFOAttendance,
     CFOCertificate,
+    CFOCertificateTemplate,
     CFOEnrollment,
     CFOEnrollmentDocument,
     CFOEnrollmentLink,
     CFOLesson,
+    CFOMaterial,
     CFOMembership,
+    CFONotice,
     CursoCFO,
     DisciplinaCFO,
     NotaCFO,
@@ -1314,3 +1318,211 @@ class CFOPublicEnrollmentTests(CFOTestCase):
         self.auth(self.student_user)
         blocked = self.client.get(url)
         self.assertIn(blocked.status_code, (403, 404))
+
+
+class CFOSeedDemoCommandTests(CFOTestCase):
+    def setUp(self):
+        super().setUp()
+        self.seed_users = [
+            make_user(
+                'pastor-seed@example.invalid',
+                church=self.church,
+                name='Pastor Seed',
+            ),
+            make_user(
+                'professor-seed-1@example.invalid',
+                church=self.church,
+                name='Professor Seed 1',
+            ),
+            make_user(
+                'professor-seed-2@example.invalid',
+                church=self.church,
+                name='Professor Seed 2',
+            ),
+        ]
+        add_membership(
+            self.seed_users[0], self.church, ChurchMembership.Role.PASTOR,
+        )
+        for user in self.seed_users[1:]:
+            add_membership(
+                user, self.church, ChurchMembership.Role.PROFESSOR_CFO,
+            )
+        self.addCleanup(self._delete_seed_materials)
+
+    def _delete_seed_materials(self):
+        for material in CFOMaterial.objects.filter(
+            church=self.church,
+            title__startswith='[DEMO CFO]',
+        ):
+            if material.file:
+                material.file.delete(save=False)
+
+    @override_settings(DEBUG=True)
+    def test_seed_creates_complete_demo_and_is_idempotent(self):
+        call_command(
+            'seed_cfo_demo',
+            church_id=self.church.pk,
+            stdout=StringIO(),
+        )
+        polo = PoloCFO.objects.get(
+            church=self.church,
+            name='[DEMO CFO] Polo Local',
+        )
+        turma = TurmaCFO.objects.get(
+            church=self.church,
+            name='[DEMO CFO] Turma 2026-2027',
+        )
+
+        self.assertEqual(
+            CursoCFO.objects.filter(
+                church=self.church,
+                name__startswith='[DEMO CFO]',
+            ).count(),
+            3,
+        )
+        self.assertEqual(
+            DisciplinaCFO.objects.filter(
+                church=self.church,
+                name__startswith='[DEMO CFO]',
+            ).count(),
+            11,
+        )
+        self.assertEqual(
+            CFOEnrollment.objects.filter(church=self.church, turma=turma).count(),
+            40,
+        )
+        demo_enrollments = list(
+            CFOEnrollment.objects.filter(church=self.church, turma=turma)
+        )
+        self.assertTrue(all(enrollment.member_id is None for enrollment in demo_enrollments))
+        self.assertTrue(
+            all(not enrollment.phone and not enrollment.email for enrollment in demo_enrollments)
+        )
+        self.assertTrue(
+            all(enrollment.full_name.startswith('[DEMO CFO]') for enrollment in demo_enrollments)
+        )
+        self.assertEqual(
+            TurmaDisciplinaCFO.objects.filter(turma=turma).count(),
+            5,
+        )
+        self.assertEqual(
+            CFOLesson.objects.filter(church=self.church, turma=turma).count(),
+            8,
+        )
+        self.assertEqual(
+            CFOAttendance.objects.filter(lesson__turma=turma).count(),
+            8 * 40,
+        )
+        self.assertEqual(
+            AvaliacaoCFO.objects.filter(church=self.church).count(),
+            5 * 2,
+        )
+        self.assertEqual(
+            NotaCFO.objects.filter(avaliacao__church=self.church).count(),
+            5 * 2 * 40,
+        )
+        self.assertEqual(
+            CFOMaterial.objects.filter(church=self.church).count(),
+            4,
+        )
+        self.assertEqual(
+            CFONotice.objects.filter(church=self.church).count(),
+            4,
+        )
+        self.assertEqual(
+            CFOCertificateTemplate.objects.filter(church=self.church).count(),
+            1,
+        )
+        self.assertEqual(
+            CFOCertificate.objects.filter(
+                church=self.church,
+                enrollment__turma=turma,
+            ).count(),
+            4,
+        )
+        self.assertTrue(
+            all(
+                certificate.student_name.startswith('[DEMO CFO]')
+                and certificate.member_id is None
+                and not certificate.cpf
+                for certificate in CFOCertificate.objects.filter(
+                    church=self.church,
+                    enrollment__turma=turma,
+                )
+            )
+        )
+        self.assertEqual(
+            CFOMembership.objects.filter(
+                church=self.church,
+                role__in=[
+                    CFOMembership.Role.DIRETOR_CFO,
+                    CFOMembership.Role.LIDER_CFO,
+                    CFOMembership.Role.PROFESSOR_CFO,
+                ],
+            ).count(),
+            4,
+        )
+        self.assertEqual(
+            CFOMembership.objects.filter(
+                church=self.church,
+                role__in=[
+                    CFOMembership.Role.DIRETOR_CFO,
+                    CFOMembership.Role.LIDER_CFO,
+                    CFOMembership.Role.PROFESSOR_CFO,
+                ],
+                scope_turmas=turma,
+            ).count(),
+            4,
+        )
+        self.assertTrue(
+            all(
+                material.file
+                and material.file.storage.exists(material.file.name)
+                for material in CFOMaterial.objects.filter(church=self.church)
+            )
+        )
+        self.assertEqual(polo.turmas.filter(pk=turma.pk).count(), 1)
+
+        call_command(
+            'seed_cfo_demo',
+            church_id=self.church.pk,
+            stdout=StringIO(),
+        )
+        self.assertEqual(
+            CFOEnrollment.objects.filter(church=self.church, turma=turma).count(),
+            40,
+        )
+        self.assertEqual(
+            CFOLesson.objects.filter(church=self.church, turma=turma).count(),
+            8,
+        )
+        self.assertEqual(
+            CFOAttendance.objects.filter(lesson__turma=turma).count(),
+            8 * 40,
+        )
+        self.assertEqual(
+            CFOCertificate.objects.filter(
+                church=self.church,
+                enrollment__turma=turma,
+            ).count(),
+            4,
+        )
+        self.assertEqual(
+            CFOMaterial.objects.filter(church=self.church).count(),
+            4,
+        )
+
+    @override_settings(DEBUG=False)
+    def test_seed_refuses_non_debug_environment(self):
+        with self.assertRaises(CommandError):
+            call_command(
+                'seed_cfo_demo',
+                church_id=self.church.pk,
+                stdout=StringIO(),
+            )
+        self.assertFalse(
+            PoloCFO.objects.filter(
+                church=self.church,
+                name='[DEMO CFO] Polo Local',
+            ).exists()
+        )

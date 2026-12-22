@@ -1361,7 +1361,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = MemberSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'LIDER')]
     pagination_class = None
 
     def get_permissions(self):
@@ -1375,14 +1375,14 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         é liberado nelas de forma pontual nos respectivos decorators.
         """
         if self.action == 'alerts':
-            return [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')()]
+            return [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')()]
         if self.action in ('create', 'update', 'partial_update', 'destroy'):
             return [IsChurchRole(
-                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'MEMBRO', 'LIDER_GC',
+                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER', 'MEMBRO', 'LIDER_GC',
             )()]
         if self.request and self.request.method in SAFE_METHODS:
             return [IsChurchRole(
-                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'MEMBRO', 'LIDER_GC',
+                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'LIDER', 'MEMBRO', 'LIDER_GC',
             )()]
         return super().get_permissions()
 
@@ -1574,7 +1574,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
     @action(
         detail=False, methods=['get'], url_path='disciplers',
         permission_classes=[IsChurchRole(
-            'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'MEMBRO',
+            'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'LIDER', 'MEMBRO',
         )],
     )
     def disciplers(self, request):
@@ -1606,7 +1606,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
 
     @action(
         detail=True, methods=['post'], url_path='prepare-whatsapp',
-        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'MEMBRO')],
+        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER', 'MEMBRO')],
     )
     def prepare_whatsapp(self, request, pk=None):
         """Prepara uma mensagem semiautomática de WhatsApp para o membro.
@@ -1675,7 +1675,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
 
     @action(
         detail=True, methods=['patch'], url_path='stage',
-        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'MEMBRO')],
+        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER', 'MEMBRO')],
     )
     def stage(self, request, pk=None):
         """Move o membro entre os estágios do funil pastoral."""
@@ -1707,7 +1707,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
 class MemberImportInspectView(APIView):
     """Inspeciona a planilha do rol e sugere o mapeamento de colunas."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         file = request.FILES.get('file')
@@ -1727,7 +1727,7 @@ class MemberImportInspectView(APIView):
 class MemberImportView(APIView):
     """Importa o rol de membros (dry_run=1 apenas simula, sem gravar)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         file = request.FILES.get('file')
@@ -1762,14 +1762,14 @@ class MessageTemplateViewSet(viewsets.ModelViewSet):
     """CRUD dos modelos de mensagem da igreja ativa (Secretaria/Pastor)."""
 
     serializer_class = MessageTemplateSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_permissions(self):
         # MEMBRO sem cargo consulta os modelos ativos para usar o fluxo de
         # WhatsApp do funil; a gestão (criar/editar/apagar) segue da equipe.
         if self.request and self.request.method in SAFE_METHODS:
-            return [IsChurchRole('PASTOR', 'SECRETARIA', 'MEMBRO')()]
+            return [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER', 'MEMBRO')()]
         return super().get_permissions()
 
     def get_serializer_context(self):
@@ -1790,7 +1790,7 @@ class MinistryAreaViewSet(viewsets.ModelViewSet):
     """CRUD das áreas de atuação da igreja ativa (Secretaria/Pastor/Admin)."""
 
     serializer_class = MinistryAreaSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -1812,7 +1812,7 @@ class StorageLocationViewSet(OptionalPaginationMixin, viewsets.ModelViewSet):
     """CRUD dos locais de armazenamento da igreja ativa."""
 
     serializer_class = StorageLocationSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -1839,7 +1839,7 @@ class MaterialItemViewSet(OptionalPaginationMixin, viewsets.ModelViewSet):
     """
 
     serializer_class = MaterialItemSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -1897,7 +1897,7 @@ class LoanViewSet(OptionalPaginationMixin, viewsets.ModelViewSet):
     """
 
     serializer_class = LoanSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -2466,7 +2466,7 @@ class ChurchPublicLinkViewSet(viewsets.ModelViewSet):
     """CRUD de links públicos da igreja ativa (PASTOR / SECRETARIA)."""
 
     serializer_class = ChurchPublicLinkSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     DEFAULT_LINKS = (
@@ -2709,7 +2709,7 @@ def _card_link_staff_link(request, pk):
 class MemberCardLinkOptionsView(APIView):
     """Opções de compartilhamento da carteirinha (somente staff autorizado)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def get(self, request, pk, church_pk=None):
         member = _card_link_staff_member(request, pk, church_pk)
@@ -2719,7 +2719,7 @@ class MemberCardLinkOptionsView(APIView):
 class MemberCardLinkCreateView(APIView):
     """Gera o link e a mensagem de WhatsApp; devolve o token apenas aqui."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def post(self, request, pk, church_pk=None):
         member = _card_link_staff_member(request, pk, church_pk)
@@ -2764,7 +2764,7 @@ class MemberCardLinkCreateView(APIView):
 class CardLinkMarkSentView(APIView):
     """Marca o envio manual (idempotente); não afirma entrega pelo WhatsApp."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def post(self, request, pk):
         link = _card_link_staff_link(request, pk)
@@ -2786,7 +2786,7 @@ class CardLinkMarkSentView(APIView):
 class CardLinkRevokeView(APIView):
     """Revoga o link e a sessão; a próxima abertura mostra a página genérica."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def post(self, request, pk):
         link = _card_link_staff_link(request, pk)
@@ -3178,7 +3178,7 @@ class AccountingCategoriesView(APIView):
 class TransferTargetChurchesView(APIView):
     """Busca igrejas ativas como destino de transferência (exclui a própria)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3198,7 +3198,7 @@ class TransferTargetChurchesView(APIView):
 class MemberTransferView(APIView):
     """Transferências emitidas pela igreja ativa (lista) e emissão."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def _church(self, request):
         church = request.user.church
@@ -3231,7 +3231,7 @@ class MemberTransferView(APIView):
 class IncomingMemberTransfersView(APIView):
     """Transferências recebidas pela igreja ativa (entrada)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3244,7 +3244,7 @@ class IncomingMemberTransfersView(APIView):
 class ReceiveMemberTransferView(APIView):
     """Recebe uma transferência pendente e cria o membro no rol."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3260,7 +3260,7 @@ class ReceiveMemberTransferView(APIView):
 class CancelMemberTransferView(APIView):
     """Cancela uma transferência pendente (somente a igreja de origem)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3280,7 +3280,7 @@ class MemberDeclarationView(APIView):
     (Secretaria/Pastor/Admin).
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request, pk):
         church = request.user.church
@@ -3304,7 +3304,7 @@ class MemberDeclarationView(APIView):
 class MemberDocumentsView(APIView):
     """Listagem e upload de documentos de um membro da igreja ativa."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def _church(self, request):
         church = request.user.church
@@ -3349,7 +3349,7 @@ class MemberDocumentsView(APIView):
 class MemberDocumentDetailView(APIView):
     """Exclusão de um documento (restrito à igreja do membro)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def delete(self, request, pk):
         church = request.user.church
@@ -3366,7 +3366,7 @@ class MemberDocumentDetailView(APIView):
 class MemberDocumentDownloadView(APIView):
     """Download autenticado de um documento da igreja ativa."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request, pk):
         church = request.user.church
@@ -3397,7 +3397,7 @@ class MemberReportPdfView(APIView):
     padrão; `?status=INACTIVE` para inativos), no padrão xhtml2pdf.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3423,7 +3423,7 @@ class CalendarPublicLinkView(APIView):
     GET retorna o hash atual, gerando-o caso não exista ainda.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3446,7 +3446,7 @@ class CalendarPublicLinkRegenerateView(APIView):
     Regenerar invalida a URL antiga que já estiver divulgada.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         church = request.user.church
@@ -3470,7 +3470,7 @@ class ChurchMemberFormLinkView(APIView):
     POST → regenera o hash (invalida o link antigo divulgado).
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3508,7 +3508,7 @@ class MemberFormCompletionLinkView(APIView):
     POST → regenera o hash e invalida o link anterior.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def _get_member(self, request, pk):
         church = request.user.church
@@ -3537,7 +3537,7 @@ class MemberFormCompletionLinkView(APIView):
 class MemberQrRegenerateView(APIView):
     """Regera o código curto do QR de um membro."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3555,7 +3555,7 @@ class MemberQrRegenerateView(APIView):
 class MemberLocationsView(APIView):
     """Pontos dos membros, com geolocalização persistida a partir do endereço."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3666,7 +3666,7 @@ class MemberLocationsView(APIView):
 
 
 class MemberGeocodeView(APIView):
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3682,7 +3682,7 @@ class MemberGeocodeView(APIView):
 
 
 class ChurchGeocodeView(APIView):
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         church = request.user.church
@@ -3693,7 +3693,7 @@ class ChurchGeocodeView(APIView):
 
 
 class MemberLocationsGeocodeView(APIView):
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         church = request.user.church
@@ -4292,7 +4292,7 @@ class MemberSubmissionsView(APIView):
     quando `?paginate=1`.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get(self, request):
@@ -4323,7 +4323,7 @@ class MemberSubmissionsView(APIView):
 class MemberSubmissionReviewView(APIView):
     """Aprova ou rejeita uma submissão (aplica os dados ou arquiva)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         submission = MemberSubmission.objects.filter(
@@ -4487,7 +4487,7 @@ class SecretaryActionsView(APIView):
     carteirinha a vencer (janela de 30 dias, mesma dos alertas).
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -4534,8 +4534,9 @@ class AlertsView(APIView):
         role = request.user.get_role_for(church)
         include_loans = (
             request.user.is_staff
-            or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
+            or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER')
         )
+        include_library_loans = include_loans
         # A secretaria acompanha todos os visitantes da igreja; o membro comum
         # recebe SLA crítico e "sem responsável" só dos próprios visitantes,
         # para não ser inundado por redistribuições alheias.
@@ -4547,6 +4548,7 @@ class AlertsView(APIView):
             church,
             include_loans=include_loans,
             visitor_scope=True,
+            include_library_loans=include_library_loans,
         )
         alerts = self._scope_visitor_alerts(alerts, request, sees_all_visitors)
         sees_card_links = (
@@ -4925,7 +4927,7 @@ class CertificateTemplateViewSet(OptionalPaginationMixin, viewsets.ModelViewSet)
     """
 
     serializer_class = CertificateTemplateSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -4955,7 +4957,7 @@ class EcclesiasticalCertificateViewSet(OptionalPaginationMixin, viewsets.ModelVi
     """
 
     serializer_class = EcclesiasticalCertificateSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -5060,7 +5062,7 @@ class PastoralVisitViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = PastoralVisitSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'INTERCESSAO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'INTERCESSAO', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -5238,7 +5240,7 @@ class PrayerRequestViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = PrayerRequestSerializer
-    permission_classes = [IsChurchRole('INTERCESSAO', 'PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('INTERCESSAO', 'PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -5422,7 +5424,7 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
     """CRUD das classes de EBD da igreja ativa (Secretaria/Pastor/Professor EBD)."""
 
     serializer_class = SundaySchoolClassSerializer
-    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD')]
+    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -5532,7 +5534,7 @@ class SundaySchoolSessionViewSet(viewsets.ModelViewSet):
     """Aulas EBD: lista por classe/data, prepara a folha de chamada e salva."""
 
     serializer_class = SundaySchoolSessionSerializer
-    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD')]
+    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -5697,7 +5699,7 @@ class SundaySchoolSessionViewSet(viewsets.ModelViewSet):
 class SundaySchoolMonthlyReportView(APIView):
     """Relatório mensal de EBD (matriz aluno × domingos + totais por classe)."""
 
-    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD')]
+    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD', 'LIDER')]
 
     def get(self, request):
         church = request.user.church

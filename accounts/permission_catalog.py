@@ -44,6 +44,10 @@ PERMISSION_DEFS = [
     ('music.view', 'music', 'Louvor & Música', 'Visualizar'),
     ('music.manage', 'music', 'Louvor & Música', 'Gerenciar repertório/setlists'),
 
+    # Biblioteca
+    ('library.view', 'library', 'Biblioteca', 'Visualizar acervo'),
+    ('library.manage', 'library', 'Biblioteca', 'Gerenciar acervo e empréstimos'),
+
     # CFO / EBD
     ('cfo.access', 'cfo', 'CFO', 'Acessar módulo'),
     ('cfo.manage', 'cfo', 'CFO', 'Gerenciar equipe/turmas'),
@@ -58,7 +62,8 @@ ALL_CODES = [code for code, *_ in PERMISSION_DEFS]
 
 MODULE_ORDER = [
     'users', 'members', 'secretary', 'finance', 'calendar', 'events',
-    'growth_groups', 'visitation', 'prayer', 'music', 'cfo', 'ebd', 'church',
+    'growth_groups', 'visitation', 'prayer', 'music', 'library', 'cfo', 'ebd',
+    'church',
 ]
 
 # Papéis (ChurchMembership.Role) com acesso por padrão. None = não se aplica.
@@ -68,11 +73,21 @@ DEFAULTS: dict[str, set[str]] = {
     'users.manage': {'PASTOR', 'ADMIN_TECNICO'},
     'users.permissions': {'PASTOR', 'ADMIN_TECNICO'},
 
-    'members.view': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO'},
-    'members.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO'},
+    'members.view': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO',
+        'LIDER',
+    },
+    'members.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO',
+        'LIDER',
+    },
 
-    'secretary.view': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO'},
-    'secretary.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA'},
+    'secretary.view': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER',
+    },
+    'secretary.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER',
+    },
 
     'finance.view': {'PASTOR', 'ADMIN_TECNICO', 'TESOUREIRO'},
     'finance.manage': {'PASTOR', 'ADMIN_TECNICO', 'TESOUREIRO'},
@@ -80,28 +95,52 @@ DEFAULTS: dict[str, set[str]] = {
     'calendar.view': {
         'MEMBRO', 'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO',
         'INTERCESSAO', 'LOUVOR', 'MUSICO', 'PROFESSOR_EBD', 'PROFESSOR_CFO',
-        'LIDER_CFO', 'LIDER_GERAL_GC', 'LIDER_GC',
+        'LIDER_CFO', 'LIDER_GERAL_GC', 'LIDER_GC', 'LIDER',
     },
-    'calendar.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO'},
-    'events.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO'},
+    'calendar.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER',
+    },
+    'events.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER',
+    },
 
     'growth_groups.view': {
         'MEMBRO', 'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO',
-        'INTERCESSAO', 'PROFESSOR_EBD', 'LIDER_GERAL_GC', 'LIDER_GC',
+        'INTERCESSAO', 'PROFESSOR_EBD', 'LIDER_GERAL_GC', 'LIDER_GC', 'LIDER',
     },
-    'growth_groups.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER_GERAL_GC'},
+    'growth_groups.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO',
+        'LIDER_GERAL_GC', 'LIDER',
+    },
 
-    'visitation.view': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO'},
-    'visitation.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO'},
-    'prayer.view': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO'},
-    'prayer.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO'},
+    'visitation.view': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO', 'LIDER',
+    },
+    'visitation.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO', 'LIDER',
+    },
+    'prayer.view': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO', 'LIDER',
+    },
+    'prayer.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'INTERCESSAO', 'LIDER',
+    },
 
     'music.view': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LOUVOR', 'MUSICO'},
     'music.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LOUVOR'},
 
     'cfo.access': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_CFO', 'PROFESSOR_CFO'},
     'cfo.manage': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_CFO'},
-    'ebd.access': {'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'PROFESSOR_EBD'},
+    'ebd.access': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'PROFESSOR_EBD', 'LIDER',
+    },
+
+    'library.view': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER',
+    },
+    'library.manage': {
+        'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER',
+    },
 
     'church.profile.manage': {'PASTOR', 'ADMIN_TECNICO'},
     'church.congregations.manage': {'PASTOR'},
