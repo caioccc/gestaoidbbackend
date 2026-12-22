@@ -1000,6 +1000,24 @@ def apply_member_filters(qs, params, request=None):
     if church_entry in Member.ChurchEntry.values:
         qs = qs.filter(church_entry=church_entry)
 
+    gender = params.get('gender')
+    if gender in Member.Gender.values:
+        qs = qs.filter(gender=gender)
+
+    ministerial_role = params.get('ministerial_role')
+    if ministerial_role in Member.MinisterialRole.values:
+        qs = qs.filter(ministerial_role=ministerial_role)
+
+    administrative_role = params.get('administrative_role')
+    if administrative_role in Member.AdministrativeRole.values:
+        qs = qs.filter(administrative_role=administrative_role)
+
+    is_leader = params.get('is_leader')
+    if is_leader in ('true', '1', 'True'):
+        qs = qs.filter(is_leader=True)
+    elif is_leader in ('false', '0', 'False'):
+        qs = qs.filter(is_leader=False)
+
     photo = params.get('photo')
     if photo == 'with':
         qs = qs.exclude(Q(photo='') | Q(photo__isnull=True))

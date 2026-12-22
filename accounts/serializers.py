@@ -457,6 +457,10 @@ class UserSerializer(serializers.ModelSerializer):
     can_manage_church_users = serializers.SerializerMethodField()
     assignable_roles = serializers.SerializerMethodField()
     can_access_sede_congregations = serializers.BooleanField(read_only=True)
+    member_id = serializers.SerializerMethodField()
+    member_photo = serializers.SerializerMethodField()
+    member_photo_position_x = serializers.SerializerMethodField()
+    member_photo_position_y = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -465,6 +469,7 @@ class UserSerializer(serializers.ModelSerializer):
             'role_display', 'can_manage_churches', 'can_approve_congregations',
             'can_manage_church_users', 'assignable_roles',
             'can_access_sede_congregations',
+            'member_id', 'member_photo', 'member_photo_position_x', 'member_photo_position_y',
         ]
 
     def get_role_display(self, instance):
@@ -479,6 +484,30 @@ class UserSerializer(serializers.ModelSerializer):
 
     def get_assignable_roles(self, instance):
         return services.assignable_roles(instance, instance.church)
+
+    def _member_profile(self, instance):
+        try:
+            return instance.member_profile
+        except Exception:
+            return None
+
+    def get_member_id(self, instance):
+        member = self._member_profile(instance)
+        return member.id if member else None
+
+    def get_member_photo(self, instance):
+        member = self._member_profile(instance)
+        if not member or not member.photo:
+            return None
+        return services.cloudinary_url(member.photo)
+
+    def get_member_photo_position_x(self, instance):
+        member = self._member_profile(instance)
+        return member.photo_position_x if member else 50
+
+    def get_member_photo_position_y(self, instance):
+        member = self._member_profile(instance)
+        return member.photo_position_y if member else 50
 
 
 class PendingChurchSerializer(serializers.ModelSerializer):
@@ -609,9 +638,11 @@ class MemberPhotoField(serializers.Field):
 
 
 class MinistryAreaSerializer(serializers.ModelSerializer):
+    image = serializers.FileField(required=False, allow_null=True)
+
     class Meta:
         model = MinistryArea
-        fields = ['id', 'church', 'name', 'created_at']
+        fields = ['id', 'church', 'name', 'image', 'created_at']
         read_only_fields = ['id', 'church', 'created_at']
 
     def validate(self, attrs):
@@ -954,6 +985,17 @@ class MemberSerializer(serializers.ModelSerializer):
         required=False,
     )
     ministry_areas_display = serializers.SerializerMethodField()
+    gender_display = serializers.CharField(source='get_gender_display', read_only=True)
+    ministerial_role_display = serializers.CharField(
+        source='get_ministerial_role_display', read_only=True,
+    )
+    administrative_role_display = serializers.CharField(
+        source='get_administrative_role_display', read_only=True,
+    )
+    leader_area = serializers.PrimaryKeyRelatedField(
+        queryset=MinistryArea.objects.all(), required=False, allow_null=True,
+    )
+    leader_area_name = serializers.SerializerMethodField()
     relatives = MemberRelativeSerializer(many=True, required=False)
     discipler = serializers.PrimaryKeyRelatedField(
         queryset=Member.objects.all(),
@@ -981,7 +1023,11 @@ class MemberSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'church', 'name', 'phone', 'whatsapp_public', 'email', 'birth_date',
             'baptism_date', 'cpf', 'rg', 'born_in_city', 'born_in_state',
-            'profession', 'education_level', 'education_level_display',
+            'profession', 'gender', 'gender_display',
+            'ministerial_role', 'ministerial_role_display',
+            'administrative_role', 'administrative_role_display',
+            'is_leader', 'leader_area', 'leader_area_name', 'leader_area_other',
+            'education_level', 'education_level_display',
             'marital_status', 'marital_status_display', 'marriage_date',
             'father_name', 'mother_name', 'card_number',
             'card_physical_received', 'card_digital_sent', 'card_digital_received',
@@ -1090,6 +1136,10 @@ class MemberSerializer(serializers.ModelSerializer):
     def get_ministry_areas_display(self, obj):
         return MinistryAreaSerializer(obj.ministry_areas.all(), many=True).data
 
+    def get_leader_area_name(self, obj):
+        area = getattr(obj, 'leader_area', None)
+        return area.name if area else ''
+
     def get_church_entry_display(self, obj):
         if (
             obj.church_entry == Member.ChurchEntry.OUTRO
@@ -1111,6 +1161,19 @@ class MemberSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 'Uma das áreas de atuação pertence a outra igreja.'
             )
+        return value
+
+    def validate_leader_area(self, value):
+        if value is None:
+            return value
+        church = getattr(self.instance, 'church', None)
+        if church is None:
+            church = self.context.get('church')
+        if church is None:
+            request = self.context.get('request')
+            church = getattr(getattr(request, 'user', None), 'church', None)
+        if church is not None and value.church_id != church.id:
+            raise serializers.ValidationError('Área de liderança pertence a outra igreja.')
         return value
 
     def validate_born_in_state(self, value):
@@ -1168,6 +1231,24 @@ class MemberSerializer(serializers.ModelSerializer):
             attrs['church_entry_other'] = other
         else:
             attrs['church_entry_other'] = ''
+
+        is_leader = attrs.get('is_leader', getattr(self.instance, 'is_leader', False))
+        leader_area = attrs.get('leader_area', getattr(self.instance, 'leader_area', None))
+        leader_area_other = (attrs.get('leader_area_other') or (
+            getattr(self.instance, 'leader_area_other', '') if self.instance else ''
+        )).strip()
+        if not is_leader:
+            attrs['leader_area'] = None
+            attrs['leader_area_other'] = ''
+        else:
+            if leader_area is None and not leader_area_other:
+                raise serializers.ValidationError(
+                    {'leader_area': 'Selecione a área de liderança ou informe outra área.'}
+                )
+            if leader_area is not None:
+                attrs['leader_area_other'] = ''
+            else:
+                attrs['leader_area_other'] = leader_area_other
         self._validate_pastoral_care(attrs)
         return attrs
 
