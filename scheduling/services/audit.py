@@ -86,3 +86,40 @@ def record_scope_denied(*, actor, department, request=None):
         metadata={'reason_code': 'scope_denied'},
         request=request,
     )
+
+
+def _absence_church(absence_notice):
+    if absence_notice is None:
+        return None
+    if absence_notice.participation_id:
+        return absence_notice.participation.scale.activity.church
+    if absence_notice.group_assignment_id:
+        return absence_notice.group_assignment.scale.activity.church
+    return None
+
+
+def record_reason_viewed(*, actor, absence_notice, request=None):
+    """Audita a leitura autorizada do motivo, sem o conteúdo do motivo."""
+    return record_event(
+        action=AuditEvent.Action.SCHEDULE_REASON_VIEWED,
+        actor=actor,
+        church=_absence_church(absence_notice),
+        entity_type=AuditEvent.EntityType.ABSENCE,
+        entity_id=getattr(absence_notice, 'pk', None),
+        metadata={},
+        request=request,
+    )
+
+
+def record_reason_denied(*, actor, absence_notice, request=None):
+    """Audita a negativa de leitura do motivo, sem o conteúdo do motivo."""
+    return record_event(
+        action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+        result=AuditEvent.Result.DENIED,
+        actor=actor,
+        church=_absence_church(absence_notice),
+        entity_type=AuditEvent.EntityType.ABSENCE,
+        entity_id=getattr(absence_notice, 'pk', None),
+        metadata={'reason_code': 'reason_forbidden'},
+        request=request,
+    )

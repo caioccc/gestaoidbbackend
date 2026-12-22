@@ -415,7 +415,7 @@ class GroupUnitParticipationApiTests(TestCase):
         self.client = APIClient()
 
     def _confirm(self, data=None, user=None, assignment=None):
-        self.client.force_authenticate(user or self.team_leader)
+        self.client.force_authenticate(user or self.dept_leader)
         return self.client.post(
             f'{GROUP_ASSIGNMENTS_URL}'
             f'{(assignment or self.assignment).id}/confirm/',
@@ -430,15 +430,26 @@ class GroupUnitParticipationApiTests(TestCase):
         self.assertEqual(confirmed.data['source'], 'LEADER')
         self.assignment.refresh_from_db()
         self.assertEqual(self.assignment.status, GroupAssignment.Status.CONFIRMED)
-        self.assertEqual(self.assignment.confirmed_by, self.team_leader)
+        self.assertEqual(self.assignment.confirmed_by, self.dept_leader)
         self.assertIsNotNone(self.assignment.confirmed_at)
         self.assertTrue(
             AuditEvent.objects.filter(
                 action=AuditEvent.Action.SCHEDULE_CONFIRMED_ON_BEHALF,
-                actor=self.team_leader,
+                actor=self.dept_leader,
                 entity_type=AuditEvent.EntityType.GROUP_ASSIGNMENT,
                 entity_id=self.assignment.id,
             ).exists(),
+        )
+
+        repeated = self._confirm()
+        self.assertEqual(repeated.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_CONFIRMED_ON_BEHALF,
+                entity_type=AuditEvent.EntityType.GROUP_ASSIGNMENT,
+                entity_id=self.assignment.id,
+            ).count(),
+            2,
         )
 
         undone = self._confirm({'undo': True})
@@ -461,11 +472,18 @@ class GroupUnitParticipationApiTests(TestCase):
             again.data['code'], 'scheduling.group_assignment_not_confirmed',
         )
 
-    def test_lider_de_outro_grupo_e_voluntario_nao_confirmam(self):
-        denied = self._confirm(user=self.other_team_leader)
-        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
-        volunteer_denied = self._confirm(user=self.volunteer)
-        self.assertEqual(volunteer_denied.status_code, status.HTTP_403_FORBIDDEN)
+    def test_lider_de_grupo_outro_lider_e_voluntario_nao_confirmam(self):
+        for user in (
+            self.team_leader,
+            self.other_team_leader,
+            self.volunteer,
+            self.secretaria,
+        ):
+            denied = self._confirm(user=user)
+            self.assertEqual(
+                denied.status_code, status.HTTP_403_FORBIDDEN,
+                msg=f'{user} deveria receber 403',
+            )
         self.assignment.refresh_from_db()
         self.assertEqual(self.assignment.status, GroupAssignment.Status.PENDING)
 
@@ -474,7 +492,7 @@ class GroupUnitParticipationApiTests(TestCase):
         self.scale.save(update_fields=['status'])
         confirmed = self._confirm()
         self.assertEqual(confirmed.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
-        self.client.force_authenticate(self.team_leader)
+        self.client.force_authenticate(self.dept_leader)
         absence = self.client.post(
             f'{GROUP_ASSIGNMENTS_URL}{self.assignment.id}/absence/',
             {},
@@ -483,13 +501,18 @@ class GroupUnitParticipationApiTests(TestCase):
         self.assertEqual(absence.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
 
     def test_lider_registra_ausencia_do_grupo_sem_vazar_motivo(self):
-        self.client.force_authenticate(self.team_leader)
+        self.client.force_authenticate(self.dept_leader)
         response = self.client.post(
             f'{GROUP_ASSIGNMENTS_URL}{self.assignment.id}/absence/',
             {'reason': 'Compromisso familiar fictício'},
             format='json',
         )
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(
+            response.data['requested_by_name'], self.dept_leader.name,
+        )
+        self.assertEqual(response.data['owner_name'], self.dept_leader.name)
+        self.assertNotIn('Compromisso', str(response.data))
         self.assignment.refresh_from_db()
         self.assertEqual(
             self.assignment.status, GroupAssignment.Status.ABSENCE_NOTICED,
@@ -498,7 +521,8 @@ class GroupUnitParticipationApiTests(TestCase):
         self.assertIsNone(notice.participation_id)
         self.assertEqual(notice.status, AbsenceNotice.Status.OPEN)
         self.assertEqual(notice.reason_text, 'Compromisso familiar fictício')
-        self.assertEqual(notice.requested_by, self.team_leader)
+        self.assertEqual(notice.requested_by, self.dept_leader)
+        self.assertEqual(notice.owner, self.dept_leader)
         event = AuditEvent.objects.filter(
             action=AuditEvent.Action.ABSENCE_NOTICED,
             entity_type=AuditEvent.EntityType.ABSENCE,
@@ -517,7 +541,22 @@ class GroupUnitParticipationApiTests(TestCase):
             duplicate.data['code'], 'scheduling.absence_already_open',
         )
 
+    def test_lider_de_grupo_nao_registra_ausencia_do_proprio_grupo(self):
+        self.client.force_authenticate(self.team_leader)
+        response = self.client.post(
+            f'{GROUP_ASSIGNMENTS_URL}{self.assignment.id}/absence/',
+            {},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(
+            AbsenceNotice.objects.filter(
+                group_assignment=self.assignment,
+            ).exists(),
+        )
+
     def test_detalhe_expoe_grupos_unidade_com_permissao_por_papel(self):
+        # Liderança de grupo lê a escala, mas não recebe ações de resposta.
         self.client.force_authenticate(self.team_leader)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
         self.assertEqual(detail.status_code, status.HTTP_200_OK)
@@ -525,7 +564,7 @@ class GroupUnitParticipationApiTests(TestCase):
         self.assertEqual(row['id'], self.assignment.id)
         self.assertEqual(row['team_name'], 'Siloé')
         self.assertEqual(row['status'], 'PENDING')
-        self.assertTrue(row['can_update_status'])
+        self.assertFalse(row['can_update_status'])
 
         self.client.force_authenticate(self.dept_leader)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')

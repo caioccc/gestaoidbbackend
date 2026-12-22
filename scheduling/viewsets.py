@@ -1677,6 +1677,7 @@ class MyScheduleView(APIView):
             'scale__activity__start_time',
             'id',
         )
+        # Leitura somente leitura: sem ações de resposta (US3).
         rows = []
         for participation in participations:
             activity = participation.scale.activity
@@ -1708,17 +1709,32 @@ class MyScheduleView(APIView):
                     position.team.name if position.team_id
                     else position.team_name
                 ),
-                'can_respond': False,
             })
         return Response(MyScheduleItemSerializer(rows, many=True).data)
 
 
-class ParticipationViewSet(viewsets.GenericViewSet):
-    """Confirmação e aviso de ausência da participação.
+def _absence_notice_response_payload(notice, actor):
+    """Comprovante do registro: data/hora e responsável, sem motivo/PII."""
+    return {
+        'id': notice.id,
+        'status': notice.status,
+        'status_label': notice.get_status_display(),
+        'created_at': iso_utc(notice.created_at),
+        'requested_by_name': getattr(actor, 'name', '') or '',
+        'owner_name': (
+            notice.owner.name if notice.owner_id and notice.owner else ''
+        ),
+    }
 
-    A liderança do departamento ou do grupo registra em nome da pessoa; a
-    própria pessoa pode confirmar/desfazer pela API do contrato. Toda ação é
-    auditada sem expor motivo ou dados pessoais.
+
+class ParticipationViewSet(viewsets.GenericViewSet):
+    """Confirmação e aviso de ausência da participação pela liderança.
+
+    Somente a gestão plena do departamento (incluindo a coordenação da
+    atividade designada em função de culto) e ADMIN registram confirmação ou
+    ausência em nome da pessoa (inclusive de quem não tem conta). O
+    autoatendimento foi removido em 2026-12-21; toda ação é auditada sem
+    expor motivo ou dados pessoais.
     """
 
     permission_classes = [IsAuthenticated]
@@ -1752,52 +1768,6 @@ class ParticipationViewSet(viewsets.GenericViewSet):
         if participation.scale.status != Scale.Status.PUBLISHED:
             raise ScaleNotPublished()
 
-    @action(detail=True, methods=['post'])
-    def confirm(self, request, pk=None):
-        participation = self._participation(pk)
-        member = participation.collaborator.member
-        if (
-            member is None
-            or member.user_id is None
-            or member.user_id != request.user.id
-        ):
-            _record_participation_denied(
-                request.user, participation, request,
-            )
-            raise ScopeDenied()
-        self._require_published(participation)
-        undo = bool(request.data.get('undo'))
-        if undo:
-            participation.status = Participation.Status.PENDING
-            participation.source = Participation.Source.APP
-            participation.confirmed_by = None
-            participation.confirmed_at = None
-        else:
-            participation.status = Participation.Status.CONFIRMED
-            participation.source = Participation.Source.APP
-            participation.confirmed_by = request.user
-            participation.confirmed_at = timezone.now()
-        participation.save(update_fields=[
-            'status', 'source', 'confirmed_by', 'confirmed_at', 'updated_at',
-        ])
-        audit.record_event(
-            action=AuditEvent.Action.SCHEDULE_CONFIRMED,
-            actor=request.user,
-            church=participation.scale.activity.church,
-            entity_type=AuditEvent.EntityType.PARTICIPATION,
-            entity_id=participation.id,
-            metadata={
-                'source': 'app',
-                'reason_code': 'undo' if undo else '',
-            },
-            request=request,
-        )
-        return Response(
-            ParticipationStatusSerializer(
-                _participation_payload(participation),
-            ).data,
-        )
-
     @action(detail=True, methods=['post'], url_path='confirm-on-behalf')
     def confirm_on_behalf(self, request, pk=None):
         participation = self._participation(pk)
@@ -1811,7 +1781,10 @@ class ParticipationViewSet(viewsets.GenericViewSet):
             participation.source = Participation.Source.APP
             participation.confirmed_by = None
             participation.confirmed_at = None
-        else:
+        elif (
+            participation.status != Participation.Status.CONFIRMED
+            or participation.source != Participation.Source.LEADER
+        ):
             participation.status = Participation.Status.CONFIRMED
             participation.source = Participation.Source.LEADER
             participation.confirmed_by = request.user
@@ -1866,10 +1839,7 @@ class ParticipationViewSet(viewsets.GenericViewSet):
             request=request,
         )
         payload = {
-            'id': notice.id,
-            'status': notice.status,
-            'status_label': notice.get_status_display(),
-            'created_at': iso_utc(notice.created_at),
+            **_absence_notice_response_payload(notice, request.user),
             'participation': _participation_payload(participation),
         }
         return Response(
@@ -1881,9 +1851,10 @@ class ParticipationViewSet(viewsets.GenericViewSet):
 class GroupAssignmentViewSet(viewsets.GenericViewSet):
     """Confirmação e ausência de um grupo escalado como unidade.
 
-    A liderança do grupo, do departamento ou a coordenação da atividade
-    registra em nome do grupo. Toda ação é auditada sem expor motivo ou
-    dados pessoais.
+    Somente a gestão plena do departamento (incluindo a coordenação da
+    atividade designada em função de culto) e ADMIN registram em nome do
+    grupo; liderança de grupo e voluntário não têm essa ação. Toda ação é
+    auditada sem expor motivo ou dados pessoais.
     """
 
     permission_classes = [IsAuthenticated]
@@ -1928,7 +1899,10 @@ class GroupAssignmentViewSet(viewsets.GenericViewSet):
             assignment.source = GroupAssignment.Source.APP
             assignment.confirmed_by = None
             assignment.confirmed_at = None
-        else:
+        elif (
+            assignment.status != GroupAssignment.Status.CONFIRMED
+            or assignment.source != GroupAssignment.Source.LEADER
+        ):
             assignment.status = GroupAssignment.Status.CONFIRMED
             assignment.source = GroupAssignment.Source.LEADER
             assignment.confirmed_by = request.user
@@ -1983,10 +1957,7 @@ class GroupAssignmentViewSet(viewsets.GenericViewSet):
             request=request,
         )
         payload = {
-            'id': notice.id,
-            'status': notice.status,
-            'status_label': notice.get_status_display(),
-            'created_at': iso_utc(notice.created_at),
+            **_absence_notice_response_payload(notice, request.user),
             'participation': None,
             'group_assignment': _group_assignment_payload(assignment),
         }

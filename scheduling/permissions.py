@@ -9,7 +9,7 @@ from django.db.models import Q
 from accounts.models import AuditEvent, ChurchMembership
 from accounts.permissions import is_admin
 
-from scheduling.exceptions import ScopeDenied
+from scheduling.exceptions import ReasonForbidden, ScopeDenied
 from scheduling.models import (
     Activity,
     ActivityServiceRole,
@@ -405,39 +405,32 @@ def require_scale_manage(user, activity, department_ids=None, request=None):
 def can_manage_participation(user, participation):
     """Se o usuário pode confirmar/registrar ausência desta participação.
 
-    Gestão plena do departamento permite qualquer participação; liderança de
-    grupo só atua nas participações das vagas do seu grupo.
+    Decisão de 2026-12-21: somente a gestão plena do departamento (incluindo
+    a coordenação da atividade designada em função de culto) e ADMIN
+    confirmam ou registram ausência em nome da pessoa. Liderança de grupo
+    (TeamRole) e voluntário não têm essa ação.
     """
     if participation is None or user is None:
         return False
     position = participation.position
     if can_manage_schedule(user, position.department):
         return True
-    if is_activity_scale_coordinator(user, position.activity):
-        return True
-    if position.team_id:
-        return can_manage_team(user, position.team)
-    if position.function_id and position.function.team_id:
-        return can_manage_team(user, position.function.team)
-    return False
+    return is_activity_scale_coordinator(user, position.activity)
 
 
 def can_manage_group_assignment(user, assignment):
     """Se o usuário pode confirmar/registrar ausência de um grupo-unidade.
 
     Mesma regra das participações: gestão plena do departamento, coordenação
-    da atividade ou liderança do próprio grupo.
+    da atividade designada em função de culto ou ADMIN; liderança de grupo e
+    voluntário não têm essa ação.
     """
     if assignment is None or user is None:
         return False
     department = assignment.scale_section.department
     if can_manage_schedule(user, department):
         return True
-    if is_activity_scale_coordinator(user, assignment.scale.activity):
-        return True
-    if assignment.team_id:
-        return can_manage_team(user, assignment.team)
-    return False
+    return is_activity_scale_coordinator(user, assignment.scale.activity)
 
 
 def can_view_reason(user, absence_notice):
@@ -468,6 +461,24 @@ def can_view_reason(user, absence_notice):
     return get_manageable_departments(user, church).filter(
         pk=department.pk,
     ).exists()
+
+
+def require_reason_access(user, absence_notice, request=None):
+    """Autoriza a leitura do motivo e audita leitura ou negativa.
+
+    Leitura permitida gera `SCHEDULE_REASON_VIEWED`; negada gera
+    `SCHEDULE_ACCESS_DENIED` (resultado DENIED) e levanta `ReasonForbidden`.
+    Nenhum evento recebe o texto do motivo.
+    """
+    if not can_view_reason(user, absence_notice):
+        audit.record_reason_denied(
+            actor=user, absence_notice=absence_notice, request=request,
+        )
+        raise ReasonForbidden()
+    audit.record_reason_viewed(
+        actor=user, absence_notice=absence_notice, request=request,
+    )
+    return True
 
 
 def can_read_church(user, church=None):

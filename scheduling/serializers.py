@@ -1191,7 +1191,6 @@ class MyScheduleItemSerializer(serializers.Serializer):
     department_name = serializers.CharField()
     function_name = serializers.CharField()
     team_name = serializers.CharField(allow_blank=True)
-    can_respond = serializers.BooleanField(required=False)
 
 
 class GroupAssignmentStatusSerializer(serializers.Serializer):
@@ -1208,9 +1207,64 @@ class AbsenceNoticeResponseSerializer(serializers.Serializer):
     status = serializers.CharField()
     status_label = serializers.CharField()
     created_at = serializers.CharField()
+    requested_by_name = serializers.CharField(
+        required=False, allow_blank=True,
+    )
+    owner_name = serializers.CharField(required=False, allow_blank=True)
     participation = ParticipationStatusSerializer(
         required=False, allow_null=True,
     )
     group_assignment = GroupAssignmentStatusSerializer(
         required=False, allow_null=True,
     )
+
+
+def _iso_utc(value):
+    if value is None:
+        return None
+    return value.isoformat().replace('+00:00', 'Z')
+
+
+def _user_name(user):
+    if user is None:
+        return ''
+    return getattr(user, 'name', '') or ''
+
+
+def absence_notice_summary_payload(notice):
+    """Resumo neutro do aviso; nunca inclui o texto do motivo."""
+    return {
+        'id': notice.id,
+        'status': notice.status,
+        'status_label': notice.get_status_display(),
+        'reason_visibility': notice.reason_visibility,
+        'has_reason': bool((notice.reason_text or '').strip()),
+        'created_at': _iso_utc(notice.created_at),
+        'requested_by_name': _user_name(notice.requested_by),
+        'owner_name': _user_name(notice.owner),
+    }
+
+
+class AbsenceNoticeSerializer(serializers.Serializer):
+    """Aviso de ausência sem o motivo; seguro para colegas e listagens."""
+
+    def to_representation(self, instance):
+        return absence_notice_summary_payload(instance)
+
+
+def absence_notice_reason_payload(notice, user, request=None):
+    """Devolve o motivo somente a quem pode vê-lo, com auditoria.
+
+    Leituras permitidas auditam `SCHEDULE_REASON_VIEWED`; negadas auditam
+    `SCHEDULE_ACCESS_DENIED` e levantam `ReasonForbidden`. O texto do motivo
+    nunca entra na auditoria.
+    """
+    from scheduling.permissions import require_reason_access
+
+    require_reason_access(user, notice, request=request)
+    return {
+        'id': notice.id,
+        'reason_text': notice.reason_text,
+        'reason_visibility': notice.reason_visibility,
+        'has_reason': bool((notice.reason_text or '').strip()),
+    }

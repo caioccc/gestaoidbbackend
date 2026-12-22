@@ -503,6 +503,7 @@ class ParticipationLeadershipTests(TestCase):
         self.assertEqual(item['function_name'], 'Vocal')
         self.assertEqual(item['status'], 'PENDING')
         self.assertNotIn('phone', item)
+        self.assertNotIn('can_respond', item)
 
         # Outra pessoa não vê a participação de terceiros.
         other_user = make_user(
@@ -579,13 +580,25 @@ class ParticipationLeadershipTests(TestCase):
         self.participation.refresh_from_db()
         self.assertEqual(self.participation.status, Participation.Status.PENDING)
 
-    def test_lider_de_grupo_confirma_somente_participacoes_do_grupo(self):
+    def test_lider_de_grupo_e_voluntario_nao_confirmam_em_nome(self):
         self.client.force_authenticate(self.team_leader)
-        own = self.client.post(
+        denied = self.client.post(
             f'/api/scheduling/participations/{self.participation.id}/confirm-on-behalf/',
         )
-        self.assertEqual(own.status_code, status.HTTP_200_OK)
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.participation.refresh_from_db()
+        self.assertEqual(
+            self.participation.status, Participation.Status.PENDING,
+        )
 
+        volunteer_denied = APIClient()
+        volunteer_denied.force_authenticate(self.volunteer_user)
+        response = volunteer_denied.post(
+            f'/api/scheduling/participations/{self.participation.id}/confirm-on-behalf/',
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+        # A gestão plena do departamento confirma qualquer vaga do Louvor.
         aguias_function = make_function(
             self.worship, name='Vocal Águia', team=self.aguias,
         )
@@ -602,30 +615,27 @@ class ParticipationLeadershipTests(TestCase):
             position=other_position,
             collaborator=self.other_collab,
         )
-        denied = self.client.post(
-            f'/api/scheduling/participations/{other_participation.id}/confirm-on-behalf/',
-        )
-        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
-        other_participation.refresh_from_db()
-        self.assertEqual(
-            other_participation.status, Participation.Status.PENDING,
-        )
-
-        volunteer_denied = APIClient()
-        volunteer_denied.force_authenticate(self.volunteer_user)
-        response = volunteer_denied.post(
+        self.client.force_authenticate(self.dept_leader)
+        own = self.client.post(
             f'/api/scheduling/participations/{self.participation.id}/confirm-on-behalf/',
         )
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(own.status_code, status.HTTP_200_OK)
+        other = self.client.post(
+            f'/api/scheduling/participations/{other_participation.id}/confirm-on-behalf/',
+        )
+        self.assertEqual(other.status_code, status.HTTP_200_OK)
 
     def test_lider_registra_ausencia_com_motivo_opcional_sem_vazar_auditoria(self):
-        self.client.force_authenticate(self.team_leader)
+        self.client.force_authenticate(self.dept_leader)
         response = self.client.post(
             f'/api/scheduling/participations/{self.participation.id}/absence/',
             {'reason': 'Compromisso familiar fictício'},
             format='json',
         )
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(
+            response.data['requested_by_name'], self.dept_leader.name,
+        )
         self.participation.refresh_from_db()
         self.assertEqual(
             self.participation.status,
@@ -634,7 +644,8 @@ class ParticipationLeadershipTests(TestCase):
         notice = AbsenceNotice.objects.get(participation=self.participation)
         self.assertEqual(notice.status, AbsenceNotice.Status.OPEN)
         self.assertEqual(notice.reason_text, 'Compromisso familiar fictício')
-        self.assertEqual(notice.requested_by, self.team_leader)
+        self.assertEqual(notice.requested_by, self.dept_leader)
+        self.assertEqual(notice.owner, self.dept_leader)
         event = AuditEvent.objects.filter(
             action=AuditEvent.Action.ABSENCE_NOTICED,
             entity_id=notice.id,
@@ -660,32 +671,32 @@ class ParticipationLeadershipTests(TestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_422_UNPROCESSABLE_ENTITY)
 
-    def test_pessoa_confirma_e_desfaz_propria_participacao(self):
+    def test_autoatendimento_de_confirmacao_foi_removido(self):
         self.client.force_authenticate(self.volunteer_user)
         confirmed = self.client.post(
             f'/api/scheduling/participations/{self.participation.id}/confirm/',
         )
-        self.assertEqual(confirmed.status_code, status.HTTP_200_OK)
-        self.assertEqual(confirmed.data['status'], 'CONFIRMED')
-        self.assertEqual(confirmed.data['source'], 'APP')
-
+        self.assertIn(
+            confirmed.status_code,
+            (status.HTTP_404_NOT_FOUND, status.HTTP_405_METHOD_NOT_ALLOWED),
+        )
         undone = self.client.post(
             f'/api/scheduling/participations/{self.participation.id}/confirm/',
             {'undo': True},
             format='json',
         )
-        self.assertEqual(undone.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            undone.status_code,
+            (status.HTTP_404_NOT_FOUND, status.HTTP_405_METHOD_NOT_ALLOWED),
+        )
         self.participation.refresh_from_db()
         self.assertEqual(self.participation.status, Participation.Status.PENDING)
         self.assertIsNone(self.participation.confirmed_at)
-
-        # Terceiros não podem confirmar pela pessoa.
-        other = APIClient()
-        other.force_authenticate(self.team_leader)
-        denied = other.post(
-            f'/api/scheduling/participations/{self.participation.id}/confirm/',
+        self.assertFalse(
+            AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_CONFIRMED,
+            ).exists(),
         )
-        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
 
 
 class ScalePayloadMultiplePeopleTests(TestCase):
