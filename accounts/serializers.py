@@ -3345,22 +3345,35 @@ class SundaySchoolClassSerializer(serializers.ModelSerializer):
 
     category_display = serializers.CharField(source='get_category_display', read_only=True)
     enrollment_count = serializers.SerializerMethodField()
+    month_presence_percent = serializers.SerializerMethodField()
+    month_sessions_count = serializers.SerializerMethodField()
 
     class Meta:
         model = SundaySchoolClass
         fields = [
             'id', 'church', 'name', 'category', 'category_display',
             'teacher_name', 'co_teacher_name', 'room_location', 'is_active',
-            'enrollment_count', 'created_at', 'updated_at',
+            'enrollment_count', 'month_presence_percent', 'month_sessions_count',
+            'created_at', 'updated_at',
         ]
         read_only_fields = [
-            'id', 'church', 'category_display', 'enrollment_count', 'created_at', 'updated_at',
+            'id', 'church', 'category_display', 'enrollment_count',
+            'month_presence_percent', 'month_sessions_count', 'created_at', 'updated_at',
         ]
 
     def get_enrollment_count(self, obj):
         if hasattr(obj, 'enrollment_count'):
             return obj.enrollment_count
         return obj.enrollments.filter(is_active=True).count()
+
+    def get_month_presence_percent(self, obj):
+        value = getattr(obj, 'month_presence_percent', None)
+        if value is None:
+            return 0
+        return round(float(value), 1)
+
+    def get_month_sessions_count(self, obj):
+        return int(getattr(obj, 'month_sessions_count', 0) or 0)
 
     def validate(self, attrs):
         user = getattr(self.context.get('request'), 'user', None)
@@ -3388,17 +3401,35 @@ class SundaySchoolEnrollmentSerializer(serializers.ModelSerializer):
 
     member_name = serializers.SerializerMethodField()
     whatsapp_url = serializers.SerializerMethodField()
+    class_name = serializers.CharField(source='sunday_school_class.name', read_only=True)
+    presence_percent = serializers.SerializerMethodField()
+    last_presence_date = serializers.SerializerMethodField()
 
     class Meta:
         model = SundaySchoolEnrollment
         fields = [
-            'id', 'sunday_school_class', 'member', 'member_name',
+            'id', 'sunday_school_class', 'class_name', 'member', 'member_name',
             'student_name', 'phone', 'whatsapp_url', 'is_active', 'joined_at',
+            'presence_percent', 'last_presence_date',
         ]
-        read_only_fields = ['id', 'member_name', 'whatsapp_url', 'joined_at']
+        read_only_fields = [
+            'id', 'class_name', 'member_name', 'whatsapp_url', 'joined_at',
+            'presence_percent', 'last_presence_date',
+        ]
 
     def get_member_name(self, obj):
         return obj.member.name if obj.member_id else ''
+
+    def get_presence_percent(self, obj):
+        total = int(getattr(obj, 'total_sessions', 0) or 0)
+        present = int(getattr(obj, 'present_count', 0) or 0)
+        if total <= 0:
+            return 0
+        return round((present * 100) / total, 1)
+
+    def get_last_presence_date(self, obj):
+        value = getattr(obj, 'last_presence_date', None)
+        return value.isoformat() if value else None
 
     def get_whatsapp_url(self, obj):
         phone = (obj.phone or '').strip()
