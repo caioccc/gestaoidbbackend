@@ -18,16 +18,19 @@ from django.db.models import (
     DateField,
     DateTimeField,
     Exists,
+    ExpressionWrapper,
     F,
+    FloatField,
     IntegerField,
     Max,
     OuterRef,
     Prefetch,
     Q,
+    Subquery,
     Value,
     When,
 )
-from django.db.models.functions import Replace
+from django.db.models.functions import Coalesce, Replace
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -5266,14 +5269,95 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
         church = self.request.user.church
         if church is None:
             return SundaySchoolClass.objects.none()
+        today = timezone.localdate()
+        try:
+            year = int(self.request.query_params.get('year') or today.year)
+            month = int(self.request.query_params.get('month') or today.month)
+        except (TypeError, ValueError):
+            year, month = today.year, today.month
+        month_sessions = SundaySchoolSession.objects.filter(
+            sunday_school_class=OuterRef('pk'),
+            date__year=year,
+            date__month=month,
+        )
+        month_att = SundaySchoolAttendance.objects.filter(
+            session__sunday_school_class=OuterRef('pk'),
+            session__date__year=year,
+            session__date__month=month,
+        )
         return SundaySchoolClass.objects.filter(church=church).annotate(
             enrollment_count=Count(
-                'enrollments', filter=Q(enrollments__is_active=True),
+                'enrollments', filter=Q(enrollments__is_active=True), distinct=True,
+            ),
+            month_sessions_count=Coalesce(
+                Subquery(
+                    month_sessions.values('sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+            month_present_count=Coalesce(
+                Subquery(
+                    month_att.filter(is_present=True)
+                    .values('session__sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+            month_total_count=Coalesce(
+                Subquery(
+                    month_att.values('session__sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+        ).annotate(
+            month_presence_percent=Case(
+                When(
+                    month_total_count__gt=0,
+                    then=ExpressionWrapper(
+                        100.0 * F('month_present_count') / F('month_total_count'),
+                        output_field=FloatField(),
+                    ),
+                ),
+                default=0.0,
+                output_field=FloatField(),
             ),
         ).order_by('name')
 
     def perform_create(self, serializer):
         serializer.save(church=self.request.user.church)
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        church = request.user.church
+        if church is None:
+            return Response({'active_classes': 0, 'enrolled_total': 0, 'present_today': 0})
+        today = timezone.localdate()
+        try:
+            year = int(request.query_params.get('year') or today.year)
+            month = int(request.query_params.get('month') or today.month)
+        except (TypeError, ValueError):
+            year, month = today.year, today.month
+        classes_qs = SundaySchoolClass.objects.filter(church=church)
+        active_classes = classes_qs.filter(is_active=True).count()
+        enrolled_total = SundaySchoolEnrollment.objects.filter(
+            sunday_school_class__church=church, is_active=True,
+        ).count()
+        present_today = SundaySchoolAttendance.objects.filter(
+            session__sunday_school_class__church=church,
+            session__date__year=year,
+            session__date__month=month,
+            is_present=True,
+        ).count()
+        return Response({
+            'active_classes': active_classes,
+            'enrolled_total': enrolled_total,
+            'present_today': present_today,
+        })
 
     @action(detail=True, methods=['get', 'post', 'patch', 'delete'], url_path='students')
     def students(self, request, pk=None):
@@ -5287,7 +5371,16 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
         """
         sunday_class = self.get_object()
         if request.method == 'GET':
-            qs = sunday_class.enrollments.select_related('member', 'sunday_school_class')
+            qs = sunday_class.enrollments.select_related('member', 'sunday_school_class').annotate(
+                total_sessions=Count('attendances', distinct=True),
+                present_count=Count(
+                    'attendances', filter=Q(attendances__is_present=True), distinct=True,
+                ),
+                last_presence_date=Max(
+                    'attendances__session__date',
+                    filter=Q(attendances__is_present=True),
+                ),
+            )
             search = (request.query_params.get('q') or '').strip()
             if search:
                 qs = qs.filter(
@@ -5403,6 +5496,13 @@ class SundaySchoolSessionViewSet(viewsets.ModelViewSet):
         class_id = self.request.query_params.get('class_id')
         if class_id:
             qs = qs.filter(sunday_school_class_id=class_id)
+        year = self.request.query_params.get('year')
+        month = self.request.query_params.get('month')
+        if year and month:
+            try:
+                qs = qs.filter(date__year=int(year), date__month=int(month))
+            except (TypeError, ValueError):
+                pass
         return qs
 
     def list(self, request, *args, **kwargs):
