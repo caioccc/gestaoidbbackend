@@ -2311,6 +2311,7 @@ class PublicMemberFormPrefillSerializer(serializers.ModelSerializer):
         fields = [
             'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
             'born_in_city', 'born_in_state', 'profession', 'gender',
+            'ministerial_role', 'administrative_role',
             'is_leader', 'leader_area', 'leader_area_other', 'education_level',
             'marital_status', 'marriage_date', 'father_name', 'mother_name',
             'church_entry', 'church_entry_other', 'street', 'number', 'complement',
@@ -2517,6 +2518,17 @@ class PublicSubmissionSerializer(serializers.Serializer):
                 {'data': [f'Gênero inválido: {gender}.']}
             )
 
+        ministerial_role = (data.get('ministerial_role') or 'MEMBRO').strip().upper()
+        if ministerial_role not in Member.MinisterialRole.values:
+            raise serializers.ValidationError(
+                {'data': [f'Cargo ministerial inválido: {ministerial_role}.']}
+            )
+        administrative_role = (data.get('administrative_role') or '').strip().upper()
+        if administrative_role and administrative_role not in Member.AdministrativeRole.values:
+            raise serializers.ValidationError(
+                {'data': [f'Cargo administrativo inválido: {administrative_role}.']}
+            )
+
         raw_leader = data.get('is_leader')
         is_leader = (
             raw_leader if isinstance(raw_leader, bool)
@@ -2550,6 +2562,8 @@ class PublicSubmissionSerializer(serializers.Serializer):
 
         data = {k: (data.get(k) or '') for k in PUBLIC_SUBMISSION_FIELDS}
         data['gender'] = gender
+        data['ministerial_role'] = ministerial_role
+        data['administrative_role'] = administrative_role
         data['is_leader'] = is_leader
         data['leader_area'] = leader_area
         data['leader_area_other'] = leader_area_other

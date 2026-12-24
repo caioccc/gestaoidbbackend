@@ -23,7 +23,8 @@ from urllib.parse import unquote
 
 PUBLIC_MEMBER_EDIT_FIELDS = (
     'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-    'born_in_city', 'born_in_state', 'profession', 'gender', 'is_leader',
+    'born_in_city', 'born_in_state', 'profession', 'gender',
+    'ministerial_role', 'administrative_role', 'is_leader',
     'leader_area', 'leader_area_other', 'education_level',
     'marital_status', 'marriage_date', 'father_name', 'mother_name',
     'church_entry', 'church_entry_other', 'street', 'number', 'complement',
