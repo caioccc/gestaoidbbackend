@@ -217,6 +217,22 @@ class GrowthGroupReportSummaryTests(BaseChurchTestCase):
         self.assertEqual(row['realized_count'], 2)
         self.assertEqual(row['present_average'], 3.0)
         self.assertEqual(row['visitor_average'], 2.0)
+        self.assertIsNone(row['reminder_whatsapp_url'])
+
+    def test_summary_reminder_url_for_pending_group(self):
+        leader = self.group.leader
+        url = reverse('gc-meeting-report-summary')
+        for phone, expected in (('(83) 99800-1234', 'https://wa.me/5583998001234?text='), ('', None)):
+            leader.phone = phone
+            leader.save(update_fields=['phone'])
+
+            response = self._client(self.pastor).get(url, {'month': '2020-06'})
+
+            link = response.data['results'][0]['reminder_whatsapp_url']
+            if expected:
+                self.assertTrue(link.startswith(expected))
+            else:
+                self.assertIsNone(link)
 
 
 class LoginFlowTests(BaseChurchTestCase):
