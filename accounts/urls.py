@@ -283,6 +283,11 @@ urlpatterns = [
         name='member-submissions',
     ),
     path(
+        'member-submissions/<int:pk>/',
+        viewsets.MemberSubmissionUpdateView.as_view(),
+        name='member-submission-update',
+    ),
+    path(
         'member-submissions/<int:pk>/review/',
         viewsets.MemberSubmissionReviewView.as_view(),
         name='member-submission-review',

@@ -4759,6 +4759,104 @@ class PublicMemberFormAndQrTests(BaseChurchTestCase):
         self.assertEqual(resp.data['count'], 1)
         self.assertEqual(resp.data['results'][0]['data']['name'], 'Pendente')
 
+    def test_update_pending_submission_keeps_status_and_reviewer_fields(self):
+        sub = MemberSubmission.objects.create(
+            church=self.sede,
+            source_hash='teste-edicao',
+            data={'name': 'Nome Original', 'gender': 'F'},
+        )
+        resp = self._client(self.secretaria).patch(
+            reverse('member-submission-update', args=[sub.pk]),
+            {
+                'data': {
+                    'name': 'Nome Editado',
+                    'gender': 'M',
+                    'ministerial_role': 'DIACONO',
+                    'administrative_role': 'SECRETARIO',
+                    'relatives': [{'name': 'Filha Editada', 'kinship': 'FILHO'}],
+                }
+            },
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, MemberSubmission.Status.PENDING)
+        self.assertIsNone(sub.reviewed_by)
+        self.assertIsNone(sub.reviewed_at)
+        self.assertIsNone(sub.member)
+        self.assertEqual(sub.data['name'], 'Nome Editado')
+        self.assertEqual(sub.data['gender'], 'M')
+        self.assertEqual(sub.data['ministerial_role'], 'DIACONO')
+        self.assertEqual(sub.data['administrative_role'], 'SECRETARIO')
+        self.assertEqual(sub.data['relatives'], [
+            {'name': 'Filha Editada', 'kinship': 'FILHO', 'birth_date': None, 'phone': ''},
+        ])
+        self.assertEqual(resp.data['status'], 'PENDING')
+
+    def test_update_pending_submission_rejects_non_pending(self):
+        sub = MemberSubmission.objects.create(
+            church=self.sede,
+            source_hash='teste-edicao',
+            data={'name': 'Aprovado'},
+            status=MemberSubmission.Status.APPROVED,
+        )
+        resp = self._client(self.pastor).patch(
+            reverse('member-submission-update', args=[sub.pk]),
+            {'data': {'name': 'Outro Nome'}},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        sub.refresh_from_db()
+        self.assertEqual(sub.data['name'], 'Aprovado')
+
+    def test_update_pending_submission_rejects_other_church_and_invalid_data(self):
+        alien = MemberSubmission.objects.create(
+            church=self.congregation,
+            source_hash='teste-edicao',
+            data={'name': 'Alheio'},
+        )
+        resp = self._client(self.pastor).patch(
+            reverse('member-submission-update', args=[alien.pk]),
+            {'data': {'name': 'Editado'}},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+        sub = MemberSubmission.objects.create(
+            church=self.sede,
+            source_hash='teste-edicao',
+            data={'name': 'Válido'},
+        )
+        resp = self._client(self.pastor).patch(
+            reverse('member-submission-update', args=[sub.pk]),
+            {'data': {'name': '', 'gender': 'INVALIDO'}},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        sub.refresh_from_db()
+        self.assertEqual(sub.data['name'], 'Válido')
+
+    def test_approve_member_submission_applies_edited_data(self):
+        sub = MemberSubmission.objects.create(
+            church=self.sede,
+            source_hash='teste-edicao',
+            data={'name': 'Antes'},
+        )
+        resp = self._client(self.pastor).patch(
+            reverse('member-submission-update', args=[sub.pk]),
+            {'data': {'name': 'Depois', 'gender': 'F'}},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        resp = self._client(self.pastor).post(
+            reverse('member-submission-review', args=[sub.pk]),
+            {'action': 'approve'},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        created = Member.objects.get(name='Depois')
+        self.assertEqual(created.gender, 'F')
+
     def test_approve_member_submission_applies_data(self):
         self._submit(self.card_hash)
         sub = MemberSubmission.objects.get()
@@ -4821,6 +4919,117 @@ class PublicMemberFormAndQrTests(BaseChurchTestCase):
             format='json',
         )
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_public_form_get_exposes_leader_area_options(self):
+        area = MinistryArea.objects.create(church=self.sede, name='Louvor')
+        MinistryArea.objects.create(church=self.congregation, name='Alheia')
+        church_hash = self.sede.ensure_member_form_hash()
+        self.sede.save(update_fields=['member_form_hash'])
+        resp = APIClient().get(reverse('public-member-form', args=[church_hash]))
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['leader_area_options'], [{'id': area.pk, 'name': 'Louvor'}])
+
+    def test_public_completion_prefill_and_update_gender_and_leader_area(self):
+        area = MinistryArea.objects.create(church=self.sede, name='Ensino')
+        self.member.gender = Member.Gender.FEMININO
+        self.member.ministerial_role = Member.MinisterialRole.DIACONISA
+        self.member.administrative_role = Member.AdministrativeRole.SECRETARIO
+        self.member.is_leader = True
+        self.member.leader_area = area
+        self.member.save(update_fields=[
+            'gender', 'ministerial_role', 'administrative_role',
+            'is_leader', 'leader_area',
+        ])
+        resp = APIClient().get(
+            reverse('public-member-form', args=[self.member.form_completion_hash])
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['prefill']['gender'], 'F')
+        self.assertEqual(resp.data['prefill']['ministerial_role'], 'DIACONISA')
+        self.assertEqual(resp.data['prefill']['administrative_role'], 'SECRETARIO')
+        self.assertTrue(resp.data['prefill']['is_leader'])
+        self.assertEqual(resp.data['prefill']['leader_area'], area.pk)
+
+        resp = self._submit(
+            self.member.form_completion_hash,
+            gender='M',
+            ministerial_role='PASTOR',
+            administrative_role='TESOUREIRO',
+            is_leader=False,
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.gender, 'M')
+        self.assertEqual(self.member.ministerial_role, 'PASTOR')
+        self.assertEqual(self.member.administrative_role, 'TESOUREIRO')
+        self.assertFalse(self.member.is_leader)
+        self.assertIsNone(self.member.leader_area)
+        self.assertEqual(self.member.leader_area_other, '')
+
+    def test_public_candidate_approval_applies_gender_and_leader_area(self):
+        area = MinistryArea.objects.create(church=self.sede, name='Louvor')
+        church_hash = self.sede.ensure_member_form_hash()
+        self.sede.save(update_fields=['member_form_hash'])
+        resp = self._submit(
+            church_hash,
+            name='Candidato Líder',
+            gender='M',
+            ministerial_role='DIACONO',
+            administrative_role='SECRETARIO',
+            is_leader=True,
+            leader_area=area.pk,
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        sub = MemberSubmission.objects.get(pk=resp.data['id'])
+        self.assertEqual(sub.data['ministerial_role'], 'DIACONO')
+        self.assertEqual(sub.data['administrative_role'], 'SECRETARIO')
+        self.assertEqual(sub.data['leader_area'], area.pk)
+        self.assertEqual(sub.data['leader_area_name'], 'Louvor')
+        approval = self._client(self.pastor).post(
+            reverse('member-submission-review', args=[sub.pk]),
+            {'action': 'approve'},
+            format='json',
+        )
+        self.assertEqual(approval.status_code, status.HTTP_200_OK)
+        created = Member.objects.get(name='Candidato Líder')
+        self.assertEqual(created.gender, 'M')
+        self.assertEqual(created.ministerial_role, 'DIACONO')
+        self.assertEqual(created.administrative_role, 'SECRETARIO')
+        self.assertTrue(created.is_leader)
+        self.assertEqual(created.leader_area_id, area.pk)
+
+    def test_public_submission_validates_leader_area(self):
+        church_hash = self.sede.ensure_member_form_hash()
+        self.sede.save(update_fields=['member_form_hash'])
+        resp = self._submit(church_hash, is_leader=True, leader_area='')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        alien = MinistryArea.objects.create(church=self.congregation, name='Alheia')
+        resp = self._submit(church_hash, is_leader=True, leader_area=alien.pk)
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        resp = self._submit(
+            church_hash,
+            name='Líder Outra Área',
+            gender='F',
+            is_leader=True,
+            leader_area='__OTHER__',
+            leader_area_other='Mídias',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED)
+        sub = MemberSubmission.objects.get(pk=resp.data['id'])
+        self.assertIsNone(sub.data['leader_area'])
+        self.assertEqual(sub.data['leader_area_other'], 'Mídias')
+        approval = self._client(self.pastor).post(
+            reverse('member-submission-review', args=[sub.pk]),
+            {'action': 'approve'},
+            format='json',
+        )
+        self.assertEqual(approval.status_code, status.HTTP_200_OK)
+        created = Member.objects.get(name='Líder Outra Área')
+        self.assertTrue(created.is_leader)
+        self.assertIsNone(created.leader_area)
+        self.assertEqual(created.leader_area_other, 'Mídias')
 
 class ChurchPublicLinkTests(BaseChurchTestCase):
     """Agregador de links público por igreja (painel + página pública)."""

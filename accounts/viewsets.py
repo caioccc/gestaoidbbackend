@@ -136,7 +136,6 @@ from .serializers import (
     PendingChurchSerializer,
     PendingCongregationSerializer,
     PublicChurchLinksSerializer,
-    PublicMemberFormPrefillSerializer,
     PublicMemberFormSerializer,
     PublicQrValidationSerializer,
     PublicSubmissionSerializer,
@@ -3686,22 +3685,26 @@ class PublicMemberFormView(APIView):
                 'city': church.city,
                 'state': church.state,
             },
+            'leader_area_options': [
+                {'id': area.id, 'name': area.name}
+                for area in MinistryArea.objects.filter(church=church).order_by('name')
+            ],
         }
         if resolved['member'] is not None:
             meta['member_name'] = resolved['member'].name
             meta['card_number'] = resolved['member'].card_number or ''
             meta['qr_hash'] = resolved['member'].qr_hash or None
             if resolved['mode'] == 'completion':
-                meta['prefill'] = PublicMemberFormPrefillSerializer(
-                    resolved['member'],
-                ).data
+                meta['prefill'] = resolved['member']
         return Response(PublicMemberFormSerializer(meta).data)
 
     def post(self, request, hash):
         resolved = self._resolve(hash)
         if resolved is None:
             raise NotFound('Formulário não encontrado.')
-        serializer = PublicSubmissionSerializer(data=request.data)
+        serializer = PublicSubmissionSerializer(
+            data=request.data, context={'church': resolved['church']},
+        )
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data['data']
         if resolved['mode'] == 'completion':
@@ -4204,12 +4207,16 @@ class MemberSubmissionReviewView(APIView):
             return
         member_kwargs = {k: v for k, v in data.items() if k in (
             'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-            'born_in_city', 'born_in_state', 'profession',
+            'born_in_city', 'born_in_state', 'profession', 'gender',
+            'ministerial_role', 'administrative_role',
+            'is_leader', 'leader_area_other',
             'education_level', 'marital_status', 'marriage_date',
             'father_name', 'mother_name', 'church_entry',
             'church_entry_other', 'street', 'number', 'complement',
             'neighborhood', 'city', 'state', 'cep', 'notes',
         )}
+        if 'leader_area' in data:
+            member_kwargs['leader_area_id'] = data['leader_area']
         if photo_file is not None:
             member_kwargs['photo'] = photo_file
         submission.member = Member.objects.create(
@@ -4248,6 +4255,50 @@ class MemberSubmissionReviewView(APIView):
                     # FILHO sem escolha explícita: mantém o vínculo para foto,
                     # mas não cria a relação recíproca ambígua.
                     pass
+
+
+class MemberSubmissionUpdateView(APIView):
+    """Edita os dados de uma submissão pendente sem concluir a revisão."""
+
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+
+    def _update(self, request, pk):
+        submission = MemberSubmission.objects.filter(
+            pk=pk, church=request.user.church
+        ).first()
+        if submission is None:
+            raise NotFound('Submissão não encontrada.')
+        if submission.status != MemberSubmission.Status.PENDING:
+            return Response(
+                {'detail': ['Somente submissões pendentes podem ser editadas.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        payload = request.data
+        if not isinstance(payload, dict):
+            return Response(
+                {'data': ['Dados inválidos.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        inner = payload.get('data', payload)
+        serializer = PublicSubmissionSerializer(
+            data={'data': inner},
+            context={'church': request.user.church},
+        )
+        serializer.is_valid(raise_exception=True)
+        submission.data = serializer.validated_data['data']
+        submission.save(update_fields=['data', 'updated_at'])
+        context = {
+            'member_analysis_index': services.build_member_analysis_index(
+                Member.objects.filter(church=request.user.church).exclude(is_sentinel=True)
+            )
+        }
+        return Response(MemberSubmissionSerializer(submission, context=context).data)
+
+    def patch(self, request, pk):
+        return self._update(request, pk)
+
+    def put(self, request, pk):
+        return self._update(request, pk)
 
 
 class BirthdayMembersView(APIView):

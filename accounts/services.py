@@ -23,7 +23,9 @@ from urllib.parse import unquote
 
 PUBLIC_MEMBER_EDIT_FIELDS = (
     'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-    'born_in_city', 'born_in_state', 'profession', 'education_level',
+    'born_in_city', 'born_in_state', 'profession', 'gender',
+    'ministerial_role', 'administrative_role', 'is_leader',
+    'leader_area', 'leader_area_other', 'education_level',
     'marital_status', 'marriage_date', 'father_name', 'mother_name',
     'church_entry', 'church_entry_other', 'street', 'number', 'complement',
     'neighborhood', 'city', 'state', 'cep', 'latitude', 'longitude',
@@ -509,9 +511,11 @@ def apply_public_member_data(member, data, clear_photo_when_empty=False):
     for field in PUBLIC_MEMBER_EDIT_FIELDS:
         if field in values and field not in (
             'name', 'photo', 'relatives', 'latitude', 'longitude',
-            'location_source',
+            'location_source', 'leader_area',
         ):
             setattr(member, field, values[field])
+    if 'leader_area' in values:
+        member.leader_area_id = values['leader_area'] or None
     if values.get('name'):
         member.name = values['name'].strip()
     coords = valid_member_coordinates(
