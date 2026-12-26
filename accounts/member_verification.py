@@ -13,7 +13,13 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import ConsultationLink, Member, MemberVerification, MemberVerificationLog
+from .models import (
+    ChurchMembership,
+    ConsultationLink,
+    Member,
+    MemberVerification,
+    MemberVerificationLog,
+)
 from .permissions import IsChurchRole
 
 # ADMIN_TECNICO entra pela paridade com PASTOR em IsChurchRole
@@ -96,8 +102,10 @@ class MemberVerificationView(APIView):
         )
 
     def _log(self, member, user, action, summary=''):
+        role = user.get_role_for(member.church)
         MemberVerificationLog.objects.create(
             member=member, actor=user, action=action, summary=summary,
+            actor_role=ChurchMembership.Role(role).label if role else '',
         )
 
     def _payload(self, member):
@@ -108,6 +116,7 @@ class MemberVerificationView(APIView):
                 'id': log.id,
                 'actor_name': (log.actor.name or log.actor.email)
                 if log.actor else '',
+                'actor_role': log.actor_role,
                 'action': log.action,
                 'summary': log.summary,
                 'created_at': log.created_at.isoformat(),

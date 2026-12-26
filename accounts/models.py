@@ -3254,6 +3254,8 @@ class MemberVerificationLog(models.Model):
         max_length=4, choices=[('VIEW', 'Consulta'), ('SAVE', 'Registro')],
     )
     summary = models.CharField(max_length=200, blank=True)
+    # Papel no momento do evento; o papel atual do usuário pode mudar depois
+    actor_role = models.CharField(max_length=40, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

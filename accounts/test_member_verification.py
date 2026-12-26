@@ -34,6 +34,10 @@ class MemberVerificationTests(APITestCase):
 
         self.assertEqual(response.data['status'], 'VERIFICADO')
         self.assertEqual(response.data['history'][0]['summary'], 'Verificado: CPF')
+        self.assertEqual(
+            response.data['history'][0]['actor_role'],
+            ChurchMembership.Role.SECRETARIA.label,
+        )
 
     def test_other_roles_and_other_churches_are_blocked(self):
         self._login('MEMBRO')
