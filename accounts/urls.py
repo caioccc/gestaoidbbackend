@@ -33,11 +33,6 @@ router.register(
 )
 
 urlpatterns = [
-    path(
-        'members/<int:pk>/verification/',
-        member_verification.MemberVerificationView.as_view(),
-        name='member-verification',
-    ),
     path('login/', viewsets.LoginView.as_view(), name='login'),
     path('token/refresh/', TokenRefreshView.as_view(), name='token-refresh'),
     path('register/', viewsets.RegisterView.as_view(), name='register'),
