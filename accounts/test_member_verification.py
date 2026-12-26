@@ -45,8 +45,8 @@ class MemberVerificationTests(APITestCase):
         self._login('PASTOR')
         url = reverse('consultation-link-list')
 
-        self.assertEqual(len(self.client.get(url).data), 3)
+        self.assertEqual(len(self.client.get(url).data), 6)
         response = self.client.post(url, {'title': 'x', 'url': 'javascript:alert(1)'})
 
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(ConsultationLink.objects.filter(church=self.church).count(), 3)
+        self.assertEqual(ConsultationLink.objects.filter(church=self.church).count(), 6)

@@ -24,11 +24,19 @@ DEFAULT_LINKS = [
      'https://servicos.receita.fazenda.gov.br/Servicos/CPF/ConsultaSituacao/ConsultaPublica.asp'),
     ('ANTECEDENTES', 'Antecedentes criminais (Polícia Federal)', 'Emite a certidão federal.',
      'https://www.gov.br/pt-br/servicos/emitir-certidao-de-antecedentes-criminais'),
+    ('ANTECEDENTES', 'Certidão criminal (Justiça Federal)', 'Emitida pelo tribunal da região.',
+     'https://www.cjf.jus.br/cjf/certidao-negativa'),
+    ('ANTECEDENTES', 'Mandados de prisão (BNMP/CNJ)',
+     'Mandados sigilosos não aparecem. Confira homônimos.',
+     'https://portalbnmp.cnj.jus.br'),
 ]
 STATE_LINKS = {
-    'PB': ('ANTECEDENTES', 'Antecedentes criminais (Polícia Civil da Paraíba)',
+    'PB': [('ANTECEDENTES', 'Antecedentes criminais (Polícia Civil da Paraíba)',
            'Pede nome, data de nascimento, CPF e nome da mãe.',
            'https://www.policiacivil.pb.gov.br/servicos/certidao-de-antecedentes-criminais'),
+           ('ANTECEDENTES', 'Certidão criminal (Tribunal de Justiça da Paraíba)',
+            'Sistema CERTO do TJPB.',
+            'https://app.tjpb.jus.br/certo/paginas/publico/solicitarCertidao.jsf')],
 }
 
 
@@ -58,9 +66,7 @@ class ConsultationLinkViewSet(viewsets.ModelViewSet):
         queryset = ConsultationLink.objects.filter(church=church)
         # Semeia os portais oficiais no primeiro acesso da igreja
         if self.action == 'list' and not queryset.exists():
-            links = list(DEFAULT_LINKS)
-            if church.state in STATE_LINKS:
-                links.append(STATE_LINKS[church.state])
+            links = DEFAULT_LINKS + STATE_LINKS.get(church.state, [])
             ConsultationLink.objects.bulk_create([
                 ConsultationLink(church=church, category=c, title=t, description=d, url=u)
                 for c, t, d, u in links
