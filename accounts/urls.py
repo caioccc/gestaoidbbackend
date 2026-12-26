@@ -2,7 +2,7 @@ from django.urls import path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from . import viewsets
+from . import member_verification, viewsets
 
 router = DefaultRouter()
 router.register('churches', viewsets.ChurchViewSet, basename='church')
@@ -27,7 +27,17 @@ router.register('prayer-requests', viewsets.PrayerRequestViewSet, basename='pray
 router.register('sunday-school/classes', viewsets.SundaySchoolClassViewSet, basename='sunday-school-class')
 router.register('sunday-school/sessions', viewsets.SundaySchoolSessionViewSet, basename='sunday-school-session')
 
+router.register(
+    'consultation-links', member_verification.ConsultationLinkViewSet,
+    basename='consultation-link',
+)
+
 urlpatterns = [
+    path(
+        'members/<int:pk>/verification/',
+        member_verification.MemberVerificationView.as_view(),
+        name='member-verification',
+    ),
     path('login/', viewsets.LoginView.as_view(), name='login'),
     path('token/refresh/', TokenRefreshView.as_view(), name='token-refresh'),
     path('register/', viewsets.RegisterView.as_view(), name='register'),

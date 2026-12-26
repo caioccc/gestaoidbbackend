@@ -3216,3 +3216,65 @@ class AuditEvent(models.Model):
 
     def delete(self, *args, **kwargs):
         raise TypeError('AuditEvent é append-only: não pode ser excluído.')
+
+
+class MemberVerification(models.Model):
+    """Resultado atual da Análise Cadastral de um membro."""
+
+    class Status(models.TextChoices):
+        PENDENTE = 'PENDENTE', 'Pendente'
+        EM_ANALISE = 'EM_ANALISE', 'Em análise'
+        VERIFICADO = 'VERIFICADO', 'Verificado'
+        RESSALVA = 'RESSALVA', 'Ressalva/Pendência'
+
+    member = models.OneToOneField(
+        Member, on_delete=models.CASCADE, related_name='verification',
+    )
+    status = models.CharField(
+        max_length=12, choices=Status.choices, default=Status.PENDENTE,
+    )
+    basic_data_checked = models.BooleanField(default=False)
+    cpf_checked = models.BooleanField(default=False)
+    records_checked = models.BooleanField(default=False)
+    records_checked_on = models.DateField(null=True, blank=True)
+    notes = models.TextField(blank=True, max_length=2000)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class MemberVerificationLog(models.Model):
+    """Quem abriu ou registrou a análise, e quando. Sem dados pessoais."""
+
+    member = models.ForeignKey(
+        Member, on_delete=models.CASCADE, related_name='verification_logs',
+    )
+    actor = models.ForeignKey(
+        'User', on_delete=models.SET_NULL, null=True, related_name='+',
+    )
+    action = models.CharField(
+        max_length=4, choices=[('VIEW', 'Consulta'), ('SAVE', 'Registro')],
+    )
+    summary = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+
+class ConsultationLink(models.Model):
+    """Portal de consulta configurável por igreja."""
+
+    church = models.ForeignKey(
+        Church, on_delete=models.CASCADE, related_name='consultation_links',
+    )
+    category = models.CharField(
+        max_length=14,
+        choices=[('CPF', 'CPF'), ('ANTECEDENTES', 'Antecedentes'), ('OUTRO', 'Outro')],
+        default='OUTRO',
+    )
+    title = models.CharField(max_length=120)
+    description = models.CharField(max_length=200, blank=True)
+    url = models.URLField(max_length=500)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['category', 'id']
