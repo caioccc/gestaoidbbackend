@@ -3945,6 +3945,19 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
         ctx['church'] = self.request.user.church
         return ctx
 
+    @staticmethod
+    def _reminder_url(group, month, year):
+        """Link wa.me para cobrar o check-in; `None` sem telefone válido."""
+        leader = group.leader
+        if leader is None or not services.normalize_whatsapp_phone(leader.phone):
+            return None
+        first_name = (leader.name.split() or [''])[0]
+        return services.build_whatsapp_url(
+            leader.phone,
+            f'Olá, {first_name}! Ainda não recebemos o check-in do '
+            f'{group.name} de {month:02d}/{year}. Pode registrar?',
+        )
+
     @action(detail=False, methods=['get'])
     def summary(self, request):
         church = request.user.church
@@ -3967,6 +3980,11 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 return Response({'month': f'{y:04d}-{m:02d}', 'results': []})
             groups = groups.filter(leader=own)
             reports = reports.filter(group__leader=own)
+        # O link com o telefone do líder só é gerado para quem acompanha todos os GCs
+        can_remind = is_admin(request.user) or role in (
+            'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC',
+        )
+        groups = groups.select_related('leader')
         by_group = {}
         for r in reports:
             by_group.setdefault(r.group_id, []).append(r)
@@ -4002,6 +4020,9 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 'visitor_average': round(realized_visitors_total / realized_count, 1) if realized_count else 0,
                 'last_report_date': last_date,
                 'sent': len(gr) > 0,
+                'reminder_whatsapp_url': (
+                    self._reminder_url(g, m, y) if can_remind and not gr else None
+                ),
             })
         return Response({'month': f'{y:04d}-{m:02d}', 'results': results})
 
