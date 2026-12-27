@@ -24,15 +24,21 @@ from rest_framework.status import (
 
 from scheduling.models import (
     AbsenceNotice,
+    ActivityDepartment,
+    ActivityOrderItem,
     ActivityPosition,
     ActivityServiceRole,
     Collaborator,
     CollaboratorFunction,
     Coverage,
     CoverageInvite,
+    DepartmentAssignment,
     DepartmentFunction,
+    DepartmentRole,
+    GroupAssignment,
     Participation,
     Scale,
+    ScaleGroupOrder,
     ScaleSection,
     Team,
     TeamRole,
@@ -465,3 +471,139 @@ class CollaboratorPermanentDeletionTests(PermanentDeletionBase):
         self.assertTrue(
             Collaborator.objects.filter(pk=collaborator.id).exists(),
         )
+
+
+class DepartmentPermanentDeletionTests(PermanentDeletionBase):
+    def test_excluir_definitivamente_departamento_inativo_preserva_historico(self):
+        secretaria = make_user_with_membership(
+            'secretaria.exclusao@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.SECRETARIA,
+        )
+        team = make_team(self.media, name='Câmera', is_active=True)
+        function = make_function(
+            self.media, name='Fotografia', team=team, is_active=True,
+        )
+        setup = self.make_scale_position(
+            function, team=team, confirmed=True,
+        )
+        scale = setup['scale']
+        section = setup['section']
+        activity = setup['activity']
+        activity.requires_scale = True
+        activity.save(update_fields=['requires_scale'])
+        group_assignment = GroupAssignment.objects.create(
+            scale=scale, scale_section=section, team=team,
+        )
+        team_role = ActivityServiceRole.objects.create(
+            activity=activity, name='Dirigente', team=team,
+        )
+        department_role = ActivityServiceRole.objects.create(
+            activity=activity, name='Ofertório', department=self.media,
+        )
+        group_order = ScaleGroupOrder.objects.create(
+            scale=scale, team=team, sort_order=0,
+        )
+        order_item = ActivityOrderItem.objects.create(
+            scale=scale, kind=ActivityOrderItem.Kind.TEAM,
+            team=team, sort_order=1,
+        )
+        department_assignment = DepartmentAssignment.objects.create(
+            scale=scale, scale_section=section, department=self.media,
+        )
+        ActivityDepartment.objects.create(
+            activity=activity, department=self.media,
+        )
+        self.media.is_active = False
+        self.media.save(update_fields=['is_active', 'updated_at'])
+        self.client.force_authenticate(secretaria)
+
+        response = self.client.delete(
+            f'/api/scheduling/departments/{self.media.id}/?permanent=true',
+        )
+
+        self.assertEqual(response.status_code, HTTP_204_NO_CONTENT)
+        self.media.refresh_from_db()
+        self.assertIsNotNone(self.media.deleted_at)
+        self.assertFalse(self.media.is_active)
+        self.assertFalse(Team.objects.filter(pk=team.id).exists())
+        self.assertFalse(
+            DepartmentFunction.objects.filter(pk=function.id).exists(),
+        )
+        self.assertFalse(
+            Collaborator.objects.filter(department=self.media).exists(),
+        )
+        self.assertFalse(
+            DepartmentRole.objects.filter(department=self.media).exists(),
+        )
+        self.assertFalse(
+            ActivityDepartment.objects.filter(department=self.media).exists(),
+        )
+
+        position = ActivityPosition.objects.get(pk=setup['position'].id)
+        self.assertIsNone(position.function_id)
+        self.assertEqual(position.function_name, 'Fotografia')
+        self.assertIsNone(position.team_id)
+        self.assertEqual(position.team_name, 'Câmera')
+        self.assertEqual(position.department_id, self.media.id)
+
+        participation = Participation.objects.get(
+            pk=setup['participation'].id,
+        )
+        self.assertIsNone(participation.collaborator_id)
+        self.assertEqual(participation.collaborator_name, 'Pessoa Fictícia')
+        self.assertEqual(
+            participation.status, Participation.Status.CONFIRMED,
+        )
+
+        group_assignment.refresh_from_db()
+        self.assertIsNone(group_assignment.team_id)
+        self.assertEqual(group_assignment.team_name, 'Câmera')
+        team_role.refresh_from_db()
+        self.assertIsNone(team_role.team_id)
+        self.assertEqual(team_role.team_name, 'Câmera')
+        self.assertEqual(service_role_label(team_role), 'Câmera')
+        department_role.refresh_from_db()
+        self.assertEqual(department_role.department_id, self.media.id)
+        self.assertEqual(
+            service_role_label(department_role),
+            'Departamento · Mídia',
+        )
+        self.assertEqual(
+            service_role_target_type(department_role), 'DEPARTMENT',
+        )
+        self.assertTrue(service_role_has_responsible(department_role))
+        group_order.refresh_from_db()
+        self.assertIsNone(group_order.team_id)
+        self.assertEqual(group_order.team_name, 'Câmera')
+        order_item.refresh_from_db()
+        self.assertIsNone(order_item.team_id)
+        self.assertEqual(order_item.label, 'Câmera')
+        department_assignment.refresh_from_db()
+        self.assertEqual(department_assignment.department_id, self.media.id)
+
+        event = AuditEvent.objects.filter(
+            action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
+            entity_type=AuditEvent.EntityType.DEPARTMENT,
+            entity_id=self.media.id,
+            actor=secretaria,
+        ).latest('id')
+        self.assertEqual(
+            event.metadata.get('reason_code'),
+            'department_deleted_permanently',
+        )
+
+        # Detalhe da atividade e visão mensal continuam respondendo com o
+        # histórico do departamento.
+        self.client.force_authenticate(secretaria)
+        detail = self.client.get(f'/api/scheduling/activities/{activity.id}/')
+        self.assertEqual(detail.status_code, 200)
+        self.assertIn(
+            self.media.id,
+            [row['id'] for row in detail.data['departments']],
+        )
+        overview = self.client.get(
+            '/api/scheduling/overview/', {'month': '2026-12'},
+        )
+        self.assertEqual(overview.status_code, 200)
+

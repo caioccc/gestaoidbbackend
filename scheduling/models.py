@@ -154,6 +154,14 @@ class Department(models.Model):
     )
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
     updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+    deleted_at = models.DateTimeField(
+        'Excluído definitivamente em', null=True, blank=True,
+        db_index=True,
+        help_text=(
+            'Preenchido na exclusão definitiva: mantém o registro como '
+            'âncora histórica das escalas, fora das listas e seleções.'
+        ),
+    )
 
     class Meta:
         verbose_name = 'Departamento'
@@ -162,7 +170,8 @@ class Department(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=['church', 'name'],
-                name='sched_unique_department_church_name',
+                condition=models.Q(deleted_at__isnull=True),
+                name='sched_unique_department_church_name_active',
             ),
         ]
         indexes = [

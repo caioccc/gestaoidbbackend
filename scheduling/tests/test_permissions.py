@@ -1,5 +1,5 @@
 """Testes de autorização e escopo do módulo de escalas (T024)."""
-from datetime import date
+from datetime import date, datetime, timezone
 
 from django.test import TestCase
 
@@ -135,17 +135,23 @@ class SchedulingScopeTests(TestCase):
         )
         self.assertEqual(self._ids(get_visible_departments(self.volunteer)), set())
 
-    def test_manageable_departments_exclude_church_roles_without_scope(self):
+    def test_manageable_departments_include_church_roles_and_scope(self):
+        all_church_ids = {self.media.id, self.sound.id}
         self.assertEqual(
             self._ids(get_manageable_departments(self.admin)),
-            {self.media.id, self.sound.id},
-        )
-        self.assertEqual(self._ids(get_manageable_departments(self.pastor)), set())
-        self.assertEqual(
-            self._ids(get_manageable_departments(self.secretaria)), set(),
+            all_church_ids,
         )
         self.assertEqual(
-            self._ids(get_manageable_departments(self.admin_tecnico)), set(),
+            self._ids(get_manageable_departments(self.pastor)),
+            all_church_ids,
+        )
+        self.assertEqual(
+            self._ids(get_manageable_departments(self.secretaria)),
+            all_church_ids,
+        )
+        self.assertEqual(
+            self._ids(get_manageable_departments(self.admin_tecnico)),
+            all_church_ids,
         )
         self.assertEqual(
             self._ids(get_manageable_departments(self.leader)), {self.media.id},
@@ -160,6 +166,26 @@ class SchedulingScopeTests(TestCase):
         self.assertEqual(
             self._ids(get_manageable_departments(self.volunteer)), set(),
         )
+
+    def test_deleted_department_is_out_of_visible_and_manageable_scopes(self):
+        deleted = make_department(
+            self.church,
+            name='Departamento Excluído',
+            deleted_at=datetime.now(timezone.utc),
+            is_active=False,
+        )
+
+        for user in (self.admin, self.pastor, self.secretaria, self.admin_tecnico):
+            self.assertNotIn(
+                deleted.id, self._ids(get_visible_departments(user)),
+            )
+            self.assertNotIn(
+                deleted.id, self._ids(get_manageable_departments(user)),
+            )
+        self.assertNotIn(
+            deleted.id, self._ids(get_visible_departments(self.leader)),
+        )
+        self.assertFalse(can_manage_schedule(self.admin, deleted))
 
     def test_cross_church_isolation(self):
         self.assertEqual(
@@ -194,19 +220,29 @@ class SchedulingScopeTests(TestCase):
         self.assertEqual(event.entity_id, self.sound.id)
         self.assertEqual(event.metadata, {'reason_code': 'scope_denied'})
 
-    def test_church_roles_read_but_do_not_manage(self):
+    def test_church_roles_manage_all_departments_of_church(self):
         for user in (self.pastor, self.secretaria, self.admin_tecnico):
             self.assertTrue(
                 require_department_scope(user, self.media, manage=False),
             )
-            with self.assertRaises(ScopeDenied):
-                require_department_scope(user, self.media, manage=True)
+            self.assertTrue(
+                require_department_scope(user, self.media, manage=True),
+            )
+            self.assertTrue(
+                require_department_scope(user, self.sound, manage=True),
+            )
+        with self.assertRaises(ScopeDenied):
+            require_department_scope(
+                self.pastor, self.external_department, manage=True,
+            )
 
     def test_can_manage_schedule(self):
         self.assertTrue(can_manage_schedule(self.leader, self.media))
         self.assertFalse(can_manage_schedule(self.leader, self.sound))
         self.assertTrue(can_manage_schedule(self.coordinator, self.sound))
-        self.assertFalse(can_manage_schedule(self.pastor, self.media))
+        self.assertTrue(can_manage_schedule(self.pastor, self.media))
+        self.assertTrue(can_manage_schedule(self.secretaria, self.sound))
+        self.assertTrue(can_manage_schedule(self.admin_tecnico, self.media))
         self.assertTrue(can_manage_schedule(self.admin, self.media))
         self.assertFalse(can_manage_schedule(self.volunteer, self.media))
 
@@ -282,3 +318,18 @@ class SchedulingScopeTests(TestCase):
 
         self.assertTrue(can_view_reason(self.sector_leader, notice))
         self.assertFalse(can_view_reason(self.leader, notice))
+
+    def test_secretaria_views_reason_only_with_own_department_scope(self):
+        secretaria_leader = make_department_user(
+            'secretaria.lider@exemplo.invalid',
+            self.church,
+            self.media,
+            role=DepartmentRole.Role.COORDINATOR,
+        )
+        secretaria_leader.church_memberships.update(
+            role=ChurchMembership.Role.SECRETARIA,
+        )
+        notice = self._make_absence(self.media)
+
+        self.assertTrue(can_view_reason(secretaria_leader, notice))
+        self.assertFalse(can_view_reason(self.secretaria, notice))

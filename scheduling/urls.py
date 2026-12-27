@@ -16,6 +16,7 @@ from .viewsets import (
     MyScheduleView,
     OverviewView,
     ParticipationViewSet,
+    SectorViewSet,
     TeamViewSet,
 )
 
@@ -24,6 +25,7 @@ app_name = 'scheduling'
 router = DefaultRouter()
 router.register('activities', ActivityViewSet, basename='activity')
 router.register('departments', DepartmentViewSet, basename='department')
+router.register('sectors', SectorViewSet, basename='sector')
 router.register('teams', TeamViewSet, basename='team')
 router.register('functions', DepartmentFunctionViewSet, basename='function')
 router.register('collaborators', CollaboratorViewSet, basename='collaborator')

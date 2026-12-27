@@ -147,3 +147,11 @@ class CollaboratorMustBeInactive(SchedulingError):
     default_message = (
         'Desative a pessoa antes de excluí-la definitivamente.'
     )
+
+
+class DepartmentMustBeInactive(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.department_must_be_inactive'
+    default_message = (
+        'Desative o departamento antes de excluí-lo definitivamente.'
+    )

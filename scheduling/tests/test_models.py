@@ -8,6 +8,7 @@ from datetime import date, datetime, time
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.test import TestCase
+from django.utils import timezone
 
 from accounts.models import MinistryArea
 from finance.models import CalendarEvent
@@ -113,6 +114,17 @@ class SectorAndDepartmentModelTests(TestCase):
             make_department(self.other_church, name='Mídia').church,
             self.other_church,
         )
+
+    def test_department_name_is_free_after_permanent_deletion_marker(self):
+        department = make_department(self.church, name='Mídia')
+        department.deleted_at = timezone.now()
+        department.is_active = False
+        department.save(update_fields=['deleted_at', 'is_active', 'updated_at'])
+
+        reused = make_department(self.church, name='Mídia')
+
+        self.assertNotEqual(reused.id, department.id)
+        self.assertIsNone(reused.deleted_at)
 
     def test_department_inherits_defaults_from_settings(self):
         SchedulingSettings.for_church(self.church)

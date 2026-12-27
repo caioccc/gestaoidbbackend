@@ -10,17 +10,25 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from scheduling.models import (
+    ActivityDepartment,
     Collaborator,
     CollaboratorFunction,
+    Department,
     DepartmentFunction,
+    DepartmentRole,
+    SchedulingSettings,
     Team,
+    TeamRole,
 )
 from scheduling.tests.factories import (
+    make_activity,
     make_collaborator,
     make_department,
     make_department_user,
     make_function,
     make_scheduling_church,
+    make_sector,
+    make_settings,
     make_team,
 )
 
@@ -188,12 +196,21 @@ class DepartmentApiTests(TestCase):
         )
 
     def test_telefone_manual_so_aparece_para_quem_gerencia_o_departamento(self):
+        team = make_team(self.media, name='Câmera')
+        group_leader = make_user_with_membership(
+            'lider.grupo.telefone@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.MEMBRO,
+        )
+        TeamRole.objects.create(
+            team=team, user=group_leader, role=TeamRole.Role.LEADER,
+        )
         make_collaborator(
             self.media,
             manual_name='Visitante Fictício',
             manual_phone='+55 83 90000-0000',
         )
-        self.client.force_authenticate(self.secretaria)
+        self.client.force_authenticate(group_leader)
         read_only = self.client.get(f'{DEPARTMENTS_URL}{self.media.id}/')
         self.assertEqual(read_only.status_code, status.HTTP_200_OK)
         self.assertFalse(read_only.data['can_manage'])
@@ -237,16 +254,24 @@ class DepartmentApiTests(TestCase):
             ).exists(),
         )
 
-    def test_secretaria_sem_escopo_nao_edita_departamento(self):
+    def test_secretaria_edita_departamento_da_igreja(self):
         self.client.force_authenticate(self.secretaria)
         response = self.client.patch(
             f'{DEPARTMENTS_URL}{self.media.id}/',
             {'name': 'Outro nome'},
             format='json',
         )
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.media.refresh_from_db()
-        self.assertEqual(self.media.name, 'Mídia')
+        self.assertEqual(self.media.name, 'Outro nome')
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
+                entity_type=AuditEvent.EntityType.DEPARTMENT,
+                entity_id=self.media.id,
+                actor=self.secretaria,
+            ).exists(),
+        )
 
     def test_admin_edita_qualquer_departamento_da_igreja(self):
         self.client.force_authenticate(self.admin)
@@ -636,4 +661,509 @@ class DepartmentApiTests(TestCase):
         self.assertEqual(
             response.data['collaborators'][0]['id'],
             linked_collaborator.id,
+        )
+
+
+class DepartmentCreateTests(TestCase):
+    def setUp(self):
+        self.church = make_scheduling_church('Igreja Cadastro Fictícia')
+        self.other_church = make_scheduling_church('Outra Igreja Cadastro')
+        self.media = make_department(self.church, name='Mídia')
+        self.media_leader = make_department_user(
+            'lider.cadastro@exemplo.invalid', self.church, self.media,
+        )
+        self.secretaria = make_user_with_membership(
+            'secretaria.cadastro@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.SECRETARIA,
+        )
+        self.pastor = make_user_with_membership(
+            'pastor.cadastro@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.PASTOR,
+        )
+        self.admin_tecnico = make_user_with_membership(
+            'tecnico.cadastro@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.ADMIN_TECNICO,
+        )
+        self.admin = make_user(
+            'admin.cadastro@exemplo.invalid',
+            name='Admin Fictício',
+            church=self.church,
+            is_staff=True,
+        )
+        self.volunteer = make_user_with_membership(
+            'voluntario.cadastro@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.MEMBRO,
+        )
+        self.client = APIClient()
+
+    def test_secretaria_cria_departamento_com_nome_normalizado_e_defaults(self):
+        make_settings(
+            self.church,
+            confirmation_required_default=False,
+            substitution_approval_required_default=False,
+        )
+        self.client.force_authenticate(self.secretaria)
+
+        response = self.client.post(
+            DEPARTMENTS_URL,
+            {'name': '  Acolhimento  ', 'color': '#228be6'},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data['name'], 'Acolhimento')
+        self.assertEqual(response.data['color'], '#228be6')
+        self.assertTrue(response.data['active'])
+        self.assertTrue(response.data['can_manage'])
+        self.assertEqual(response.data['planning_period'], 'FORTNIGHT')
+        self.assertFalse(response.data['confirmation_required'])
+        self.assertFalse(response.data['substitution_approval_required'])
+        department = Department.objects.get(pk=response.data['id'])
+        self.assertEqual(department.church_id, self.church.id)
+        self.assertEqual(department.name, 'Acolhimento')
+        event = AuditEvent.objects.get(
+            action=AuditEvent.Action.SCHEDULE_UPDATED,
+            entity_type=AuditEvent.EntityType.DEPARTMENT,
+            entity_id=department.id,
+        )
+        self.assertEqual(event.actor, self.secretaria)
+        self.assertEqual(event.result, AuditEvent.Result.SUCCESS)
+        self.assertNotIn('Acolhimento', str(event.metadata))
+
+    def test_cria_com_campos_opcionais_da_mesma_igreja(self):
+        sector = make_sector(self.church, name='Comunicação')
+        area = MinistryArea.objects.create(
+            church=self.church, name='Acolhimento',
+        )
+        self.client.force_authenticate(self.admin_tecnico)
+
+        response = self.client.post(
+            DEPARTMENTS_URL,
+            {
+                'name': 'Recepção',
+                'color': '#2f9e44',
+                'sector': sector.id,
+                'planning_period': 'MONTH',
+                'confirmation_required': True,
+                'substitution_approval_required': True,
+                'ministry_areas': [area.id],
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        department = Department.objects.get(pk=response.data['id'])
+        self.assertEqual(department.sector_id, sector.id)
+        self.assertEqual(department.planning_period, 'MONTH')
+        self.assertTrue(department.confirmation_required)
+        self.assertTrue(department.substitution_approval_required)
+        self.assertEqual(list(department.ministry_areas.all()), [area])
+
+    def test_nome_duplicado_case_insensitive_e_recusado(self):
+        self.client.force_authenticate(self.secretaria)
+
+        for name in ('mídia', '  MÍDIA  '):
+            response = self.client.post(
+                DEPARTMENTS_URL, {'name': name}, format='json',
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            Department.objects.filter(church=self.church).count(), 1,
+        )
+
+    def test_nome_obrigatorio_e_sem_apenas_espacos(self):
+        self.client.force_authenticate(self.secretaria)
+
+        for payload in ({}, {'name': '   '}):
+            response = self.client.post(
+                DEPARTMENTS_URL, payload, format='json',
+            )
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            Department.objects.filter(church=self.church).count(), 1,
+        )
+
+    def test_setor_e_area_de_outra_igreja_sao_recusados(self):
+        other_sector = make_sector(self.other_church, name='Setor Externo')
+        other_area = MinistryArea.objects.create(
+            church=self.other_church, name='Área Externa',
+        )
+        self.client.force_authenticate(self.secretaria)
+
+        with_sector = self.client.post(
+            DEPARTMENTS_URL,
+            {'name': 'Novo 1', 'sector': other_sector.id},
+            format='json',
+        )
+        with_area = self.client.post(
+            DEPARTMENTS_URL,
+            {'name': 'Novo 2', 'ministry_areas': [other_area.id]},
+            format='json',
+        )
+
+        self.assertEqual(
+            with_sector.status_code, status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            with_area.status_code, status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertFalse(
+            Department.objects.filter(church=self.church).exclude(
+                pk=self.media.pk,
+            ).exists(),
+        )
+
+    def test_mesmo_nome_em_outra_igreja_e_permitido(self):
+        other_secretaria = make_user_with_membership(
+            'secretaria.outra.cadastro@exemplo.invalid',
+            self.other_church,
+            ChurchMembership.Role.SECRETARIA,
+        )
+        self.client.force_authenticate(other_secretaria)
+
+        response = self.client.post(
+            DEPARTMENTS_URL, {'name': 'Mídia'}, format='json',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(
+            Department.objects.get(pk=response.data['id']).church_id,
+            self.other_church.id,
+        )
+
+    def test_gestao_da_igreja_cria_departamento(self):
+        self.client.force_authenticate(self.admin)
+        admin_response = self.client.post(
+            DEPARTMENTS_URL, {'name': 'Admin Fictício'}, format='json',
+        )
+        self.client.force_authenticate(self.pastor)
+        pastor_response = self.client.post(
+            DEPARTMENTS_URL, {'name': 'Pastor Fictício'}, format='json',
+        )
+        self.client.force_authenticate(self.secretaria)
+        secretaria_response = self.client.post(
+            DEPARTMENTS_URL, {'name': 'Secretaria Fictícia'}, format='json',
+        )
+        self.client.force_authenticate(self.admin_tecnico)
+        tecnico_response = self.client.post(
+            DEPARTMENTS_URL, {'name': 'Técnico Fictício'}, format='json',
+        )
+
+        for response in (
+            admin_response, pastor_response, secretaria_response,
+            tecnico_response,
+        ):
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+    def test_lideranca_e_voluntario_recebem_403_auditado(self):
+        for user in (self.media_leader, self.volunteer):
+            self.client.force_authenticate(user)
+            response = self.client.post(
+                DEPARTMENTS_URL, {'name': 'Não permitido'}, format='json',
+            )
+            self.assertEqual(
+                response.status_code, status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                response.data['code'], 'scheduling.scope_denied',
+            )
+            event = AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                actor=user,
+            ).latest('id')
+            self.assertEqual(event.result, AuditEvent.Result.DENIED)
+            self.assertEqual(event.church_id, self.church.id)
+        self.assertFalse(
+            Department.objects.filter(name='Não permitido').exists(),
+        )
+
+    def test_sectors_lists_active_sectors_of_active_church(self):
+        make_sector(self.church, name='Comunicação', is_active=True)
+        make_sector(self.church, name='Inativo', is_active=False)
+        make_sector(self.other_church, name='Externo')
+        self.client.force_authenticate(self.secretaria)
+
+        response = self.client.get('/api/scheduling/sectors/')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [item['name'] for item in result_items(response.data)],
+            ['Comunicação'],
+        )
+
+    def test_sectors_are_denied_for_leadership_with_audit(self):
+        self.client.force_authenticate(self.media_leader)
+
+        response = self.client.get('/api/scheduling/sectors/')
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                result=AuditEvent.Result.DENIED,
+                actor=self.media_leader,
+            ).exists(),
+        )
+
+
+class DepartmentLifecycleTests(TestCase):
+    def setUp(self):
+        self.church = make_scheduling_church('Igreja Ciclo Fictícia')
+        self.other_church = make_scheduling_church('Outra Igreja Ciclo')
+        self.media = make_department(self.church, name='Mídia')
+        self.worship = make_department(self.church, name='Louvor')
+        self.outside = make_department(self.other_church, name='Externo')
+        self.media_leader = make_department_user(
+            'lider.ciclo@exemplo.invalid', self.church, self.media,
+        )
+        self.secretaria = make_user_with_membership(
+            'secretaria.ciclo@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.SECRETARIA,
+        )
+        self.pastor = make_user_with_membership(
+            'pastor.ciclo@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.PASTOR,
+        )
+        self.admin_tecnico = make_user_with_membership(
+            'tecnico.ciclo@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.ADMIN_TECNICO,
+        )
+        self.admin = make_user(
+            'admin.ciclo@exemplo.invalid',
+            name='Admin Fictício',
+            church=self.church,
+            is_staff=True,
+        )
+        self.volunteer = make_user_with_membership(
+            'voluntario.ciclo@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.MEMBRO,
+        )
+        self.client = APIClient()
+
+    def test_gestao_da_igreja_edita_qualquer_departamento(self):
+        for user in (
+            self.admin, self.pastor, self.secretaria, self.admin_tecnico,
+        ):
+            self.client.force_authenticate(user)
+            response = self.client.patch(
+                f'{DEPARTMENTS_URL}{self.worship.id}/',
+                {'planning_period': 'WEEK'},
+                format='json',
+            )
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    def test_lideranca_edita_somente_o_proprio_departamento(self):
+        self.client.force_authenticate(self.media_leader)
+        response = self.client.patch(
+            f'{DEPARTMENTS_URL}{self.worship.id}/',
+            {'planning_period': 'WEEK'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.worship.refresh_from_db()
+        self.assertEqual(self.worship.planning_period, 'FORTNIGHT')
+
+    def test_renomear_para_nome_existente_case_insensitive_e_recusado(self):
+        self.client.force_authenticate(self.secretaria)
+        response = self.client.patch(
+            f'{DEPARTMENTS_URL}{self.media.id}/',
+            {'name': 'LOUVOR'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.media.refresh_from_db()
+        self.assertEqual(self.media.name, 'Mídia')
+
+    def test_desativar_mantem_listado_como_inativo_e_reativa(self):
+        self.client.force_authenticate(self.secretaria)
+
+        deactivate = self.client.delete(f'{DEPARTMENTS_URL}{self.media.id}/')
+        self.assertEqual(
+            deactivate.status_code, status.HTTP_204_NO_CONTENT,
+        )
+        self.media.refresh_from_db()
+        self.assertFalse(self.media.is_active)
+        self.assertIsNone(self.media.deleted_at)
+        listing = self.client.get(DEPARTMENTS_URL)
+        rows = {
+            item['id']: item for item in result_items(listing.data)
+        }
+        self.assertIn(self.media.id, rows)
+        self.assertFalse(rows[self.media.id]['active'])
+
+        reactivate = self.client.patch(
+            f'{DEPARTMENTS_URL}{self.media.id}/',
+            {'is_active': True},
+            format='json',
+        )
+        self.assertEqual(reactivate.status_code, status.HTTP_200_OK)
+        self.media.refresh_from_db()
+        self.assertTrue(self.media.is_active)
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
+                entity_type=AuditEvent.EntityType.DEPARTMENT,
+                entity_id=self.media.id,
+                actor=self.secretaria,
+            ).exists(),
+        )
+
+    def test_lider_nao_desativa_departamento(self):
+        self.client.force_authenticate(self.media_leader)
+        response = self.client.delete(f'{DEPARTMENTS_URL}{self.media.id}/')
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.media.refresh_from_db()
+        self.assertTrue(self.media.is_active)
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                result=AuditEvent.Result.DENIED,
+                actor=self.media_leader,
+            ).exists(),
+        )
+
+    def test_lider_nao_altera_is_active(self):
+        self.client.force_authenticate(self.media_leader)
+        response = self.client.patch(
+            f'{DEPARTMENTS_URL}{self.media.id}/',
+            {'is_active': False},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.media.refresh_from_db()
+        self.assertTrue(self.media.is_active)
+
+    def test_excluir_definitivamente_ativo_e_recusado(self):
+        self.client.force_authenticate(self.secretaria)
+        response = self.client.delete(
+            f'{DEPARTMENTS_URL}{self.media.id}/?permanent=true',
+        )
+        self.assertEqual(response.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(
+            response.data['code'], 'scheduling.department_must_be_inactive',
+        )
+        self.media.refresh_from_db()
+        self.assertIsNone(self.media.deleted_at)
+
+    def test_excluir_definitivamente_inativo_limpa_estrutura_e_libera_nome(self):
+        team = make_team(self.media, name='Câmera')
+        make_function(self.media, name='Fotografia', team=team)
+        make_collaborator(self.media, manual_name='Pessoa Fictícia')
+        activity = make_activity(self.church, title='Culto Fictício')
+        ActivityDepartment.objects.create(
+            activity=activity, department=self.media,
+        )
+        self.media.is_active = False
+        self.media.save(update_fields=['is_active', 'updated_at'])
+        self.client.force_authenticate(self.secretaria)
+
+        response = self.client.delete(
+            f'{DEPARTMENTS_URL}{self.media.id}/?permanent=true',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
+        self.media.refresh_from_db()
+        self.assertIsNotNone(self.media.deleted_at)
+        self.assertFalse(self.media.is_active)
+        self.assertFalse(Team.objects.filter(pk=team.id).exists())
+        self.assertFalse(
+            DepartmentFunction.objects.filter(department_id=self.media.id).exists(),
+        )
+        self.assertFalse(
+            Collaborator.objects.filter(department_id=self.media.id).exists(),
+        )
+        self.assertFalse(
+            DepartmentRole.objects.filter(department_id=self.media.id).exists(),
+        )
+        self.assertFalse(
+            ActivityDepartment.objects.filter(department_id=self.media.id).exists(),
+        )
+        listing = self.client.get(DEPARTMENTS_URL)
+        self.assertNotIn(
+            self.media.id,
+            [item['id'] for item in result_items(listing.data)],
+        )
+        detail = self.client.get(f'{DEPARTMENTS_URL}{self.media.id}/')
+        self.assertEqual(detail.status_code, status.HTTP_403_FORBIDDEN)
+
+        # O nome pode ser reutilizado em um novo departamento.
+        recreate = self.client.post(
+            DEPARTMENTS_URL, {'name': 'Mídia'}, format='json',
+        )
+        self.assertEqual(recreate.status_code, status.HTTP_201_CREATED)
+        self.assertNotEqual(recreate.data['id'], self.media.id)
+
+        event = AuditEvent.objects.filter(
+            action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
+            entity_type=AuditEvent.EntityType.DEPARTMENT,
+            entity_id=self.media.id,
+            actor=self.secretaria,
+        ).latest('id')
+        self.assertEqual(
+            event.metadata.get('reason_code'),
+            'department_deleted_permanently',
+        )
+        self.assertNotIn('Pessoa Fictícia', str(event.metadata))
+
+    def test_lideranca_e_voluntario_nao_excluem_nem_desativam(self):
+        for user in (self.media_leader, self.volunteer):
+            self.client.force_authenticate(user)
+            response = self.client.delete(
+                f'{DEPARTMENTS_URL}{self.media.id}/',
+            )
+            self.assertEqual(
+                response.status_code, status.HTTP_403_FORBIDDEN,
+            )
+        self.media.is_active = False
+        self.media.save(update_fields=['is_active', 'updated_at'])
+        self.client.force_authenticate(self.volunteer)
+        permanent = self.client.delete(
+            f'{DEPARTMENTS_URL}{self.media.id}/?permanent=true',
+        )
+        self.assertEqual(permanent.status_code, status.HTTP_403_FORBIDDEN)
+        self.media.refresh_from_db()
+        self.assertIsNone(self.media.deleted_at)
+
+    def test_nao_permite_desativar_departamento_de_outra_igreja(self):
+        self.client.force_authenticate(self.secretaria)
+        response = self.client.delete(
+            f'{DEPARTMENTS_URL}{self.outside.id}/',
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.outside.refresh_from_db()
+        self.assertTrue(self.outside.is_active)
+
+    def test_gestao_da_igreja_gerencia_estrutura_de_qualquer_departamento(self):
+        self.client.force_authenticate(self.secretaria)
+        team = self.client.post(
+            '/api/scheduling/teams/',
+            {'department': self.worship.id, 'name': 'Banda'},
+            format='json',
+        )
+        function = self.client.post(
+            '/api/scheduling/functions/',
+            {
+                'department': self.worship.id,
+                'team': team.data['id'],
+                'name': 'Violão',
+            },
+            format='json',
+        )
+        collaborator = self.client.post(
+            f'{DEPARTMENTS_URL}{self.worship.id}/collaborators/',
+            {'manual_name': 'Pessoa Fictícia'},
+            format='json',
+        )
+        self.assertEqual(team.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(function.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(
+            collaborator.status_code, status.HTTP_201_CREATED,
         )

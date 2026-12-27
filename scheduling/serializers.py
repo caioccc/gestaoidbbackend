@@ -23,6 +23,7 @@ from scheduling.models import (
     Participation,
     Scale,
     ScaleSection,
+    Sector,
     Team,
     TeamRole,
 )
@@ -560,7 +561,7 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
 
     date = serializers.DateField(source='occurrence_date')
     departments = serializers.PrimaryKeyRelatedField(
-        queryset=Department.objects.all(),
+        queryset=Department.objects.filter(deleted_at__isnull=True),
         many=True,
         required=False,
         write_only=True,
@@ -1133,13 +1134,39 @@ class DepartmentDetailSerializer(DepartmentSummarySerializer):
 
 
 class DepartmentWriteSerializer(serializers.ModelSerializer):
+    is_active = serializers.BooleanField(required=False)
+
     class Meta:
         model = Department
         fields = [
-            'name', 'color', 'sector', 'planning_period',
+            'name', 'color', 'is_active', 'sector', 'planning_period',
             'confirmation_required', 'substitution_approval_required',
             'ministry_areas',
         ]
+
+    def validate_name(self, value):
+        name = (value or '').strip()
+        if not name:
+            raise serializers.ValidationError(
+                'Informe o nome do departamento.',
+            )
+        request = self.context.get('request')
+        church = get_active_church(request)
+        candidates = Department.objects.filter(
+            church=church,
+            deleted_at__isnull=True,
+        )
+        if self.instance is not None:
+            candidates = candidates.exclude(pk=self.instance.pk)
+        folded = name.casefold()
+        if any(
+            existing.casefold() == folded
+            for existing in candidates.values_list('name', flat=True)
+        ):
+            raise serializers.ValidationError(
+                'Já existe um departamento com este nome nesta igreja.',
+            )
+        return name
 
     def validate_sector(self, sector):
         if sector is None:
@@ -1161,6 +1188,27 @@ class DepartmentWriteSerializer(serializers.ModelSerializer):
                     'A área de atuação não pertence à igreja ativa.',
                 )
         return areas
+
+    def create(self, validated_data):
+        church = validated_data.pop('church')
+        data = dict(validated_data)
+        # Campos não informados herdam os padrões da igreja no model.
+        for flag in (
+            'confirmation_required', 'substitution_approval_required',
+        ):
+            if flag not in self.initial_data:
+                data.pop(flag, None)
+        areas = data.pop('ministry_areas', None)
+        department = Department.objects.create(church=church, **data)
+        if areas is not None:
+            department.ministry_areas.set(areas)
+        return department
+
+
+class SectorSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Sector
+        fields = ['id', 'name']
 
 
 # --------------------------------------------------------------------------- #
@@ -1231,13 +1279,13 @@ class ScaleGroupAssignmentWriteSerializer(serializers.Serializer):
 
 class ScaleDepartmentAssignmentWriteSerializer(serializers.Serializer):
     department = serializers.PrimaryKeyRelatedField(
-        queryset=Department.objects.all(),
+        queryset=Department.objects.filter(deleted_at__isnull=True),
     )
 
 
 class ScaleDepartmentWriteSerializer(serializers.Serializer):
     department = serializers.PrimaryKeyRelatedField(
-        queryset=Department.objects.all(),
+        queryset=Department.objects.filter(deleted_at__isnull=True),
     )
     notes = serializers.CharField(
         required=False, allow_blank=True, default='',

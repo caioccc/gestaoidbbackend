@@ -25,6 +25,7 @@ from scheduling.exceptions import (
     ActiveChurchRequired,
     CollaboratorMustBeInactive,
     DepartmentAssignmentNotConfirmed,
+    DepartmentMustBeInactive,
     FunctionMustBeInactive,
     GroupAssignmentNotConfirmed,
     ParticipationNotConfirmed,
@@ -36,6 +37,8 @@ from scheduling.exceptions import (
 from scheduling.models import (
     AbsenceNotice,
     Activity,
+    ActivityDepartment,
+    ActivityOrderItem,
     ActivityPosition,
     ActivityServiceRole,
     Collaborator,
@@ -45,11 +48,13 @@ from scheduling.models import (
     Department,
     DepartmentAssignment,
     DepartmentFunction,
+    DepartmentRole,
     ExportSnapshot,
     GroupAssignment,
     Participation,
     Scale,
     ScaleGroupOrder,
+    Sector,
     Team,
     TeamRole,
 )
@@ -106,6 +111,7 @@ from scheduling.serializers import (
     ParticipationStatusSerializer,
     ScaleSerializer,
     ScaleWriteSerializer,
+    SectorSerializer,
     get_active_church,
 )
 from scheduling.services import audit
@@ -169,7 +175,7 @@ def _record_scope_denied(user, church, request, entity_id=None):
 
 def _department_in_church(church, department_id, request, user):
     department = Department.objects.filter(
-        pk=department_id, church=church,
+        pk=department_id, church=church, deleted_at__isnull=True,
     ).first()
     if department is None:
         _record_scope_denied(user, church, request, entity_id=department_id)
@@ -953,6 +959,76 @@ def _wants_permanent_delete(request):
     return str(raw).strip().lower() in {'1', 'true', 'yes'}
 
 
+def _delete_department_permanently(department, request):
+    """Exclui definitivamente um departamento inativo sem perder histórico.
+
+    Grupos, funções e pessoas são removidos com snapshot dos nomes nas
+    escalas (vagas, participações, grupos-unidade, funções de culto e ordem
+    do culto). O departamento permanece como âncora histórica inativa
+    (`deleted_at`), fora das listas e seleções, e o nome pode ser reutilizado.
+    """
+    with transaction.atomic():
+        for team in list(Team.objects.filter(department=department)):
+            ActivityPosition.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
+            ActivityServiceRole.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
+            GroupAssignment.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
+            ScaleGroupOrder.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
+            ActivityOrderItem.objects.filter(team=team).update(
+                label=team.name, team=None,
+            )
+        for function in list(
+            DepartmentFunction.objects.filter(department=department),
+        ):
+            CollaboratorFunction.objects.filter(function=function).delete()
+            ActivityPosition.objects.filter(function=function).update(
+                function_name=function.name, function=None,
+            )
+        collaborators = list(
+            Collaborator.objects.filter(
+                department=department,
+            ).select_related('member'),
+        )
+        for collaborator in collaborators:
+            display_name = _collaborator_display_name(collaborator)
+            Participation.objects.filter(collaborator=collaborator).update(
+                collaborator_name=display_name, collaborator=None,
+            )
+            CoverageInvite.objects.filter(collaborator=collaborator).update(
+                collaborator_name=display_name, collaborator=None,
+            )
+            Coverage.objects.filter(
+                substitute_collaborator=collaborator,
+            ).update(
+                substitute_collaborator_name=display_name,
+                substitute_collaborator=None,
+            )
+        ActivityDepartment.objects.filter(department=department).delete()
+        DepartmentRole.objects.filter(department=department).delete()
+        Team.objects.filter(department=department).delete()
+        DepartmentFunction.objects.filter(department=department).delete()
+        Collaborator.objects.filter(department=department).delete()
+        department.ministry_areas.clear()
+        department.is_active = False
+        department.deleted_at = timezone.now()
+        department.save(
+            update_fields=['is_active', 'deleted_at', 'updated_at'],
+        )
+        _record_department_change(
+            department,
+            request.user,
+            request,
+            reason_code='department_deleted_permanently',
+        )
+
+
 def _collaborator_display_name(collaborator):
     if collaborator.member_id:
         return collaborator.member.name
@@ -1051,6 +1127,7 @@ class DepartmentViewSet(viewsets.GenericViewSet):
     def _base_queryset(self):
         return Department.objects.filter(
             church=self.get_church(),
+            deleted_at__isnull=True,
         ).select_related('sector').prefetch_related(
             'ministry_areas',
             'roles__user',
@@ -1092,7 +1169,9 @@ class DepartmentViewSet(viewsets.GenericViewSet):
         church = self.get_church()
         visible = get_visible_departments(request.user, church)
         if is_scale_coordinator_in_church(request.user, church):
-            visible = Department.objects.filter(church=church)
+            visible = Department.objects.filter(
+                church=church, deleted_at__isnull=True,
+            )
         if not can_read_church(request.user, church) and not visible.exists():
             _record_scope_denied(request.user, church, request)
             raise ScopeDenied()
@@ -1152,8 +1231,45 @@ class DepartmentViewSet(viewsets.GenericViewSet):
             for user in users
         ])
 
+    def create(self, request):
+        church = self.get_church()
+        if not can_manage_church_activities(request.user, church):
+            _record_scope_denied(request.user, church, request)
+            raise ScopeDenied()
+        serializer = DepartmentWriteSerializer(
+            data=request.data,
+            context=self.get_serializer_context(),
+        )
+        serializer.is_valid(raise_exception=True)
+        department = serializer.save(church=church)
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_UPDATED,
+            actor=request.user,
+            church=church,
+            entity_type=AuditEvent.EntityType.DEPARTMENT,
+            entity_id=department.id,
+            metadata={'source': 'app', 'reason_code': 'department_created'},
+            request=request,
+        )
+        return Response(
+            DepartmentDetailSerializer(
+                department, context=self.get_serializer_context(),
+            ).data,
+            status=status.HTTP_201_CREATED,
+        )
+
     def partial_update(self, request, pk=None):
         department = self._department(pk, manage=True)
+        if (
+            'is_active' in request.data
+            and not can_manage_church_activities(
+                request.user, department.church,
+            )
+        ):
+            record_scope_denied(
+                actor=request.user, department=department, request=request,
+            )
+            raise ScopeDenied()
         serializer = DepartmentWriteSerializer(
             department,
             data=request.data,
@@ -1166,6 +1282,33 @@ class DepartmentViewSet(viewsets.GenericViewSet):
         return Response(DepartmentDetailSerializer(
             department, context=self.get_serializer_context(),
         ).data)
+
+    def destroy(self, request, pk=None):
+        church = self.get_church()
+        department = self._base_queryset().filter(pk=pk).first()
+        if department is None:
+            _record_scope_denied(
+                request.user, church, request, entity_id=pk,
+            )
+            raise ScopeDenied()
+        if not can_manage_church_activities(request.user, church):
+            record_scope_denied(
+                actor=request.user, department=department, request=request,
+            )
+            raise ScopeDenied()
+        if _wants_permanent_delete(request):
+            if department.is_active:
+                raise DepartmentMustBeInactive()
+            _delete_department_permanently(department, request)
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        if department.is_active:
+            department.is_active = False
+            department.save(update_fields=['is_active', 'updated_at'])
+            _record_department_change(
+                department, request.user, request,
+                reason_code='department_deactivated',
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=['get'], url_path='teams')
     def teams(self, request, pk=None):
@@ -2201,3 +2344,27 @@ class DepartmentAssignmentViewSet(viewsets.GenericViewSet):
             AbsenceNoticeResponseSerializer(payload).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class SectorViewSet(viewsets.ReadOnlyModelViewSet):
+    """Setores ativos da igreja ativa (seletor opcional do departamento)."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = SectorSerializer
+
+    def get_queryset(self):
+        church = get_active_church(self.request)
+        if not can_read_church(self.request.user, church):
+            audit.record_event(
+                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                result=AuditEvent.Result.DENIED,
+                actor=self.request.user,
+                church=church,
+                entity_type=AuditEvent.EntityType.SCOPE,
+                metadata={'reason_code': 'scope_denied'},
+                request=self.request,
+            )
+            raise ScopeDenied()
+        return Sector.objects.filter(
+            church=church, is_active=True,
+        ).order_by('name')

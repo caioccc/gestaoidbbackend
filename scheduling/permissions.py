@@ -49,13 +49,18 @@ def _active_church(user, church=None):
 def _scope_filter(user, church):
     """Filtro de departamentos por escopo direto ou por setor, na igreja ativa."""
     direct = DepartmentRole.objects.filter(
-        user=user, is_active=True, department__church=church,
+        user=user,
+        is_active=True,
+        department__church=church,
+        department__deleted_at__isnull=True,
     ).values_list('department_id', flat=True)
     sector_ids = SectorRole.objects.filter(
         user=user, is_active=True, sector__church=church,
     ).values_list('sector_id', flat=True)
     by_sector = Department.objects.filter(
-        church=church, sector_id__in=sector_ids,
+        church=church,
+        sector_id__in=sector_ids,
+        deleted_at__isnull=True,
     ).values_list('id', flat=True)
     return Q(id__in=direct) | Q(id__in=by_sector)
 
@@ -66,7 +71,9 @@ def get_visible_departments(user, church=None):
     if church is None or user is None or not user.is_authenticated:
         return Department.objects.none()
 
-    departments = Department.objects.filter(church=church)
+    departments = Department.objects.filter(
+        church=church, deleted_at__isnull=True,
+    )
     if is_admin(user):
         return departments
     if user.get_role_for(church) in CHURCH_READ_ROLES:
@@ -82,15 +89,17 @@ def get_visible_departments(user, church=None):
 def get_manageable_departments(user, church=None):
     """Departamentos que o usuário pode editar/publicar na igreja ativa.
 
-    Papéis da igreja (Pastor, Admin Técnico, Secretaria) **não** editam sem um
-    escopo de departamento ou setor.
+    ADMIN e a gestão da igreja (Pastor, Admin Técnico, Secretaria) gerenciam
+    todos os departamentos da igreja; liderança/setor/grupo fica no escopo.
     """
     church = _active_church(user, church)
     if church is None or user is None or not user.is_authenticated:
         return Department.objects.none()
 
-    departments = Department.objects.filter(church=church)
-    if is_admin(user):
+    departments = Department.objects.filter(
+        church=church, deleted_at__isnull=True,
+    )
+    if is_admin(user) or can_manage_church_activities(user, church):
         return departments
     return departments.filter(_scope_filter(user, church)).distinct()
 
@@ -109,8 +118,10 @@ def get_team_manage_scope(user, church=None):
         or not getattr(user, 'is_authenticated', False)
     ):
         return {}
-    departments = Department.objects.filter(church=church)
-    if is_admin(user):
+    departments = Department.objects.filter(
+        church=church, deleted_at__isnull=True,
+    )
+    if is_admin(user) or can_manage_church_activities(user, church):
         return {
             dept_id: None
             for dept_id in departments.values_list('id', flat=True)
@@ -140,7 +151,10 @@ def get_managed_teams(user, church=None):
         or not getattr(user, 'is_authenticated', False)
     ):
         return Team.objects.none()
-    queryset = Team.objects.filter(department__church=church)
+    queryset = Team.objects.filter(
+        department__church=church,
+        department__deleted_at__isnull=True,
+    )
     if is_admin(user):
         return queryset
     full_departments = get_manageable_departments(user, church).values_list(
@@ -279,7 +293,9 @@ def is_activity_scale_coordinator(user, activity):
         department__isnull=False,
     ).values_list('department_id', flat=True)
     for department in Department.objects.filter(
-        church=activity.church, id__in=target_ids,
+        church=activity.church,
+        id__in=target_ids,
+        deleted_at__isnull=True,
     ):
         if can_manage_schedule(user, department):
             return True
@@ -297,6 +313,7 @@ def get_activity_scale_scope(user, activity):
             dept_id: None
             for dept_id in Department.objects.filter(
                 church=activity.church,
+                deleted_at__isnull=True,
             ).values_list('id', flat=True)
         }
     return get_team_manage_scope(user, activity.church)
@@ -390,6 +407,7 @@ def require_scale_manage(user, activity, department_ids=None, request=None):
             church_departments = set(
                 Department.objects.filter(
                     church=activity.church,
+                    deleted_at__isnull=True,
                 ).values_list('id', flat=True),
             )
             allowed = bool(department_ids) and set(department_ids).issubset(
@@ -564,6 +582,14 @@ def can_view_reason(user, absence_notice):
         return SchedulingSettings.for_church(
             church,
         ).allow_admin_technician_reason_access
+    if role == ChurchMembership.Role.SECRETARIA:
+        # Secretaria só lê o motivo com escopo próprio de departamento/setor;
+        # a gestão da igreja não abre o motivo (FR-032).
+        return Department.objects.filter(
+            pk=department.pk,
+            church=church,
+            deleted_at__isnull=True,
+        ).filter(_scope_filter(user, church)).exists()
 
     return get_manageable_departments(user, church).filter(
         pk=department.pk,
