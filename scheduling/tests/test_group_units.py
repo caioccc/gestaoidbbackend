@@ -257,7 +257,7 @@ class GroupUnitScaleApiTests(TestCase):
         self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(denied.data['code'], 'scheduling.scope_denied')
 
-    def test_remover_unidade_com_resposta_e_bloqueado_pela_montagem(self):
+    def test_remover_unidade_com_resposta_e_permitido_pela_montagem(self):
         self._save(self._payload(departments=[{
             'department': self.worship.id,
             'notes': '',
@@ -268,25 +268,13 @@ class GroupUnitScaleApiTests(TestCase):
         assignment.status = GroupAssignment.Status.CONFIRMED
         assignment.save(update_fields=['status'])
 
-        blocked = self._save(self._payload(departments=[{
+        removed = self._save(self._payload(departments=[{
             'department': self.worship.id,
             'notes': '',
             'positions': [],
             'group_assignments': [],
         }]))
-        self.assertEqual(blocked.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertTrue(GroupAssignment.objects.filter(pk=assignment.pk).exists())
-
-        # Sem resposta, a remoção é permitida.
-        assignment.status = GroupAssignment.Status.PENDING
-        assignment.save(update_fields=['status'])
-        allowed = self._save(self._payload(departments=[{
-            'department': self.worship.id,
-            'notes': '',
-            'positions': [],
-            'group_assignments': [],
-        }]))
-        self.assertEqual(allowed.status_code, status.HTTP_200_OK)
+        self.assertEqual(removed.status_code, status.HTTP_200_OK)
         self.assertFalse(GroupAssignment.objects.filter(pk=assignment.pk).exists())
 
     def test_copiar_escala_copia_grupos_unidade_como_pendente(self):
@@ -472,13 +460,20 @@ class GroupUnitParticipationApiTests(TestCase):
             again.data['code'], 'scheduling.group_assignment_not_confirmed',
         )
 
-    def test_lider_de_grupo_outro_lider_e_voluntario_nao_confirmam(self):
-        for user in (
-            self.team_leader,
-            self.other_team_leader,
-            self.volunteer,
-            self.secretaria,
-        ):
+    def test_lider_de_grupo_confirma_o_proprio_grupo_e_outros_recebem_403(self):
+        confirmed = self._confirm(user=self.team_leader)
+        self.assertEqual(confirmed.status_code, status.HTTP_200_OK)
+        self.assertEqual(confirmed.data['status'], 'CONFIRMED')
+        self.assertEqual(confirmed.data['source'], 'LEADER')
+        self.assignment.refresh_from_db()
+        self.assertEqual(
+            self.assignment.status, GroupAssignment.Status.CONFIRMED,
+        )
+        self.assertEqual(self.assignment.confirmed_by, self.team_leader)
+        undone = self._confirm({'undo': True}, user=self.team_leader)
+        self.assertEqual(undone.status_code, status.HTTP_200_OK)
+
+        for user in (self.other_team_leader, self.volunteer):
             denied = self._confirm(user=user)
             self.assertEqual(
                 denied.status_code, status.HTTP_403_FORBIDDEN,
@@ -541,22 +536,38 @@ class GroupUnitParticipationApiTests(TestCase):
             duplicate.data['code'], 'scheduling.absence_already_open',
         )
 
-    def test_lider_de_grupo_nao_registra_ausencia_do_proprio_grupo(self):
+    def test_lider_de_grupo_registra_ausencia_do_proprio_grupo(self):
         self.client.force_authenticate(self.team_leader)
         response = self.client.post(
             f'{GROUP_ASSIGNMENTS_URL}{self.assignment.id}/absence/',
             {},
             format='json',
         )
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
-        self.assertFalse(
-            AbsenceNotice.objects.filter(
-                group_assignment=self.assignment,
-            ).exists(),
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(
+            response.data['requested_by_name'], self.team_leader.name,
         )
+        self.assignment.refresh_from_db()
+        self.assertEqual(
+            self.assignment.status, GroupAssignment.Status.ABSENCE_NOTICED,
+        )
+        notice = AbsenceNotice.objects.get(
+            group_assignment=self.assignment,
+        )
+        self.assertEqual(notice.requested_by, self.team_leader)
+        self.assertEqual(notice.owner, self.team_leader)
+
+        # Liderança de outro grupo não registra ausência neste grupo.
+        self.client.force_authenticate(self.other_team_leader)
+        denied = self.client.post(
+            f'{GROUP_ASSIGNMENTS_URL}{self.assignment.id}/absence/',
+            {},
+            format='json',
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_detalhe_expoe_grupos_unidade_com_permissao_por_papel(self):
-        # Liderança de grupo lê a escala, mas não recebe ações de resposta.
+        # Liderança do Siloé recebe ação no próprio grupo-unidade.
         self.client.force_authenticate(self.team_leader)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
         self.assertEqual(detail.status_code, status.HTTP_200_OK)
@@ -564,7 +575,17 @@ class GroupUnitParticipationApiTests(TestCase):
         self.assertEqual(row['id'], self.assignment.id)
         self.assertEqual(row['team_name'], 'Siloé')
         self.assertEqual(row['status'], 'PENDING')
-        self.assertFalse(row['can_update_status'])
+        self.assertTrue(row['can_update_status'])
+
+        # Liderança de outro grupo lê, mas não recebe ação.
+        self.client.force_authenticate(self.other_team_leader)
+        detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertFalse(
+            detail.data['departments'][0]['group_assignments'][0][
+                'can_update_status'
+            ],
+        )
 
         self.client.force_authenticate(self.dept_leader)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
@@ -574,11 +595,11 @@ class GroupUnitParticipationApiTests(TestCase):
             ],
         )
 
-        # A secretaria lê o detalhe, mas não registra confirmação de grupo.
+        # A secretaria gerencia a atividade e registra confirmação de grupo.
         self.client.force_authenticate(self.secretaria)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
         self.assertEqual(detail.status_code, status.HTTP_200_OK)
-        self.assertFalse(
+        self.assertTrue(
             detail.data['departments'][0]['group_assignments'][0][
                 'can_update_status'
             ],

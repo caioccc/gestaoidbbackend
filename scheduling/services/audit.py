@@ -95,6 +95,8 @@ def _absence_church(absence_notice):
         return absence_notice.participation.scale.activity.church
     if absence_notice.group_assignment_id:
         return absence_notice.group_assignment.scale.activity.church
+    if absence_notice.department_assignment_id:
+        return absence_notice.department_assignment.scale.activity.church
     return None
 
 

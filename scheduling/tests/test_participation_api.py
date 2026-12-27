@@ -6,8 +6,9 @@ Cobre:
 - registro de ausência pela liderança (pessoa e sem conta) com comprovante;
 - `POST /participations/<id>/confirm/` removido e `SCHEDULE_CONFIRMED` sem
   novas emissões (mantido no enum como histórico);
-- permissões: somente gestão plena do departamento, coordenação da atividade
-  e ADMIN; liderança de grupo e voluntário recebem 403;
+- permissões: gestão de grupo/departamento no próprio escopo, coordenação da
+  atividade, ADMIN, Secretaria, Admin Técnico e Pastor confirmam;
+  liderança de outro grupo/departamento e voluntário recebem 403;
 - departamento com confirmação desligada não gera pendência.
 """
 from datetime import date, time
@@ -371,11 +372,11 @@ class ParticipationLeadershipTests(TestCase):
     # ------------------------------------------------------------------ #
     # Permissões
     # ------------------------------------------------------------------ #
-    def test_lider_de_grupo_voluntario_e_secretaria_nao_confirmam(self):
+    def test_quem_nao_gerencia_a_vaga_recebe_403(self):
+        # A vaga é da Mídia: a liderança do Siloé (Louvor) não tem escopo.
         denied_users = (
             self.team_leader,
             self.volunteer_user,
-            self.secretaria,
             self.worship_leader,
         )
         for user in denied_users:
@@ -400,27 +401,171 @@ class ParticipationLeadershipTests(TestCase):
         for event in denied_events:
             self.assertEqual(event.result, AuditEvent.Result.DENIED)
 
-    def test_lider_de_grupo_nao_ausenta_nem_confirma_o_proprio_grupo(self):
+    def test_lider_de_grupo_confirma_e_ausenta_o_proprio_grupo(self):
         self.client.force_authenticate(self.team_leader)
         group_confirm = self.client.post(
             f'{GROUP_ASSIGNMENTS_URL}{self.group_assignment.id}/confirm/',
         )
-        self.assertEqual(group_confirm.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(group_confirm.status_code, status.HTTP_200_OK)
+        self.assertEqual(group_confirm.data['source'], 'LEADER')
+        self.group_assignment.refresh_from_db()
+        self.assertEqual(
+            self.group_assignment.status, GroupAssignment.Status.CONFIRMED,
+        )
+        self.assertEqual(
+            self.group_assignment.confirmed_by, self.team_leader,
+        )
+        undone = self.client.post(
+            f'{GROUP_ASSIGNMENTS_URL}{self.group_assignment.id}/confirm/',
+            {'undo': True},
+            format='json',
+        )
+        self.assertEqual(undone.status_code, status.HTTP_200_OK)
+        self.group_assignment.refresh_from_db()
+        self.assertEqual(
+            self.group_assignment.status, GroupAssignment.Status.PENDING,
+        )
         group_absence = self.client.post(
             f'{GROUP_ASSIGNMENTS_URL}{self.group_assignment.id}/absence/',
             {},
             format='json',
         )
-        self.assertEqual(group_absence.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(group_absence.status_code, status.HTTP_201_CREATED)
         self.group_assignment.refresh_from_db()
         self.assertEqual(
-            self.group_assignment.status, GroupAssignment.Status.PENDING,
+            self.group_assignment.status, GroupAssignment.Status.ABSENCE_NOTICED,
         )
-        self.assertFalse(
-            AbsenceNotice.objects.filter(
-                group_assignment=self.group_assignment,
+        notice = AbsenceNotice.objects.get(
+            group_assignment=self.group_assignment,
+        )
+        self.assertEqual(notice.requested_by, self.team_leader)
+
+        # Grupo de outro líder no mesmo departamento continua negado.
+        other_assignment = GroupAssignment.objects.create(
+            scale=self.scale,
+            scale_section=self.worship_section,
+            team=self.aguias,
+        )
+        denied = self.client.post(
+            f'{GROUP_ASSIGNMENTS_URL}{other_assignment.id}/confirm/',
+        )
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        denied_absence = self.client.post(
+            f'{GROUP_ASSIGNMENTS_URL}{other_assignment.id}/absence/',
+            {},
+            format='json',
+        )
+        self.assertEqual(
+            denied_absence.status_code, status.HTTP_403_FORBIDDEN,
+        )
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                action=AuditEvent.Action.SCHEDULE_CONFIRMED_ON_BEHALF,
+                actor=self.team_leader,
+                entity_type=AuditEvent.EntityType.GROUP_ASSIGNMENT,
+                entity_id=self.group_assignment.id,
             ).exists(),
         )
+
+    def test_lider_de_grupo_confirma_e_ausenta_participacao_do_proprio_grupo(self):
+        siloe_function = make_function(
+            self.worship, name='Vocal Siloé', team=self.siloe,
+        )
+        siloe_position = ActivityPosition.objects.create(
+            activity=self.activity,
+            department=self.worship,
+            function=siloe_function,
+            team=self.siloe,
+            required_count=1,
+        )
+        siloe_member = make_member(
+            self.church, name='Pessoa do Siloé Fictícia',
+        )
+        siloe_collaborator = make_collaborator(
+            self.worship, member=siloe_member, team=self.siloe,
+        )
+        siloe_participation = Participation.objects.create(
+            scale=self.scale,
+            scale_section=self.worship_section,
+            position=siloe_position,
+            collaborator=siloe_collaborator,
+        )
+
+        response = self._confirm(siloe_participation, self.team_leader)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['source'], 'LEADER')
+        self.assertEqual(
+            response.data['confirmed_by_name'], self.team_leader.name,
+        )
+        siloe_participation.refresh_from_db()
+        self.assertEqual(
+            siloe_participation.status, Participation.Status.CONFIRMED,
+        )
+        self.assertEqual(
+            siloe_participation.confirmed_by, self.team_leader,
+        )
+        undone = self._confirm(
+            siloe_participation, self.team_leader, {'undo': True},
+        )
+        self.assertEqual(undone.status_code, status.HTTP_200_OK)
+
+        absent = self._absence(siloe_participation, self.team_leader)
+        self.assertEqual(absent.status_code, status.HTTP_201_CREATED)
+        notice = AbsenceNotice.objects.get(
+            participation=siloe_participation,
+        )
+        self.assertEqual(notice.requested_by, self.team_leader)
+        self.assertEqual(notice.owner, self.team_leader)
+
+        # Vaga sem team explícito herda o grupo da função.
+        fallback_function = make_function(
+            self.worship, name='Ministro Siloé', team=self.siloe,
+        )
+        fallback_position = ActivityPosition.objects.create(
+            activity=self.activity,
+            department=self.worship,
+            function=fallback_function,
+            required_count=1,
+        )
+        fallback_collaborator = make_collaborator(
+            self.worship,
+            member=make_member(self.church, name='Pessoa Fallback Siloé'),
+            team=self.siloe,
+        )
+        fallback_participation = Participation.objects.create(
+            scale=self.scale,
+            scale_section=self.worship_section,
+            position=fallback_position,
+            collaborator=fallback_collaborator,
+        )
+        fallback = self._confirm(fallback_participation, self.team_leader)
+        self.assertEqual(fallback.status_code, status.HTTP_200_OK)
+
+        # Pessoas de outro grupo ou sem grupo continuam negadas.
+        denied = self._confirm(self.worship_participation, self.team_leader)
+        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        ungrouped_function = make_function(
+            self.worship, name='Sem Grupo', team=None,
+        )
+        ungrouped_position = ActivityPosition.objects.create(
+            activity=self.activity,
+            department=self.worship,
+            function=ungrouped_function,
+            required_count=1,
+        )
+        ungrouped_participation = Participation.objects.create(
+            scale=self.scale,
+            scale_section=self.worship_section,
+            position=ungrouped_position,
+            collaborator=make_collaborator(
+                self.worship,
+                member=make_member(self.church, name='Pessoa Sem Grupo'),
+            ),
+        )
+        ungrouped = self._confirm(
+            ungrouped_participation, self.team_leader,
+        )
+        self.assertEqual(ungrouped.status_code, status.HTTP_403_FORBIDDEN)
 
     def test_coordenacao_da_atividade_confirma_e_ausenta_outro_departamento(self):
         response = self._confirm(
@@ -457,9 +602,11 @@ class ParticipationLeadershipTests(TestCase):
             self.media_leader: (True, False),
             self.worship_leader: (False, True),
             self.missions_leader: (True, True),
-            self.team_leader: (False, False),
+            # Liderança do Siloé confirma o grupo-unidade do Siloé, mas não
+            # uma vaga da Mídia.
+            self.team_leader: (False, True),
             self.volunteer_user: (False, False),
-            self.secretaria: (False, False),
+            self.secretaria: (True, True),
             self.admin: (True, True),
         }
         for user, (person_ok, group_ok) in expected.items():
@@ -474,7 +621,7 @@ class ParticipationLeadershipTests(TestCase):
                 msg=f'grupo-unidade para {user}',
             )
 
-    def test_detalhe_indica_can_update_status_somente_para_gestao_plena(self):
+    def test_detalhe_indica_can_update_status_por_escopo(self):
         self.client.force_authenticate(self.media_leader)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
         self.assertEqual(detail.status_code, status.HTTP_200_OK)
@@ -488,12 +635,27 @@ class ParticipationLeadershipTests(TestCase):
         )
         self.assertTrue(person['can_update_status'])
 
-        # Liderança de grupo e secretaria leem, mas não recebem ações.
+        # Liderança do Siloé confirma o próprio grupo-unidade e não as
+        # pessoas do grupo Águia da Paz.
         self.client.force_authenticate(self.team_leader)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
         self.assertEqual(detail.status_code, status.HTTP_200_OK)
-        group = detail.data['departments'][0]['group_assignments'][0]
-        self.assertFalse(group['can_update_status'])
+        worship_row = next(
+            row for row in detail.data['departments']
+            if row['id'] == self.worship.id
+        )
+        group = next(
+            item for item in worship_row['group_assignments']
+            if item['id'] == self.group_assignment.id
+        )
+        self.assertTrue(group['can_update_status'])
+        worship_person = next(
+            item
+            for position in worship_row['positions']
+            for item in position['people']
+            if item['participation'] == self.worship_participation.id
+        )
+        self.assertFalse(worship_person['can_update_status'])
 
         self.client.force_authenticate(self.secretaria)
         detail = self.client.get(f'{ACTIVITIES_URL}{self.activity.id}/')
@@ -501,9 +663,9 @@ class ParticipationLeadershipTests(TestCase):
         for row in detail.data['departments']:
             for position in row['positions']:
                 for item in position['people']:
-                    self.assertFalse(item['can_update_status'])
+                    self.assertTrue(item['can_update_status'])
             for assignment in row.get('group_assignments', []):
-                self.assertFalse(assignment['can_update_status'])
+                self.assertTrue(assignment['can_update_status'])
 
     # ------------------------------------------------------------------ #
     # Ausência pela liderança
@@ -583,8 +745,8 @@ class ParticipationLeadershipTests(TestCase):
         )
         self.assertEqual(draft.data['code'], 'scheduling.scale_not_published')
 
-    def test_lider_de_grupo_e_voluntario_nao_registram_ausencia(self):
-        for user in (self.team_leader, self.volunteer_user, self.secretaria):
+    def test_quem_nao_gerencia_a_vaga_nao_registra_ausencia(self):
+        for user in (self.team_leader, self.volunteer_user):
             response = self._absence(self.participation, user)
             self.assertEqual(
                 response.status_code, status.HTTP_403_FORBIDDEN,

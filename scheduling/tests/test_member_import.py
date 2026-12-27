@@ -97,6 +97,11 @@ class MemberImportTests(TestCase):
         self.assertIn(available.id, suggested_ids)
         self.assertIn(with_account.id, suggested_ids)
         self.assertNotIn(linked.id, suggested_ids)
+        rows = {row['member_id']: row for row in response.data['rows']}
+        self.assertEqual(set(rows), {available.id, with_account.id, linked.id})
+        self.assertTrue(rows[linked.id]['already_linked'])
+        self.assertFalse(rows[available.id]['already_linked'])
+        self.assertIn('area', rows[available.id])
         self.assertFalse(
             Collaborator.objects.filter(
                 department=self.media, member=available,

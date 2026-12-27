@@ -5,6 +5,7 @@ from rest_framework.routers import DefaultRouter
 from .viewsets import (
     ActivityViewSet,
     CollaboratorViewSet,
+    DepartmentAssignmentViewSet,
     DepartmentFunctionViewSet,
     DepartmentViewSet,
     ExportPdfView,
@@ -29,6 +30,11 @@ router.register('collaborators', CollaboratorViewSet, basename='collaborator')
 router.register('participations', ParticipationViewSet, basename='participation')
 router.register(
     'group-assignments', GroupAssignmentViewSet, basename='group-assignment',
+)
+router.register(
+    'department-assignments',
+    DepartmentAssignmentViewSet,
+    basename='department-assignment',
 )
 
 urlpatterns = [

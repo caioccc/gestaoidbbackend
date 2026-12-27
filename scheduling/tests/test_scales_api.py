@@ -166,6 +166,52 @@ class ScaleApiTests(TestCase):
         ).exists(),
         )
 
+    def test_remover_vaga_com_resposta_registrada_e_permitido(self):
+        self._save()
+        scale = Scale.objects.get(activity=self.activity)
+        scale.status = Scale.Status.PUBLISHED
+        scale.version = 1
+        scale.save(update_fields=['status', 'version'])
+        participation = Participation.objects.get(scale=scale)
+        participation.status = Participation.Status.CONFIRMED
+        participation.save(update_fields=['status'])
+
+        response = self._save(self._payload(departments=[{
+            'department': self.media.id,
+            'notes': '',
+            'positions': [],
+        }]))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(
+            ActivityPosition.objects.filter(activity=self.activity).exists(),
+        )
+        self.assertFalse(Participation.objects.filter(scale=scale).exists())
+        scale.refresh_from_db()
+        self.assertEqual(scale.version, 2)
+        self.assertTrue(AuditEvent.objects.filter(
+            action=AuditEvent.Action.SCHEDULE_UPDATED,
+            entity_type=AuditEvent.EntityType.SCHEDULE,
+            entity_id=scale.id,
+        ).exists())
+
+    def test_remover_pessoa_com_resposta_registrada_da_vaga_e_permitido(self):
+        self._save()
+        scale = Scale.objects.get(activity=self.activity)
+        participation = Participation.objects.get(scale=scale)
+        participation.status = Participation.Status.CONFIRMED
+        participation.save(update_fields=['status'])
+        payload = self._payload()
+        payload['departments'][0]['positions'][0]['collaborators'] = []
+
+        response = self._save(payload)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(
+            ActivityPosition.objects.filter(activity=self.activity).exists(),
+        )
+        self.assertFalse(Participation.objects.filter(scale=scale).exists())
+
     def test_salvar_novamente_nao_duplica_estrutura(self):
         first = self._save()
         second = self._save()
@@ -180,6 +226,167 @@ class ScaleApiTests(TestCase):
         self.assertEqual(
             Participation.objects.filter(scale__activity=self.activity).count(),
             1,
+        )
+
+    def test_substituicao_mantem_anterior_como_substituida_e_vincula_substituto(self):
+        another_member = make_member(
+            self.church, name='Pessoa Fictícia 2',
+        )
+        another = make_collaborator(self.media, member=another_member)
+        substitute_member = make_member(
+            self.church, name='Pessoa Fictícia 3',
+        )
+        substitute = make_collaborator(
+            self.media, member=substitute_member,
+        )
+        payload = self._payload()
+        position = payload['departments'][0]['positions'][0]
+        position['required_count'] = 2
+        position['collaborators'] = [self.collaborator.id, another.id]
+        created = self._save(payload)
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        scale = Scale.objects.get(activity=self.activity)
+        original = Participation.objects.get(
+            scale=scale, collaborator=self.collaborator,
+        )
+        original.status = Participation.Status.ABSENCE_NOTICED
+        original.save(update_fields=['status'])
+
+        position['id'] = created.data['sections'][0]['positions'][0]['id']
+        position['collaborators'] = [
+            self.collaborator.id, another.id, substitute.id,
+        ]
+        position['substitutions'] = [
+            {'original': self.collaborator.id, 'substitute': substitute.id},
+        ]
+        updated = self._save(payload)
+        self.assertEqual(updated.status_code, status.HTTP_200_OK)
+        rows = {
+            row['collaborator']: row
+            for row in updated.data['sections'][0]['positions'][0][
+                'participations'
+            ]
+        }
+        self.assertNotIn(self.collaborator.id, rows)
+        self.assertEqual(rows[substitute.id]['status'], 'PENDING')
+        self.assertEqual(
+            rows[substitute.id]['replaces_name'], 'Pessoa Fictícia 1',
+        )
+        original.refresh_from_db()
+        self.assertEqual(original.status, Participation.Status.SUBSTITUTED)
+        self.assertEqual(
+            original.substituted_by.collaborator_id, substitute.id,
+        )
+        self.assertEqual(original.substituted_by_name, 'Pessoa Fictícia 3')
+
+        # Salvar de novo sem reenviar substitutions preserva o vínculo.
+        payload['departments'][0]['positions'][0].pop('substitutions')
+        saved_again = self._save(payload)
+        self.assertEqual(saved_again.status_code, status.HTTP_200_OK)
+        original.refresh_from_db()
+        self.assertEqual(original.status, Participation.Status.SUBSTITUTED)
+        self.assertEqual(
+            original.substituted_by.collaborator_id, substitute.id,
+        )
+
+        detail = self.client.get(f'/api/scheduling/activities/{self.activity.id}/')
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        people = detail.data['departments'][0]['positions'][0]['people']
+        by_name = {person['name']: person for person in people}
+        self.assertNotIn('Pessoa Fictícia 1', by_name)
+        self.assertEqual(
+            by_name['Pessoa Fictícia 3']['replaces_name'],
+            'Pessoa Fictícia 1',
+        )
+
+        overview = self.client.get(
+            '/api/scheduling/overview/', {'month': '2026-12'},
+        )
+        self.assertEqual(overview.status_code, status.HTTP_200_OK)
+        overview_people = {
+            person['name']
+            for person in overview.data['activities'][0]['departments'][0][
+                'positions'
+            ][0]['people']
+        }
+        self.assertEqual(
+            overview_people, {'Pessoa Fictícia 2', 'Pessoa Fictícia 3'},
+        )
+
+    def test_pessoa_anteriormente_substituida_pode_voltar_como_substituta(self):
+        second_member = make_member(self.church, name='Pessoa Fictícia 2')
+        second = make_collaborator(self.media, member=second_member)
+        third_member = make_member(self.church, name='Pessoa Fictícia 3')
+        third = make_collaborator(self.media, member=third_member)
+        payload = self._payload()
+        position = payload['departments'][0]['positions'][0]
+        position['required_count'] = 2
+        position['collaborators'] = [self.collaborator.id, second.id]
+        created = self._save(payload)
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+        position['id'] = created.data['sections'][0]['positions'][0]['id']
+
+        scale = Scale.objects.get(activity=self.activity)
+        first = Participation.objects.get(
+            scale=scale, collaborator=self.collaborator,
+        )
+        first.status = Participation.Status.ABSENCE_NOTICED
+        first.save(update_fields=['status'])
+        replaced = self._save({
+            **payload,
+            'departments': [{
+                **payload['departments'][0],
+                'positions': [{
+                    **position,
+                    'collaborators': [second.id, third.id],
+                    'substitutions': [{
+                        'original': self.collaborator.id,
+                        'substitute': third.id,
+                    }],
+                }],
+            }],
+        })
+        self.assertEqual(replaced.status_code, status.HTTP_200_OK)
+        substitute = Participation.objects.get(
+            scale=scale, collaborator=third,
+        )
+        substitute.status = Participation.Status.ABSENCE_NOTICED
+        substitute.save(update_fields=['status'])
+
+        # A pessoa antes substituída volta como substituta da substituta.
+        restored = self._save({
+            **payload,
+            'departments': [{
+                **payload['departments'][0],
+                'positions': [{
+                    **position,
+                    'collaborators': [second.id, self.collaborator.id],
+                    'substitutions': [{
+                        'original': third.id,
+                        'substitute': self.collaborator.id,
+                    }],
+                }],
+            }],
+        })
+        self.assertEqual(restored.status_code, status.HTTP_200_OK)
+        first.refresh_from_db()
+        substitute.refresh_from_db()
+        self.assertEqual(first.status, Participation.Status.PENDING)
+        self.assertIsNone(first.substituted_by_id)
+        self.assertEqual(first.substituted_by_name, '')
+        self.assertEqual(substitute.status, Participation.Status.SUBSTITUTED)
+        self.assertEqual(substitute.substituted_by, first)
+        self.assertEqual(substitute.substituted_by_name, 'Pessoa Fictícia 1')
+        rows = {
+            row['collaborator']: row
+            for row in restored.data['sections'][0]['positions'][0][
+                'participations'
+            ]
+        }
+        self.assertEqual(rows[self.collaborator.id]['status'], 'PENDING')
+        self.assertEqual(
+            rows[self.collaborator.id]['replaces_name'], 'Pessoa Fictícia 3',
         )
 
     def test_quantidade_menor_que_um_e_recusada(self):
@@ -531,9 +738,9 @@ class ScaleApiTests(TestCase):
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
         self.assertFalse(Scale.objects.filter(activity=self.activity).exists())
 
-    def test_secretaria_sem_escopo_nao_edita_escala(self):
+    def test_secretaria_gerencia_a_escala_da_atividade(self):
         response = self._save(user=self.secretaria)
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
 
     def test_admin_edita_escala_de_qualquer_departamento(self):
         payload = self._payload()

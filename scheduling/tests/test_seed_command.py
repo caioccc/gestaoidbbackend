@@ -8,6 +8,7 @@ from accounts.models import Church, Member
 
 from scheduling.models import (
     Activity,
+    ActivityOrderItem,
     ActivityServiceRole,
     Collaborator,
     Department,
@@ -69,9 +70,49 @@ class SeedSchedulingDemoCommandTests(TestCase):
             first_activity.positions.values('department').distinct().count(),
             4,
         )
+        media_positions = list(
+            first_activity.positions.filter(
+                department__name='Mídia',
+            ).values_list('function__name', flat=True),
+        )
+        self.assertEqual(
+            set(media_positions),
+            {'Fotografia', 'Transmissão', 'Operador de Som'},
+        )
+        for position in first_activity.positions.filter(
+            department__name='Mídia',
+        ):
+            self.assertGreaterEqual(position.required_count, 2)
+        self.assertGreaterEqual(
+            Participation.objects.filter(
+                scale=first_activity.scale,
+                position__department__name='Mídia',
+            ).count(),
+            6,
+        )
+        self.assertGreaterEqual(
+            Participation.objects.filter(
+                scale=first_activity.scale,
+                position__department__name='Som',
+            ).count(),
+            2,
+        )
         scale = first_activity.scale
         self.assertEqual(scale.status, Scale.Status.PUBLISHED)
         self.assertGreaterEqual(scale.version, 1)
+        self.assertEqual(
+            list(
+                ActivityOrderItem.objects.filter(scale=scale)
+                .order_by('sort_order')
+                .values_list('kind', 'label'),
+            ),
+            [
+                ('TEAM', 'Águia da Paz'),
+                ('SERVICE_ROLE', 'Ofertório'),
+                ('TEAM', 'Frutos do Espírito'),
+                ('SERVICE_ROLE', 'Preletor'),
+            ],
+        )
         self.assertNotIn('cpf', output.lower())
         self.assertNotIn('telefone', output.lower())
 
@@ -109,9 +150,16 @@ class SeedSchedulingDemoCommandTests(TestCase):
         )
         self.assertIsNone(roles['Dirigente'].member_id)
         self.assertTrue(roles['Preletor'].manual_name)
-        self.assertTrue(
-            roles['Ofertório'].member_id or roles['Ofertório'].team_id,
+        self.assertIsNotNone(roles['Ofertório'].team_id)
+        self.assertEqual(roles['Ofertório'].team.name, 'Diáconos')
+        self.assertIsNotNone(roles['Ofertório'].assigned_member_id)
+        self.assertEqual(
+            roles['Ofertório'].assigned_member.name, 'Pessoa Fictícia 8',
         )
+        self.assertEqual(roles['Ofertório'].notes, 'palavra no ofertório')
+        self.assertFalse(roles['Dirigente'].in_worship_order)
+        self.assertTrue(roles['Preletor'].in_worship_order)
+        self.assertTrue(roles['Ofertório'].in_worship_order)
 
         night = Activity.objects.get(
             church=self.church, title='Culto da Noite',

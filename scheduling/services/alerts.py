@@ -18,22 +18,57 @@ from django.utils import timezone
 from scheduling.models import (
     Activity,
     ActivityDepartment,
+    ActivityOrderItem,
     ActivityPosition,
     ActivityServiceRole,
     Department,
+    DepartmentAssignment,
     GroupAssignment,
     Participation,
     Scale,
+    ScaleGroupOrder,
 )
 from scheduling.services.calendar import month_range, sync_month
+from scheduling.services.order import (
+    compute_moment_order,
+    order_maps,
+    order_service_roles,
+)
 
 STATUS_LABELS = {
     'READY': 'Tudo pronto',
-    'OPEN_SLOTS': 'Faltam pessoas',
-    'PENDING_CONFIRMATION': 'Aguardando confirmação',
+    'OPEN_SLOTS': 'Falta 1 pessoa',
+    'PENDING_CONFIRMATION': 'Falta 1 confirmação',
     'NO_SCALE': 'Não precisa de escala',
     'CANCELLED': 'Cancelada',
 }
+
+
+def status_label_for(status, coverage=None, event_attention=None):
+    """Rótulo de status em caixa de frase, com contagem quando houver."""
+    coverage = coverage or {}
+    if status == OPEN_SLOTS:
+        missing = max(
+            coverage.get('required', 0) - coverage.get('filled', 0), 0,
+        )
+        if missing > 1:
+            return f'Faltam {missing} pessoas'
+        if (
+            missing == 0
+            and event_attention
+            and not any(
+                'Escala ainda não montada' in message
+                for message in event_attention
+            )
+        ):
+            return 'Função de culto sem responsável'
+        return 'Falta 1 pessoa'
+    if status == PENDING_CONFIRMATION:
+        pending = coverage.get('pending_confirmation', 0) or 0
+        if pending > 1:
+            return f'Faltam {pending} confirmações'
+        return 'Falta 1 confirmação'
+    return STATUS_LABELS.get(status, status)
 
 PARTICIPATION_STATUS_LABELS = {
     Participation.Status.PENDING: 'Aguardando confirmação',
@@ -87,16 +122,21 @@ GROUP_STATE_LABELS = {
 }
 
 
-def group_assignment_state(status, confirmation_required):
-    """Estado do grupo-unidade; ausência avisada o deixa em aberto."""
-    if status == GroupAssignment.Status.CONFIRMED:
+def unit_state(status, confirmation_required):
+    """Estado de uma unidade sem pessoas nomeadas."""
+    if status == 'CONFIRMED':
         return POSITION_CONFIRMED
-    if status == GroupAssignment.Status.PENDING:
+    if status == 'PENDING':
         return (
             POSITION_PENDING if confirmation_required
             else POSITION_ASSIGNED
         )
     return POSITION_OPEN
+
+
+def group_assignment_state(status, confirmation_required):
+    """Estado do grupo-unidade; ausência avisada o deixa em aberto."""
+    return unit_state(status, confirmation_required)
 
 
 def position_person_state(status, confirmation_required):
@@ -193,16 +233,13 @@ def service_role_has_responsible(service_role):
     )
 
 
-def photo_url_for(collaborator, request=None):
-    """Foto do membro para o detalhe interno; iniciais ficam no frontend.
+def member_photo_url(member, request=None):
+    """Foto de membro (ou None); iniciais ficam no frontend.
 
-    Cadastro manual ou membro sem foto retornam None. A URL é absolutizada
-    quando há request para funcionar também no armazenamento local de dev.
+    A URL é absolutizada quando há request para funcionar também no
+    armazenamento local de dev.
     """
-    if collaborator is None or not collaborator.member_id:
-        return None
-    member = collaborator.member
-    if not member.photo:
+    if member is None or not getattr(member, 'photo', None):
         return None
     try:
         url = member.photo.url
@@ -217,14 +254,37 @@ def photo_url_for(collaborator, request=None):
     return url
 
 
-def _person_row(entry, confirmation_required, request=None, user=None):
+def photo_url_for(collaborator, request=None):
+    """Foto do membro para o detalhe interno; iniciais ficam no frontend.
+
+    Cadastro manual ou membro sem foto retornam None.
+    """
+    if collaborator is None or not collaborator.member_id:
+        return None
+    return member_photo_url(collaborator.member, request)
+
+
+def _person_row(
+    entry, confirmation_required, request=None, user=None,
+    can_update_status=None,
+):
     display_state = position_person_state(
         entry.status, confirmation_required,
     )
-    can_update_status = False
-    if user is not None and getattr(user, 'is_authenticated', False):
-        from scheduling.permissions import can_manage_participation
-        can_update_status = can_manage_participation(user, entry)
+    replaces_name = ''
+    originals = list(entry.substituted_originals.all())
+    if originals:
+        original = originals[0]
+        replaces_name = (
+            person_label(original.collaborator)
+            if original.collaborator_id
+            else (original.collaborator_name or 'Pessoa removida')
+        )
+    if can_update_status is None:
+        can_update_status = False
+        if user is not None and getattr(user, 'is_authenticated', False):
+            from scheduling.permissions import can_manage_participation
+            can_update_status = can_manage_participation(user, entry)
     person_name = (
         person_label(entry.collaborator)
         if entry.collaborator_id
@@ -243,6 +303,8 @@ def _person_row(entry, confirmation_required, request=None, user=None):
         'display_state_label': POSITION_STATE_LABELS.get(display_state, ''),
         'source': entry.source,
         'can_update_status': can_update_status,
+        'substituted_by_name': entry.substituted_by_name or '',
+        'replaces_name': replaces_name,
     }
 
 
@@ -269,6 +331,85 @@ def _group_assignment_row(
         'can_update_status': can_update_status,
     }
 
+
+def _department_assignment_row(
+    assignment, confirmation_required, request=None, user=None,
+):
+    state = unit_state(assignment.status, confirmation_required)
+    can_update_status = False
+    if user is not None and getattr(user, 'is_authenticated', False):
+        from scheduling.permissions import can_manage_department_assignment
+        can_update_status = can_manage_department_assignment(
+            user, assignment,
+        )
+    return {
+        'id': assignment.id,
+        'department': assignment.department_id,
+        'department_name': (
+            assignment.department.name if assignment.department_id
+            else assignment.department_name
+        ),
+        'status': assignment.status,
+        'status_label': assignment.get_status_display(),
+        'state': state,
+        'state_label': GROUP_STATE_LABELS[state],
+        'source': assignment.source,
+        'can_update_status': can_update_status,
+    }
+
+
+def _department_assignment_attention(department_name, rows):
+    attention = []
+    for row in rows:
+        if row['state'] == POSITION_OPEN:
+            attention.append(f'{department_name}: ausência avisada.')
+        elif row['state'] == POSITION_PENDING:
+            attention.append(
+                f'{department_name}: aguardando confirmação.',
+            )
+    return attention
+
+
+def _apply_group_order(position_rows, group_assignment_rows, team_orders=None):
+    """Aplica a ordem única do culto (números globais) às linhas do departamento."""
+    orders = team_orders or {}
+    group_rows_by_team = {}
+    for row in position_rows:
+        team_id = row.get('_team_id')
+        row['presentation_order'] = orders.get(team_id) if team_id else None
+        if team_id and team_id not in group_rows_by_team:
+            group_rows_by_team[team_id] = {
+                'team': team_id,
+                'team_name': row.get('team') or '',
+                'order': row['presentation_order'],
+            }
+    for row in group_assignment_rows:
+        team_id = row.get('team')
+        row['presentation_order'] = orders.get(team_id) if team_id else None
+        if team_id and team_id not in group_rows_by_team:
+            group_rows_by_team[team_id] = {
+                'team': team_id,
+                'team_name': row.get('team_name') or '',
+                'order': row['presentation_order'],
+            }
+    group_order_rows = [
+        row for row in group_rows_by_team.values()
+        if row['order'] is not None
+    ]
+    group_order_rows.sort(key=lambda row: row['order'])
+    position_rows.sort(
+        key=lambda row: (
+            row['presentation_order'] is None,
+            row['presentation_order'] or 0,
+        ),
+    )
+    group_assignment_rows.sort(
+        key=lambda row: (
+            row['presentation_order'] is None,
+            row['presentation_order'] or 0,
+        ),
+    )
+    return position_rows, group_assignment_rows, group_order_rows
 
 def _group_assignment_attention(department_name, rows):
     attention = []
@@ -330,10 +471,32 @@ def _participations_by_position(participations):
 
 def _department_row(
     department, positions, participations_by_position,
-    group_assignments=(), request=None,
+    group_assignments=(), department_assignments=(), team_orders=None,
+    request=None, activity=None,
 ):
     """Situação e cobertura de um departamento em uma atividade."""
     user = getattr(request, 'user', None) if request is not None else None
+    use_position_scope = (
+        user is not None
+        and getattr(user, 'is_authenticated', False)
+        and activity is not None
+    )
+    full_person_scope = False
+    team_scope: set[int] = set()
+    if use_position_scope:
+        from scheduling.permissions import (
+            can_manage_schedule,
+            get_department_team_scope,
+            is_activity_scale_coordinator,
+        )
+        if (
+            can_manage_schedule(user, department)
+            or is_activity_scale_coordinator(user, activity)
+        ):
+            full_person_scope = True
+        else:
+            scope = get_department_team_scope(user, department)
+            team_scope = scope or set()
     required = 0
     filled = 0
     confirmed = 0
@@ -367,7 +530,23 @@ def _department_row(
             position.required_count, assigned,
             department.confirmation_required,
         )
+        if not use_position_scope:
+            position_can_update = None
+        elif full_person_scope:
+            position_can_update = True
+        else:
+            position_team_id = position.team_id
+            if position_team_id is None and position.function_id:
+                function = getattr(position, 'function', None)
+                position_team_id = (
+                    function.team_id if function is not None else None
+                )
+            position_can_update = bool(
+                position_team_id and position_team_id in team_scope
+            )
         position_rows.append({
+            '_team_id': position.team_id,
+            'team_id': position.team_id,
             'id': position.id,
             'function': (
                 position.function.name
@@ -386,8 +565,10 @@ def _department_row(
                 _person_row(
                     entry, department.confirmation_required,
                     request=request, user=user,
+                    can_update_status=position_can_update,
                 )
                 for entry in entries
+                if entry.status != Participation.Status.SUBSTITUTED
             ],
         })
 
@@ -413,6 +594,26 @@ def _department_row(
             request=request, user=user,
         ))
 
+    department_assignment_rows = []
+    for assignment in department_assignments:
+        required += 1
+        if assignment.status in (
+            DepartmentAssignment.Status.PENDING,
+            DepartmentAssignment.Status.CONFIRMED,
+        ):
+            filled += 1
+        if assignment.status == DepartmentAssignment.Status.CONFIRMED:
+            confirmed += 1
+        if (
+            department.confirmation_required
+            and assignment.status == DepartmentAssignment.Status.PENDING
+        ):
+            pending += 1
+        department_assignment_rows.append(_department_assignment_row(
+            assignment, department.confirmation_required,
+            request=request, user=user,
+        ))
+
     if required > filled:
         status = OPEN_SLOTS
     elif pending > 0:
@@ -420,10 +621,19 @@ def _department_row(
     else:
         status = READY
 
+    position_rows, group_assignment_rows, group_order_rows = (
+        _apply_group_order(
+            position_rows, group_assignment_rows, team_orders,
+        )
+    )
+
     attention = (
         _position_attention(department.name, position_rows)
         + _group_assignment_attention(
             department.name, group_assignment_rows,
+        )
+        + _department_assignment_attention(
+            department.name, department_assignment_rows,
         )
     )
 
@@ -433,19 +643,28 @@ def _department_row(
         for message in attention
     ]
 
+    coverage = {
+        'required': required,
+        'filled': filled,
+        'confirmed': confirmed,
+        'pending_confirmation': pending,
+    }
     return {
         'id': department.id,
         'name': department.name,
+        'color': department.color,
         'required': required,
         'filled': filled,
         'confirmed': confirmed,
         'pending_confirmation': pending,
         'status': status,
-        'status_label': STATUS_LABELS[status],
+        'status_label': status_label_for(status, coverage),
         'attention': attention,
         'attention_details': attention_details,
         'positions': position_rows,
         'group_assignments': group_assignment_rows,
+        'department_assignments': department_assignment_rows,
+        'group_order': group_order_rows,
     }
 
 
@@ -466,6 +685,8 @@ def _load_context(activities):
         'position__department',
         'position__team',
         'scale_section__department',
+    ).prefetch_related(
+        'substituted_originals__collaborator__member',
     ).order_by('id')
     positions = ActivityPosition.objects.filter(
         activity_id__in=activity_ids,
@@ -477,12 +698,25 @@ def _load_context(activities):
     ).select_related('department')
     service_roles = ActivityServiceRole.objects.filter(
         activity_id__in=activity_ids,
-    ).select_related('member', 'team').order_by('sort_order', 'id')
+    ).select_related(
+        'member', 'team', 'department', 'assigned_member',
+    ).order_by('sort_order', 'id')
     group_assignments = GroupAssignment.objects.filter(
         scale_id__in=scale_ids,
     ).select_related(
         'team', 'scale_section__department', 'scale__activity',
     ).order_by('id')
+    department_assignments = DepartmentAssignment.objects.filter(
+        scale_id__in=scale_ids,
+    ).select_related(
+        'department', 'scale_section__department', 'scale__activity',
+    ).order_by('id')
+    scale_group_orders = ScaleGroupOrder.objects.filter(
+        scale_id__in=scale_ids,
+    ).order_by('sort_order', 'id')
+    activity_order_items = ActivityOrderItem.objects.filter(
+        scale_id__in=scale_ids,
+    ).order_by('sort_order', 'id')
 
     positions_by_activity = defaultdict(list)
     for position in positions:
@@ -498,6 +732,20 @@ def _load_context(activities):
         group_assignments_by_activity[
             assignment.scale.activity_id
         ].append(assignment)
+    department_assignments_by_activity = defaultdict(list)
+    for assignment in department_assignments:
+        department_assignments_by_activity[
+            assignment.scale.activity_id
+        ].append(assignment)
+    group_orders_by_scale = defaultdict(dict)
+    for order in scale_group_orders:
+        if order.team_id:
+            group_orders_by_scale[order.scale_id][order.team_id] = (
+                order.sort_order
+            )
+    order_items_by_scale = defaultdict(list)
+    for item in activity_order_items:
+        order_items_by_scale[item.scale_id].append(item)
 
     participations_by_position = _participations_by_position(participations)
 
@@ -507,6 +755,11 @@ def _load_context(activities):
         'required_by_activity': required_by_activity,
         'service_roles_by_activity': service_roles_by_activity,
         'group_assignments_by_activity': group_assignments_by_activity,
+        'department_assignments_by_activity': (
+            department_assignments_by_activity
+        ),
+        'group_orders_by_scale': group_orders_by_scale,
+        'order_items_by_scale': order_items_by_scale,
         'participations_by_position': participations_by_position,
     }
 
@@ -519,6 +772,11 @@ def _row_departments(activity, context):
     for position in context['positions_by_activity'].get(activity.id, []):
         departments[position.department_id] = position.department
     for assignment in context['group_assignments_by_activity'].get(
+        activity.id, [],
+    ):
+        department = assignment.scale_section.department
+        departments[department.id] = department
+    for assignment in context['department_assignments_by_activity'].get(
         activity.id, [],
     ):
         department = assignment.scale_section.department
@@ -572,6 +830,24 @@ def _build_row(activity, context, department_ids=None, request=None):
     """
     scale = context['scales'].get(activity.id)
     departments = _row_departments(activity, context)
+    service_roles = context['service_roles_by_activity'].get(activity.id, [])
+    order_items = compute_moment_order(
+        scale,
+        positions=context['positions_by_activity'].get(activity.id, []),
+        group_assignments=context['group_assignments_by_activity'].get(
+            activity.id, [],
+        ),
+        service_roles=service_roles,
+        order_rows=(
+            context['order_items_by_scale'].get(scale.id, [])
+            if scale is not None else None
+        ),
+        legacy_group_orders=(
+            context['group_orders_by_scale'].get(scale.id, {})
+            if scale is not None else None
+        ),
+    )
+    team_order_map, role_order_map = order_maps(order_items)
 
     all_department_rows = []
     for department in departments:
@@ -587,13 +863,21 @@ def _build_row(activity, context, department_ids=None, request=None):
             ].get(activity.id, [])
             if assignment.scale_section.department_id == department.id
         ]
+        department_department_assignments = [
+            assignment for assignment in context[
+                'department_assignments_by_activity'
+            ].get(activity.id, [])
+            if assignment.scale_section.department_id == department.id
+        ]
         all_department_rows.append(_department_row(
             department, positions, context['participations_by_position'],
             group_assignments=department_group_assignments,
+            department_assignments=department_department_assignments,
+            team_orders=team_order_map,
             request=request,
+            activity=activity,
         ))
 
-    service_roles = context['service_roles_by_activity'].get(activity.id, [])
     event_attention = _event_attention(
         activity, all_department_rows, service_roles,
     )
@@ -624,11 +908,25 @@ def _build_row(activity, context, department_ids=None, request=None):
         ),
     }
 
+    ordered_service_roles = order_service_roles(service_roles, order_items)
     service_role_rows = [
         {
             'id': role.id,
             'name': role.name,
+            'presentation_order': role_order_map.get(role.id),
             'person': service_role_label(role),
+            'has_responsible': service_role_has_responsible(role),
+            'in_worship_order': role.in_worship_order,
+            'member_photo_url': member_photo_url(
+                role.member if role.member_id else None, request,
+            ),
+            'assigned_member_photo_url': member_photo_url(
+                role.assigned_member if role.assigned_member_id else None,
+                request,
+            ),
+            'department_color': (
+                role.department.color if role.department_id else ''
+            ),
             'target_type': service_role_target_type(role),
             'department_name': (
                 role.department.name if role.department_id else ''
@@ -648,7 +946,7 @@ def _build_row(activity, context, department_ids=None, request=None):
             'assigned_member_id': role.assigned_member_id,
             'notes': role.notes,
         }
-        for role in service_roles
+        for role in ordered_service_roles
     ]
 
     updated_at = activity.updated_at
@@ -674,10 +972,11 @@ def _build_row(activity, context, department_ids=None, request=None):
         'source': activity.source,
         'lifecycle': activity.status,
         'status': status,
-        'status_label': STATUS_LABELS[status],
+        'status_label': status_label_for(status, coverage, event_attention),
         'coverage': coverage,
         'departments': department_rows,
         'service_roles': service_role_rows,
+        'order_items': order_items,
         'attention': attention,
         '_event_attention': event_attention,
         'scale': (
@@ -718,17 +1017,23 @@ def _overview_position(position):
         'id': position['id'],
         'function': position['function'],
         'team': position['team'],
+        'team_id': position.get('team_id'),
         'required': position['required'],
         'filled': position['filled'],
         'state': position['state'],
         'state_label': position['state_label'],
+        'presentation_order': position.get('presentation_order'),
         'people': [
             {
+                'participation': person.get('participation'),
                 'name': person['name'],
                 'status': person['status'],
                 'status_label': person['status_label'],
                 'display_state': person['display_state'],
                 'display_state_label': person['display_state_label'],
+                'can_update_status': person.get(
+                    'can_update_status', False,
+                ),
             }
             for person in position['people']
             if person['status'] in ACTIVE_PARTICIPATION_STATUSES
@@ -745,6 +1050,21 @@ def _overview_group_assignment(assignment):
         'status_label': assignment['status_label'],
         'state': assignment['state'],
         'state_label': assignment['state_label'],
+        'presentation_order': assignment.get('presentation_order'),
+        'can_update_status': assignment.get('can_update_status', False),
+    }
+
+
+def _overview_department_assignment(assignment):
+    return {
+        'id': assignment['id'],
+        'department': assignment['department'],
+        'department_name': assignment['department_name'],
+        'status': assignment['status'],
+        'status_label': assignment['status_label'],
+        'state': assignment['state'],
+        'state_label': assignment['state_label'],
+        'can_update_status': assignment.get('can_update_status', False),
     }
 
 
@@ -766,6 +1086,7 @@ def _overview_activity(row):
             {
                 'id': department['id'],
                 'name': department['name'],
+                'color': department.get('color', ''),
                 'required': department['required'],
                 'filled': department['filled'],
                 'confirmed': department['confirmed'],
@@ -785,6 +1106,13 @@ def _overview_activity(row):
                         'group_assignments', [],
                     )
                 ],
+                'department_assignments': [
+                    _overview_department_assignment(assignment)
+                    for assignment in department.get(
+                        'department_assignments', [],
+                    )
+                ],
+                'group_order': department.get('group_order', []),
             }
             for department in row['departments']
         ],
@@ -793,6 +1121,16 @@ def _overview_activity(row):
                 'id': role['id'],
                 'name': role['name'],
                 'person': role['person'],
+                'has_responsible': role.get(
+                    'has_responsible', bool(role['person']),
+                ),
+                'in_worship_order': role.get('in_worship_order', True),
+                'member_photo_url': role.get('member_photo_url'),
+                'assigned_member_photo_url': role.get(
+                    'assigned_member_photo_url',
+                ),
+                'department_color': role.get('department_color', ''),
+                'presentation_order': role.get('presentation_order'),
                 'target_type': role['target_type'],
                 'department_name': role['department_name'],
                 'assigned_member_name': role['assigned_member_name'],
@@ -805,6 +1143,7 @@ def _overview_activity(row):
             }
             for role in row['service_roles']
         ],
+        'order_items': row.get('order_items', []),
         'attention': row['attention'],
         'location': row['location'],
         'description': row['description'],
@@ -828,7 +1167,9 @@ def build_overview(
     *,
     visible_department_ids=None,
     department_id=None,
+    coordinator_activity_ids=None,
     sync=True,
+    request=None,
 ):
     """Visão mensal da igreja ou de um escopo de departamento."""
     first, last = month_range(month_start)
@@ -841,7 +1182,7 @@ def build_overview(
             occurrence_date__range=(first, last),
         ).order_by('occurrence_date', 'start_time', 'id'),
     )
-    rows = load_activity_rows(activities)
+    rows = load_activity_rows(activities, request=request)
 
     if department_id is not None:
         department_id = int(department_id)
@@ -855,11 +1196,16 @@ def build_overview(
         ]
     elif visible_department_ids is not None:
         visible = set(visible_department_ids)
-        rows = [
-            _build_row_from_existing(row, visible)
-            for row in rows
-            if _visible_for_scope(row, visible)
-        ]
+        coordinator_ids = set(coordinator_activity_ids or ())
+        scoped_rows = []
+        for row in rows:
+            if row['id'] in coordinator_ids:
+                # Coordenador da atividade vê a escala inteira daquele culto
+                # também na visão mensal (como no detalhe).
+                scoped_rows.append(row)
+            elif _visible_for_scope(row, visible):
+                scoped_rows.append(_build_row_from_existing(row, visible))
+        rows = scoped_rows
 
     version = max(
         [1] + [
@@ -973,6 +1319,16 @@ def build_activity_detail(activity, department_ids=None, request=None):
                 'id': role['id'],
                 'name': role['name'],
                 'person': role['person'],
+                'has_responsible': role.get(
+                    'has_responsible', bool(role['person']),
+                ),
+                'in_worship_order': role.get('in_worship_order', True),
+                'member_photo_url': role.get('member_photo_url'),
+                'assigned_member_photo_url': role.get(
+                    'assigned_member_photo_url',
+                ),
+                'department_color': role.get('department_color', ''),
+                'presentation_order': role.get('presentation_order'),
                 'target_type': role['target_type'],
                 'department_name': role['department_name'],
                 'assigned_member_name': role['assigned_member_name'],
@@ -985,6 +1341,7 @@ def build_activity_detail(activity, department_ids=None, request=None):
             }
             for role in row['service_roles']
         ],
+        'order_items': row.get('order_items', []),
         'scale': row['scale'],
         'attention': row['attention'],
         'updated_at': row['updated_at'],

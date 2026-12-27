@@ -3057,6 +3057,7 @@ class AuditEvent(models.Model):
         DEPARTMENT = 'DEPARTMENT', 'Departamento'
         PARTICIPATION = 'PARTICIPATION', 'Participação'
         GROUP_ASSIGNMENT = 'GROUP_ASSIGNMENT', 'Grupo escalado'
+        DEPARTMENT_ASSIGNMENT = 'DEPARTMENT_ASSIGNMENT', 'Departamento escalado'
         ABSENCE = 'ABSENCE', 'Ausência'
         COVERAGE = 'COVERAGE', 'Cobertura'
         SCOPE = 'SCOPE', 'Escopo'
@@ -3099,7 +3100,7 @@ class AuditEvent(models.Model):
         'Resultado', max_length=10, choices=Result.choices,
     )
     entity_type = models.CharField(
-        'Tipo do alvo', max_length=20, choices=EntityType.choices,
+        'Tipo do alvo', max_length=32, choices=EntityType.choices,
         blank=True, default=EntityType.NONE,
     )
     entity_id = models.PositiveBigIntegerField(

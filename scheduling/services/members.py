@@ -20,11 +20,20 @@ MAX_DIRECTORY_RESULTS = 20
 
 def eligible_members(church, include_inactive=False):
     """Membros ativos do diretório; visitantes ficam fora por padrão."""
-    queryset = Member.objects.filter(church=church)
+    queryset = Member.objects.filter(church=church).prefetch_related(
+        'ministry_areas',
+    )
     if not include_inactive:
         queryset = queryset.filter(status=Member.Status.ACTIVE)
     return queryset.exclude(
         lifecycle_stage=Member.LifecycleStage.VISITOR,
+    )
+
+
+def _member_area(member):
+    """Áreas de atuação do membro em texto curto (sugestão, não vínculo)."""
+    return ', '.join(
+        sorted(area.name for area in member.ministry_areas.all()),
     )
 
 
@@ -93,22 +102,32 @@ def preview_import(department, ministry_area_ids=None, include_inactive=False):
     already_linked = sum(
         1 for member in member_rows if member.id in linked_member_ids
     )
-    suggested = [
-        {
+    def row_for(member, linked):
+        return {
             'member_id': member.id,
             'name': member.name,
             'has_account': _has_account(member),
+            'area': _member_area(member),
+            'already_linked': linked,
             'suggested_function': _suggested_function(department, member),
         }
+
+    suggested = [
+        row_for(member, False)
         for member in member_rows
         if member.id not in linked_member_ids
     ][:MAX_SUGGESTIONS]
+    rows = [
+        row_for(member, member.id in linked_member_ids)
+        for member in member_rows[:MAX_SUGGESTIONS]
+    ]
     return {
         'active_members': len(member_rows),
         'with_account': with_account,
         'without_account': without_account,
         'already_linked': already_linked,
         'suggested': suggested,
+        'rows': rows,
     }
 
 
@@ -337,6 +356,7 @@ def search_candidates(department, search=''):
                 'name': member.name,
                 'has_account': _has_account(member),
                 'status': member.status,
+                'area': _member_area(member),
                 'already_linked': False,
             }
             for member in members

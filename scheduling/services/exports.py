@@ -191,6 +191,13 @@ def group_assignment_line(assignment):
     return f'Grupo {assignment["team_name"]} — {assignment["state_label"]}'
 
 
+def department_assignment_line(assignment):
+    """Linha de uma unidade de departamento, sem contadores nem nomes."""
+    return (
+        f'{assignment["department_name"]} — {assignment["state_label"]}'
+    )
+
+
 def _export_activity(row):
     return {
         'id': row['id'],
@@ -202,6 +209,7 @@ def _export_activity(row):
         'requires_scale': row['requires_scale'],
         'status': row['status'],
         'status_label': row['status_label'],
+        'order_items': row.get('order_items', []),
         'departments': [
             {
                 'id': department['id'],
@@ -212,6 +220,9 @@ def _export_activity(row):
                         'team': position['team'],
                         'state': position['state'],
                         'state_label': position['state_label'],
+                        'presentation_order': position.get(
+                            'presentation_order',
+                        ),
                         'line': position_line(position),
                         'people': _active_people(position),
                         'open_count': max(
@@ -227,12 +238,29 @@ def _export_activity(row):
                         'status': assignment['status'],
                         'state': assignment['state'],
                         'state_label': assignment['state_label'],
+                        'presentation_order': assignment.get(
+                            'presentation_order',
+                        ),
                         'line': group_assignment_line(assignment),
                     }
                     for assignment in department.get(
                         'group_assignments', [],
                     )
                 ],
+                'department_assignments': [
+                    {
+                        'department': assignment['department'],
+                        'department_name': assignment['department_name'],
+                        'status': assignment['status'],
+                        'state': assignment['state'],
+                        'state_label': assignment['state_label'],
+                        'line': department_assignment_line(assignment),
+                    }
+                    for assignment in department.get(
+                        'department_assignments', [],
+                    )
+                ],
+                'group_order': department.get('group_order', []),
             }
             for department in row['departments']
         ],
@@ -241,9 +269,18 @@ def _export_activity(row):
                 'id': role['id'],
                 'name': role['name'],
                 'person': role['person'],
+                'has_responsible': role.get('has_responsible', bool(role['person'])),
+                'in_worship_order': role.get('in_worship_order', True),
+                'member_photo_url': role.get('member_photo_url'),
+                'assigned_member_photo_url': role.get(
+                    'assigned_member_photo_url',
+                ),
+                'department_color': role.get('department_color', ''),
                 'target_type': role['target_type'],
                 'department_name': role['department_name'],
                 'assigned_member_name': role['assigned_member_name'],
+                'notes': role.get('notes', ''),
+                'presentation_order': role.get('presentation_order'),
             }
             for role in row['service_roles']
         ],
@@ -281,6 +318,16 @@ def _scoped_activities(church, first, last, department):
             occurrence_date__range=(first, last),
         ).filter(
             scale__group_assignments__scale_section__department=department,
+        ).values_list('id', flat=True),
+    )
+    activity_ids |= set(
+        Activity.objects.filter(
+            church=church,
+            occurrence_date__range=(first, last),
+        ).filter(
+            scale__department_assignments__scale_section__department=(
+                department
+            ),
         ).values_list('id', flat=True),
     )
     return [activity for activity in activities if activity.id in activity_ids]
@@ -413,6 +460,11 @@ def build_text(data):
                     for assignment in department.get(
                         'group_assignments', [],
                     )
+                ] + [
+                    assignment['line']
+                    for assignment in department.get(
+                        'department_assignments', [],
+                    )
                 ]
                 if parts:
                     lines.append(f'{department["name"]}: ' + '; '.join(parts))
@@ -443,8 +495,8 @@ def build_text(data):
 
 EXPORT_STATUS_LABELS = {
     'READY': 'Tudo pronto',
-    'OPEN_SLOTS': 'Vagas abertas',
-    'PENDING_CONFIRMATION': 'Confirmações pendentes',
+    'OPEN_SLOTS': 'Falta 1 pessoa',
+    'PENDING_CONFIRMATION': 'Falta 1 confirmação',
     'NO_SCALE': 'Não precisa de escala',
     'CANCELLED': 'Cancelada',
 }
@@ -459,7 +511,10 @@ def _export_status(activity):
     status = activity.get('status') or 'READY'
     return {
         'key': status.lower(),
-        'label': EXPORT_STATUS_LABELS.get(status, activity.get('status_label', '')),
+        'label': (
+            activity.get('status_label')
+            or EXPORT_STATUS_LABELS.get(status, '')
+        ),
         'special': activity.get('category') == 'event',
     }
 
@@ -513,6 +568,15 @@ def _group_assignment_context(assignment):
         'team_name': assignment['team_name'],
         'state_label': assignment['state_label'],
         'line': assignment['line'],
+        'presentation_order': assignment.get('presentation_order'),
+    }
+
+
+def _department_assignment_context(assignment):
+    return {
+        'department_name': assignment['department_name'],
+        'state_label': assignment['state_label'],
+        'line': assignment['line'],
     }
 
 
@@ -528,6 +592,12 @@ def _department_blocks(activity):
             'group_assignments': [
                 _group_assignment_context(assignment)
                 for assignment in department.get('group_assignments', [])
+            ],
+            'department_assignments': [
+                _department_assignment_context(assignment)
+                for assignment in department.get(
+                    'department_assignments', [],
+                )
             ],
         })
     return blocks

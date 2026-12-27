@@ -757,6 +757,14 @@ class ActivityServiceRole(models.Model):
         help_text='Para pessoa sem cadastro no diretório.',
     )
     notes = models.TextField('Observações', blank=True, default='')
+    in_worship_order = models.BooleanField(
+        'Participa da ordem do culto',
+        default=True,
+        help_text=(
+            'Desmarque para funções que acompanham o culto sem ser um '
+            'momento da liturgia (ex.: Dirigente).'
+        ),
+    )
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
     updated_at = models.DateTimeField('Atualizado em', auto_now=True)
 
@@ -978,6 +986,241 @@ class GroupAssignment(models.Model):
         return f'{team} — {self.scale.activity.title}'
 
 
+class ScaleGroupOrder(models.Model):
+    """Ordem de apresentação dos grupos em uma atividade (por escala).
+
+    A ordem muda a cada culto: é persistida por escala/atividade e devolvida
+    já ordenada nas listas (visão mensal, detalhe, exportação e editor). O
+    frontend apenas exibe na ordem recebida e envia a nova ordem ao salvar.
+    """
+
+    scale = models.ForeignKey(
+        Scale,
+        on_delete=models.CASCADE,
+        related_name='group_orders',
+        verbose_name='Escala',
+    )
+    team = models.ForeignKey(
+        Team,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='group_orders',
+        verbose_name='Equipe',
+    )
+    team_name = models.CharField(
+        'Nome do grupo (histórico)', max_length=120, blank=True, default='',
+        help_text='Cópia do nome para preservar o histórico após exclusão.',
+    )
+    sort_order = models.PositiveIntegerField('Ordem', default=0)
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Ordem de Grupo na Escala'
+        verbose_name_plural = 'Ordens de Grupo na Escala'
+        ordering = ['sort_order', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['scale', 'team'],
+                condition=Q(team__isnull=False),
+                name='sched_unique_scale_group_order_team',
+            ),
+            models.UniqueConstraint(
+                fields=['scale', 'team_name'],
+                condition=Q(team__isnull=True) & ~Q(team_name=''),
+                name='sched_unique_scale_group_order_team_name',
+            ),
+            models.CheckConstraint(
+                condition=Q(team__isnull=False) | ~Q(team_name=''),
+                name='sched_scale_group_order_requires_team',
+            ),
+        ]
+
+    def __str__(self):
+        team = self.team.name if self.team_id else self.team_name
+        return f'{team} — {self.scale.activity.title} (#{self.sort_order})'
+
+
+class ActivityOrderItem(models.Model):
+    """Ordem única dos momentos do culto na atividade (grupos e funções).
+
+    Intercala grupos/equipes escalados e funções de culto (ex.: 1º Grupo
+    Águia da Paz, 2º Ofertório, 3º Preletor, 4º Grupo Siloé) em uma única
+    sequência por escala/atividade.
+    """
+
+    class Kind(models.TextChoices):
+        TEAM = 'TEAM', 'Grupo'
+        SERVICE_ROLE = 'SERVICE_ROLE', 'Função de culto'
+
+    scale = models.ForeignKey(
+        Scale,
+        on_delete=models.CASCADE,
+        related_name='activity_order_items',
+        verbose_name='Escala',
+    )
+    kind = models.CharField(
+        'Tipo de momento', max_length=20, choices=Kind.choices,
+    )
+    team = models.ForeignKey(
+        Team,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='activity_order_items',
+        verbose_name='Equipe',
+    )
+    service_role = models.ForeignKey(
+        ActivityServiceRole,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='order_items',
+        verbose_name='Função de culto',
+    )
+    label = models.CharField(
+        'Nome (histórico)', max_length=150, blank=True, default='',
+    )
+    sort_order = models.PositiveIntegerField('Ordem', default=0)
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Item da Ordem do Culto'
+        verbose_name_plural = 'Itens da Ordem do Culto'
+        ordering = ['sort_order', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['scale', 'team'],
+                condition=Q(kind='TEAM', team__isnull=False),
+                name='sched_unique_order_item_team',
+            ),
+            models.UniqueConstraint(
+                fields=['scale', 'service_role'],
+                condition=Q(kind='SERVICE_ROLE', service_role__isnull=False),
+                name='sched_unique_order_item_service_role',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(kind='TEAM', team__isnull=False)
+                    | Q(kind='TEAM', team__isnull=True) & ~Q(label='')
+                    | Q(kind='SERVICE_ROLE', service_role__isnull=False)
+                ),
+                name='sched_order_item_target_matches_kind',
+            ),
+        ]
+
+    def __str__(self):
+        return f'{self.get_kind_display()}: {self.label} (#{self.sort_order})'
+
+
+class DepartmentAssignment(models.Model):
+    """Departamento responsável escalado como unidade (sem pessoas nomeadas).
+
+    Representa "Departamento responsável · Recepção" com estado. Coexiste com
+    vagas nominais e grupos-unidade na mesma atividade. A confirmação e a
+    ausência seguem as mesmas regras da liderança da US3.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'PENDING', 'Aguardando confirmação'
+        CONFIRMED = 'CONFIRMED', 'Confirmado'
+        ABSENCE_NOTICED = 'ABSENCE_NOTICED', 'Ausência avisada'
+
+    class Source(models.TextChoices):
+        APP = 'APP', 'Aplicativo'
+        LEADER = 'LEADER', 'Registrada pelo líder'
+
+    scale = models.ForeignKey(
+        Scale,
+        on_delete=models.CASCADE,
+        related_name='department_assignments',
+        verbose_name='Escala',
+    )
+    scale_section = models.ForeignKey(
+        ScaleSection,
+        on_delete=models.CASCADE,
+        related_name='department_assignments',
+        verbose_name='Seção',
+    )
+    department = models.ForeignKey(
+        Department,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='department_assignments',
+        verbose_name='Departamento',
+    )
+    department_name = models.CharField(
+        'Nome do departamento (histórico)', max_length=120, blank=True,
+        default='',
+        help_text='Cópia do nome para preservar o histórico após exclusão.',
+    )
+    status = models.CharField(
+        'Situação', max_length=20, choices=Status.choices,
+        default=Status.PENDING,
+    )
+    source = models.CharField(
+        'Origem da resposta', max_length=10, choices=Source.choices,
+        default=Source.APP,
+    )
+    confirmed_by = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='scheduling_department_assignments_confirmed',
+        verbose_name='Confirmado por',
+    )
+    confirmed_at = models.DateTimeField(
+        'Confirmado em', null=True, blank=True,
+    )
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Departamento Escalado'
+        verbose_name_plural = 'Departamentos Escalados'
+        ordering = ['id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['scale_section', 'department'],
+                condition=Q(department__isnull=False),
+                name='sched_unique_department_assignment',
+            ),
+            models.UniqueConstraint(
+                fields=['scale_section', 'department_name'],
+                condition=Q(department__isnull=True) & ~Q(department_name=''),
+                name='sched_unique_department_assignment_name',
+            ),
+            models.CheckConstraint(
+                condition=Q(department__isnull=False) | ~Q(department_name=''),
+                name='sched_department_assignment_requires_department',
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=['scale', 'status'],
+                name='sched_deptassign_scale_stat',
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.scale_id and self.scale_section_id:
+            if self.scale_section.scale_id != self.scale_id:
+                raise ValidationError({
+                    'scale_section': 'A seção deve pertencer à mesma escala.',
+                })
+
+    def __str__(self):
+        name = (
+            self.department.name if self.department_id else self.department_name
+        )
+        return f'{name} — {self.scale.activity.title}'
+
+
 class Participation(models.Model):
     """Participação de uma pessoa em uma função/atividade."""
 
@@ -1039,6 +1282,21 @@ class Participation(models.Model):
         verbose_name='Confirmada por',
     )
     confirmed_at = models.DateTimeField('Confirmada em', null=True, blank=True)
+    substituted_by = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='substituted_originals',
+        verbose_name='Substituída por',
+    )
+    substituted_by_name = models.CharField(
+        'Nome do substituto (histórico)',
+        max_length=150,
+        blank=True,
+        default='',
+        help_text='Cópia do nome de quem substituiu a pessoa.',
+    )
     notes = models.TextField('Observações', blank=True, default='')
     created_at = models.DateTimeField('Criada em', auto_now_add=True)
     updated_at = models.DateTimeField('Atualizada em', auto_now=True)
@@ -1120,6 +1378,14 @@ class AbsenceNotice(models.Model):
         related_name='absence_notice',
         verbose_name='Grupo escalado',
     )
+    department_assignment = models.OneToOneField(
+        DepartmentAssignment,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name='absence_notice',
+        verbose_name='Departamento escalado',
+    )
     requested_by = models.ForeignKey(
         'accounts.User',
         on_delete=models.SET_NULL,
@@ -1172,8 +1438,21 @@ class AbsenceNotice(models.Model):
         constraints = [
             models.CheckConstraint(
                 condition=(
-                    Q(participation__isnull=False, group_assignment__isnull=True)
-                    | Q(participation__isnull=True, group_assignment__isnull=False)
+                    Q(
+                        participation__isnull=False,
+                        group_assignment__isnull=True,
+                        department_assignment__isnull=True,
+                    )
+                    | Q(
+                        participation__isnull=True,
+                        group_assignment__isnull=False,
+                        department_assignment__isnull=True,
+                    )
+                    | Q(
+                        participation__isnull=True,
+                        group_assignment__isnull=True,
+                        department_assignment__isnull=False,
+                    )
                 ),
                 name='sched_absence_requires_one_target',
             ),
@@ -1190,7 +1469,11 @@ class AbsenceNotice(models.Model):
         ]
 
     def __str__(self):
-        target = self.participation or self.group_assignment
+        target = (
+            self.participation
+            or self.group_assignment
+            or self.department_assignment
+        )
         return f'Ausência — {target}'
 
 

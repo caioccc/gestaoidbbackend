@@ -20,6 +20,7 @@ from accounts.models import Church, ChurchMembership, Member, User
 from finance.models import CalendarEvent
 from scheduling.models import (
     Activity,
+    ActivityOrderItem,
     ActivityPosition,
     ActivityServiceRole,
     Collaborator,
@@ -56,8 +57,8 @@ DEMO_MEMBER_NAMES = (
 # visão mensal a leitura de exceção por departamento, com estados variados.
 DEMO_ORCHESTRATION = (
     ('Louvor', '#7048e8', 'Vocal', 2, ('CONFIRMED', 'CONFIRMED')),
-    ('Recepção', '#e8590c', 'Portaria', 2, ('PENDING',)),
-    ('Som', '#0c8599', 'Mesa', 1, ('PENDING',)),
+    ('Recepção', '#e8590c', 'Portaria', 2, ('CONFIRMED', 'PENDING')),
+    ('Som', '#0c8599', 'Mesa', 2, ('CONFIRMED', 'PENDING')),
 )
 
 
@@ -131,6 +132,7 @@ class Command(BaseCommand):
         self._seed_scale(activities[0], department, collaborators)
         self._seed_orchestration(activities[0], church, members)
         self._seed_service_roles(activities, department, members)
+        self._seed_worship_order(activities[0], church)
 
     def _seed_settings(self, settings):
         """Preenche só o que estiver vazio, sem sobrescrever configuração real."""
@@ -169,15 +171,21 @@ class Command(BaseCommand):
         - Culto da Noite: dirigente por departamento (Mocidade) sem pessoa;
         - Conferência: dirigente por pessoa, sem departamento.
         """
-        team = Team.objects.filter(
-            department=department, name='Transmissão',
-        ).first()
         church = activities[0].church
         missions, _ = Department.objects.get_or_create(
             church=church, name='Missões', defaults={'color': '#f08c00'},
         )
         mocidade, _ = Department.objects.get_or_create(
             church=church, name='Mocidade', defaults={'color': '#1098ad'},
+        )
+        # Ofertório com alvo configurável (exemplo do redesign): Grupo ·
+        # Diáconos. Diaconia não é departamento fixo; o grupo fictício fica
+        # em Recepção apenas para dar um alvo de demonstração.
+        recepcao, _ = Department.objects.get_or_create(
+            church=church, name='Recepção', defaults={'color': '#e8590c'},
+        )
+        diaconos, _ = Team.objects.get_or_create(
+            department=recepcao, name='Diáconos',
         )
 
         def upsert(activity, name, target, sort_order=0):
@@ -191,6 +199,11 @@ class Command(BaseCommand):
                     'department': None,
                     'assigned_member': None,
                     'manual_name': '',
+                    'notes': '',
+                    'in_worship_order': (
+                        name.strip().lower()
+                        not in ('dirigente', 'dirigente do culto')
+                    ),
                     **target,
                 },
             )
@@ -213,10 +226,11 @@ class Command(BaseCommand):
         upsert(
             morning,
             'Ofertório',
-            (
-                {'team': team} if team is not None
-                else {'member': members[1]}
-            ),
+            {
+                'team': diaconos,
+                'assigned_member': members[7],
+                'notes': 'palavra no ofertório',
+            },
             sort_order=2,
         )
 
@@ -258,12 +272,19 @@ class Command(BaseCommand):
             name='Operador de Som',
             defaults={'team': transmission, 'sort_order': 2},
         )
+        transmission_function, _ = DepartmentFunction.objects.get_or_create(
+            department=department,
+            name='Transmissão',
+            defaults={'team': transmission, 'sort_order': 3},
+        )
         DepartmentFunction.objects.get_or_create(
             department=department,
             name='Direção',
             defaults={'sort_order': 0},
         )
-        self._primary_functions = (photography, sound)
+        self._primary_functions = (
+            photography, transmission_function, sound,
+        )
         return department
 
     def _seed_members(self, church):
@@ -410,6 +431,9 @@ class Command(BaseCommand):
                 function=function,
                 defaults={'required_count': required_count},
             )
+            if position.required_count != required_count:
+                position.required_count = required_count
+                position.save(update_fields=['required_count', 'updated_at'])
             for status in statuses:
                 member = members[member_index % len(members)]
                 member_index += 1
@@ -585,6 +609,53 @@ class Command(BaseCommand):
                 defaults={'is_active': True},
             )
 
+    def _seed_worship_order(self, activity, church):
+        """Ordem do culto do cenário principal, com grupos intercalados.
+
+        Exemplo didático: Águia da Paz (1º), Ofertório (2º), Frutos do
+        Espírito (3º) e Preletor (4º). O Dirigente fica independente da ordem.
+        """
+        scale = Scale.objects.filter(activity=activity).first()
+        if scale is None:
+            return
+        department = Department.objects.filter(
+            church=church, name='Louvor',
+        ).order_by('id').first()
+        if department is None:
+            return
+        aguia = Team.objects.filter(
+            department=department, name='Águia da Paz',
+        ).first()
+        frutos = Team.objects.filter(
+            department=department, name='Frutos do Espírito',
+        ).first()
+        ofertorio = ActivityServiceRole.objects.filter(
+            activity=activity, name='Ofertório',
+        ).first()
+        preletor = ActivityServiceRole.objects.filter(
+            activity=activity, name='Preletor',
+        ).first()
+        items = []
+        sources = (
+            ('TEAM', aguia, 'Águia da Paz'),
+            ('SERVICE_ROLE', ofertorio, 'Ofertório'),
+            ('TEAM', frutos, 'Frutos do Espírito'),
+            ('SERVICE_ROLE', preletor, 'Preletor'),
+        )
+        for kind, target, label in sources:
+            if target is None:
+                continue
+            items.append(ActivityOrderItem(
+                scale=scale,
+                kind=kind,
+                team=target if kind == 'TEAM' else None,
+                service_role=target if kind == 'SERVICE_ROLE' else None,
+                label=label,
+                sort_order=len(items),
+            ))
+        ActivityOrderItem.objects.filter(scale=scale).delete()
+        ActivityOrderItem.objects.bulk_create(items)
+
     def _seed_scale(self, activity, department, collaborators):
         scale, _ = Scale.objects.get_or_create(activity=activity)
         if scale.status == Scale.Status.DRAFT:
@@ -597,29 +668,52 @@ class Command(BaseCommand):
         section, _ = ScaleSection.objects.get_or_create(
             scale=scale, department=department,
         )
-        photography = getattr(self, '_primary_functions', (None,))[0]
-        if photography is None:
+        functions = list(getattr(self, '_primary_functions', ()))
+        if len(functions) < 3:
             return
-        position, _ = ActivityPosition.objects.get_or_create(
-            activity=activity,
-            department=department,
-            function=photography,
-            defaults={'required_count': 2},
+        photography, transmission, sound = functions[:3]
+        planned = (
+            (photography, [
+                (0, Participation.Status.CONFIRMED),
+                (1, Participation.Status.PENDING),
+            ]),
+            (transmission, [
+                (2, Participation.Status.CONFIRMED),
+                (3, Participation.Status.CONFIRMED),
+            ]),
+            (sound, [
+                (4, Participation.Status.CONFIRMED),
+                (5, Participation.Status.PENDING),
+            ]),
         )
-        for index, collaborator in enumerate(collaborators[:2]):
-            confirmed = index == 0
-            Participation.objects.get_or_create(
-                scale=scale,
-                collaborator=collaborator,
-                defaults={
-                    'scale_section': section,
-                    'position': position,
-                    'status': (
-                        Participation.Status.CONFIRMED
-                        if confirmed
-                        else Participation.Status.PENDING
-                    ),
-                    'source': Participation.Source.APP,
-                    'confirmed_at': timezone.now() if confirmed else None,
-                },
+        for function, assignments in planned:
+            position, _ = ActivityPosition.objects.get_or_create(
+                activity=activity,
+                department=department,
+                function=function,
+                defaults={'required_count': len(assignments)},
             )
+            if (
+                position.required_count != len(assignments)
+                or position.team_id is not None
+            ):
+                position.required_count = len(assignments)
+                position.team = None
+                position.save(update_fields=[
+                    'required_count', 'team', 'updated_at',
+                ])
+            for index, status in assignments:
+                if index >= len(collaborators):
+                    continue
+                confirmed = status == Participation.Status.CONFIRMED
+                Participation.objects.get_or_create(
+                    scale=scale,
+                    collaborator=collaborators[index],
+                    defaults={
+                        'scale_section': section,
+                        'position': position,
+                        'status': status,
+                        'source': Participation.Source.APP,
+                        'confirmed_at': timezone.now() if confirmed else None,
+                    },
+                )

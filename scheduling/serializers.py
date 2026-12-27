@@ -85,21 +85,33 @@ class CoverageSummarySerializer(serializers.Serializer):
 
 
 class OverviewPositionPersonSerializer(serializers.Serializer):
+    participation = serializers.IntegerField(allow_null=True, required=False)
     name = serializers.CharField()
     status = serializers.CharField()
     status_label = serializers.CharField()
     display_state = serializers.CharField(allow_blank=True)
     display_state_label = serializers.CharField(allow_blank=True)
+    can_update_status = serializers.BooleanField(required=False)
+
+
+class GroupOrderSerializer(serializers.Serializer):
+    team = serializers.IntegerField(allow_null=True, required=False)
+    team_name = serializers.CharField(allow_blank=True)
+    order = serializers.IntegerField(min_value=1)
 
 
 class OverviewPositionSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     function = serializers.CharField()
     team = serializers.CharField(allow_blank=True)
+    team_id = serializers.IntegerField(allow_null=True, required=False)
     required = serializers.IntegerField(min_value=0)
     filled = serializers.IntegerField(min_value=0)
     state = serializers.CharField()
     state_label = serializers.CharField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
     people = OverviewPositionPersonSerializer(many=True)
 
 
@@ -111,11 +123,27 @@ class OverviewGroupAssignmentSerializer(serializers.Serializer):
     status_label = serializers.CharField()
     state = serializers.CharField()
     state_label = serializers.CharField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
+    can_update_status = serializers.BooleanField(required=False)
+
+
+class OverviewDepartmentAssignmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    department = serializers.IntegerField(allow_null=True)
+    department_name = serializers.CharField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    state = serializers.CharField()
+    state_label = serializers.CharField()
+    can_update_status = serializers.BooleanField(required=False)
 
 
 class DepartmentCoverageSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
+    color = serializers.CharField(required=False, allow_blank=True)
     required = serializers.IntegerField(min_value=0)
     filled = serializers.IntegerField(min_value=0)
     confirmed = serializers.IntegerField(min_value=0)
@@ -129,15 +157,44 @@ class DepartmentCoverageSerializer(serializers.Serializer):
     group_assignments = OverviewGroupAssignmentSerializer(
         many=True, required=False,
     )
+    department_assignments = OverviewDepartmentAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
+    group_order = GroupOrderSerializer(
+        many=True, required=False, default=list,
+    )
+
+
+class OrderItemSerializer(serializers.Serializer):
+    kind = serializers.CharField()
+    team = serializers.IntegerField(allow_null=True, required=False)
+    service_role = serializers.IntegerField(allow_null=True, required=False)
+    name = serializers.CharField(allow_blank=True)
+    order = serializers.IntegerField(min_value=1)
 
 
 class OverviewServiceRoleSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
     person = serializers.CharField(allow_blank=True)
+    has_responsible = serializers.BooleanField(required=False)
+    in_worship_order = serializers.BooleanField(required=False, default=True)
+    member_photo_url = serializers.CharField(
+        allow_null=True, required=False,
+    )
+    assigned_member_photo_url = serializers.CharField(
+        allow_null=True, required=False,
+    )
+    department_color = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     target_type = serializers.CharField()
     department_name = serializers.CharField(allow_blank=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
+    notes = serializers.CharField(allow_blank=True, required=False)
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
 
 
 class OverviewActivitySerializer(serializers.Serializer):
@@ -153,6 +210,7 @@ class OverviewActivitySerializer(serializers.Serializer):
     coverage = CoverageSummarySerializer()
     departments = DepartmentCoverageSerializer(many=True)
     service_roles = OverviewServiceRoleSerializer(many=True, required=False)
+    order_items = OrderItemSerializer(many=True, required=False)
     attention = serializers.ListField(child=serializers.CharField())
     updated_at = serializers.CharField(allow_null=True)
     source = serializers.CharField(required=False)
@@ -195,17 +253,27 @@ class ParticipationPersonSerializer(serializers.Serializer):
     status_label = serializers.CharField()
     source = serializers.CharField()
     can_update_status = serializers.BooleanField(required=False)
+    substituted_by_name = serializers.CharField(
+        allow_blank=True, required=False,
+    )
+    replaces_name = serializers.CharField(
+        allow_blank=True, required=False,
+    )
 
 
 class ActivityPositionDetailSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     function = serializers.CharField()
     team = serializers.CharField(allow_blank=True)
+    team_id = serializers.IntegerField(allow_null=True, required=False)
     required = serializers.IntegerField(min_value=0)
     filled = serializers.IntegerField(min_value=0)
     confirmed = serializers.IntegerField(min_value=0)
     state = serializers.CharField()
     state_label = serializers.CharField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
     people = ParticipationPersonSerializer(many=True)
 
 
@@ -218,12 +286,28 @@ class ActivityGroupAssignmentDetailSerializer(serializers.Serializer):
     state = serializers.CharField()
     state_label = serializers.CharField()
     source = serializers.CharField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
+    can_update_status = serializers.BooleanField(required=False)
+
+
+class ActivityDepartmentAssignmentDetailSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    department = serializers.IntegerField(allow_null=True)
+    department_name = serializers.CharField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    state = serializers.CharField()
+    state_label = serializers.CharField()
+    source = serializers.CharField()
     can_update_status = serializers.BooleanField(required=False)
 
 
 class ActivityDepartmentDetailSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
+    color = serializers.CharField(required=False, allow_blank=True)
     required = serializers.IntegerField(min_value=0)
     filled = serializers.IntegerField(min_value=0)
     confirmed = serializers.IntegerField(min_value=0)
@@ -238,12 +322,29 @@ class ActivityDepartmentDetailSerializer(serializers.Serializer):
     group_assignments = ActivityGroupAssignmentDetailSerializer(
         many=True, required=False, default=list,
     )
+    department_assignments = ActivityDepartmentAssignmentDetailSerializer(
+        many=True, required=False, default=list,
+    )
+    group_order = GroupOrderSerializer(
+        many=True, required=False, default=list,
+    )
 
 
 class ActivityServiceRoleSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
     person = serializers.CharField(allow_blank=True)
+    has_responsible = serializers.BooleanField(required=False)
+    in_worship_order = serializers.BooleanField(required=False, default=True)
+    member_photo_url = serializers.CharField(
+        allow_null=True, required=False,
+    )
+    assigned_member_photo_url = serializers.CharField(
+        allow_null=True, required=False,
+    )
+    department_color = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     target_type = serializers.CharField(allow_blank=True)
     department_name = serializers.CharField(allow_blank=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
@@ -258,6 +359,9 @@ class ActivityServiceRoleSerializer(serializers.Serializer):
     )
     manual_name = serializers.CharField(allow_blank=True, required=False)
     notes = serializers.CharField(allow_blank=True, required=False)
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
 
 
 class ActivityScaleInfoSerializer(serializers.Serializer):
@@ -286,6 +390,7 @@ class ActivityDetailSerializer(serializers.Serializer):
     coverage = CoverageSummarySerializer()
     departments = ActivityDepartmentDetailSerializer(many=True)
     service_roles = ActivityServiceRoleSerializer(many=True)
+    order_items = OrderItemSerializer(many=True, required=False)
     scale = ActivityScaleInfoSerializer(allow_null=True)
     attention = serializers.ListField(child=serializers.CharField())
     updated_at = serializers.CharField(allow_null=True)
@@ -293,6 +398,7 @@ class ActivityDetailSerializer(serializers.Serializer):
     can_manage_scale = serializers.BooleanField(required=False)
     can_manage_all_scale = serializers.BooleanField(required=False)
     can_manage_service_roles = serializers.BooleanField(required=False)
+    can_reorder_groups = serializers.BooleanField(required=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -311,6 +417,9 @@ class ExportPositionSerializer(serializers.Serializer):
     team = serializers.CharField(allow_blank=True)
     state = serializers.CharField()
     state_label = serializers.CharField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
     line = serializers.CharField()
     people = ExportPositionPersonSerializer(many=True)
 
@@ -318,6 +427,18 @@ class ExportPositionSerializer(serializers.Serializer):
 class ExportGroupAssignmentSerializer(serializers.Serializer):
     team = serializers.CharField(allow_blank=True)
     team_name = serializers.CharField()
+    status = serializers.CharField()
+    state = serializers.CharField()
+    state_label = serializers.CharField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
+    line = serializers.CharField()
+
+
+class ExportDepartmentAssignmentSerializer(serializers.Serializer):
+    department = serializers.CharField(allow_blank=True)
+    department_name = serializers.CharField()
     status = serializers.CharField()
     state = serializers.CharField()
     state_label = serializers.CharField()
@@ -331,15 +452,36 @@ class ExportDepartmentSerializer(serializers.Serializer):
     group_assignments = ExportGroupAssignmentSerializer(
         many=True, required=False, default=list,
     )
+    department_assignments = ExportDepartmentAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
+    group_order = GroupOrderSerializer(
+        many=True, required=False, default=list,
+    )
 
 
 class ExportServiceRoleSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
     person = serializers.CharField(allow_blank=True)
+    has_responsible = serializers.BooleanField(required=False)
+    in_worship_order = serializers.BooleanField(required=False, default=True)
+    member_photo_url = serializers.CharField(
+        allow_null=True, required=False,
+    )
+    assigned_member_photo_url = serializers.CharField(
+        allow_null=True, required=False,
+    )
+    department_color = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     target_type = serializers.CharField(allow_blank=True)
     department_name = serializers.CharField(allow_blank=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
+    notes = serializers.CharField(allow_blank=True, required=False, default='')
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
 
 
 class ExportActivitySerializer(serializers.Serializer):
@@ -354,6 +496,7 @@ class ExportActivitySerializer(serializers.Serializer):
     status_label = serializers.CharField()
     departments = ExportDepartmentSerializer(many=True)
     service_roles = ExportServiceRoleSerializer(many=True)
+    order_items = OrderItemSerializer(many=True, required=False)
 
 
 class PdfColumnSerializer(serializers.Serializer):
@@ -409,6 +552,7 @@ class ScaleServiceRoleWriteSerializer(serializers.Serializer):
     notes = serializers.CharField(
         required=False, allow_blank=True, default='',
     )
+    in_worship_order = serializers.BooleanField(required=False, default=True)
 
 
 class ActivityWriteSerializer(serializers.ModelSerializer):
@@ -570,20 +714,39 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
 
     @staticmethod
     def _sync_service_roles(activity, service_roles):
-        activity.service_roles.all().delete()
+        existing = {
+            role.id: role for role in activity.service_roles.all()
+        }
+        keep_ids = set()
         for order, role in enumerate(service_roles):
-            ActivityServiceRole.objects.create(
-                activity=activity,
-                name=role['name'],
-                sort_order=role.get('sort_order', order),
-                member=role.get('member'),
-                team=role.get('team'),
-                team_name=role.get('team_name', ''),
-                department=role.get('department'),
-                assigned_member=role.get('assigned_member'),
-                manual_name=role.get('manual_name', ''),
-                notes=role.get('notes', ''),
-            )
+            role_id = role.get('id')
+            target = existing.get(role_id) if role_id else None
+            values = {
+                'name': role['name'],
+                'sort_order': role.get('sort_order', order),
+                'member': role.get('member'),
+                'team': role.get('team'),
+                'team_name': role.get('team_name', ''),
+                'department': role.get('department'),
+                'assigned_member': role.get('assigned_member'),
+                'manual_name': role.get('manual_name', ''),
+                'notes': role.get('notes', ''),
+                'in_worship_order': role.get(
+                    'in_worship_order',
+                    target.in_worship_order if target is not None else True,
+                ),
+            }
+            if target is not None:
+                for field, value in values.items():
+                    setattr(target, field, value)
+                target.save()
+                keep_ids.add(target.id)
+            else:
+                created = ActivityServiceRole.objects.create(
+                    activity=activity, **values,
+                )
+                keep_ids.add(created.id)
+        activity.service_roles.exclude(id__in=keep_ids).delete()
 
     def create(self, validated_data):
         departments = validated_data.pop('departments', [])
@@ -1027,6 +1190,15 @@ class ImportCommitRequestSerializer(serializers.Serializer):
 # --------------------------------------------------------------------------- #
 # Escala (US2)
 # --------------------------------------------------------------------------- #
+class ScaleSubstitutionWriteSerializer(serializers.Serializer):
+    original = serializers.PrimaryKeyRelatedField(
+        queryset=Collaborator.objects.all(),
+    )
+    substitute = serializers.PrimaryKeyRelatedField(
+        queryset=Collaborator.objects.all(),
+    )
+
+
 class ScalePositionWriteSerializer(serializers.Serializer):
     id = serializers.IntegerField(required=False)
     function = serializers.PrimaryKeyRelatedField(
@@ -1046,11 +1218,20 @@ class ScalePositionWriteSerializer(serializers.Serializer):
         required=False,
         default=list,
     )
+    substitutions = ScaleSubstitutionWriteSerializer(
+        many=True, required=False, default=list,
+    )
 
 
 class ScaleGroupAssignmentWriteSerializer(serializers.Serializer):
     team = serializers.PrimaryKeyRelatedField(
         queryset=Team.objects.all(),
+    )
+
+
+class ScaleDepartmentAssignmentWriteSerializer(serializers.Serializer):
+    department = serializers.PrimaryKeyRelatedField(
+        queryset=Department.objects.all(),
     )
 
 
@@ -1067,6 +1248,14 @@ class ScaleDepartmentWriteSerializer(serializers.Serializer):
     group_assignments = ScaleGroupAssignmentWriteSerializer(
         many=True, required=False, default=list,
     )
+    department_assignments = ScaleDepartmentAssignmentWriteSerializer(
+        many=True, required=False, default=list,
+    )
+
+
+class ScaleOrderItemWriteSerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=['TEAM', 'SERVICE_ROLE'])
+    id = serializers.IntegerField(min_value=1)
 
 
 class ScaleWriteSerializer(serializers.Serializer):
@@ -1074,6 +1263,9 @@ class ScaleWriteSerializer(serializers.Serializer):
         many=True, allow_empty=False,
     )
     service_roles = ScaleServiceRoleWriteSerializer(
+        many=True, required=False,
+    )
+    moment_order = ScaleOrderItemWriteSerializer(
         many=True, required=False,
     )
     notes = serializers.CharField(
@@ -1091,6 +1283,12 @@ class ScaleParticipationSerializer(serializers.Serializer):
     )
     status = serializers.CharField()
     status_label = serializers.CharField()
+    substituted_by_name = serializers.CharField(
+        allow_blank=True, required=False,
+    )
+    replaces_name = serializers.CharField(
+        allow_blank=True, required=False,
+    )
     source = serializers.CharField()
 
 
@@ -1102,6 +1300,9 @@ class ScalePositionSerializer(serializers.Serializer):
     team_name = serializers.CharField(allow_blank=True)
     required_count = serializers.IntegerField(min_value=0)
     sort_order = serializers.IntegerField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
     notes = serializers.CharField(allow_blank=True)
     participations = ScaleParticipationSerializer(many=True)
 
@@ -1110,6 +1311,18 @@ class ScaleGroupAssignmentSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     team = serializers.IntegerField(allow_null=True)
     team_name = serializers.CharField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
+    source = serializers.CharField()
+
+
+class ScaleDepartmentAssignmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    department = serializers.IntegerField(allow_null=True)
+    department_name = serializers.CharField()
     status = serializers.CharField()
     status_label = serializers.CharField()
     source = serializers.CharField()
@@ -1124,12 +1337,19 @@ class ScaleSectionSerializer(serializers.Serializer):
     group_assignments = ScaleGroupAssignmentSerializer(
         many=True, required=False, default=list,
     )
+    department_assignments = ScaleDepartmentAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
+    group_order = GroupOrderSerializer(
+        many=True, required=False, default=list,
+    )
 
 
 class ScaleServiceRoleSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
     sort_order = serializers.IntegerField()
+    in_worship_order = serializers.BooleanField(required=False, default=True)
     member = serializers.IntegerField(allow_null=True)
     member_name = serializers.CharField(allow_blank=True)
     team = serializers.IntegerField(allow_null=True)
@@ -1140,6 +1360,9 @@ class ScaleServiceRoleSerializer(serializers.Serializer):
     assigned_member_name = serializers.CharField(allow_blank=True)
     manual_name = serializers.CharField(allow_blank=True)
     notes = serializers.CharField(allow_blank=True)
+    presentation_order = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
 
 
 class ScaleSerializer(serializers.Serializer):
@@ -1154,7 +1377,9 @@ class ScaleSerializer(serializers.Serializer):
     notes = serializers.CharField(allow_blank=True)
     sections = ScaleSectionSerializer(many=True)
     service_roles = ScaleServiceRoleSerializer(many=True)
+    order_items = OrderItemSerializer(many=True, required=False)
     can_manage = serializers.BooleanField()
+    can_reorder_groups = serializers.BooleanField(required=False)
     warnings = serializers.ListField(
         child=serializers.CharField(), required=False,
     )
@@ -1202,6 +1427,37 @@ class GroupAssignmentStatusSerializer(serializers.Serializer):
     confirmed_by_name = serializers.CharField(allow_blank=True)
 
 
+class DepartmentAssignmentStatusSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    source = serializers.CharField()
+    confirmed_at = serializers.CharField(allow_null=True)
+    confirmed_by_name = serializers.CharField(allow_blank=True)
+
+
+class GroupOrderWriteSerializer(serializers.Serializer):
+    teams = serializers.ListField(
+        child=serializers.IntegerField(), allow_empty=False,
+    )
+
+
+class GroupOrderResponseSerializer(serializers.Serializer):
+    activity = serializers.IntegerField()
+    version = serializers.IntegerField(min_value=0)
+    group_order = GroupOrderSerializer(many=True)
+
+
+class ActivityOrderWriteSerializer(serializers.Serializer):
+    items = ScaleOrderItemWriteSerializer(many=True, allow_empty=False)
+
+
+class ActivityOrderResponseSerializer(serializers.Serializer):
+    activity = serializers.IntegerField()
+    version = serializers.IntegerField(min_value=0)
+    order_items = OrderItemSerializer(many=True)
+
+
 class AbsenceNoticeResponseSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     status = serializers.CharField()
@@ -1215,6 +1471,9 @@ class AbsenceNoticeResponseSerializer(serializers.Serializer):
         required=False, allow_null=True,
     )
     group_assignment = GroupAssignmentStatusSerializer(
+        required=False, allow_null=True,
+    )
+    department_assignment = DepartmentAssignmentStatusSerializer(
         required=False, allow_null=True,
     )
 

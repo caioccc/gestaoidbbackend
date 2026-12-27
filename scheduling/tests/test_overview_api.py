@@ -17,6 +17,7 @@ from scheduling.models import (
     Scale,
     ScaleSection,
     SchedulingSettings,
+    TeamRole,
 )
 from scheduling.tests.factories import (
     make_activity,
@@ -25,6 +26,7 @@ from scheduling.tests.factories import (
     make_department_user,
     make_function,
     make_scheduling_church,
+    make_team,
 )
 
 MONTH = '2026-12'
@@ -32,8 +34,8 @@ OVERVIEW_URL = '/api/scheduling/overview/'
 
 STATUS_LABELS = {
     'READY': 'Tudo pronto',
-    'OPEN_SLOTS': 'Faltam pessoas',
-    'PENDING_CONFIRMATION': 'Aguardando confirmação',
+    'OPEN_SLOTS': 'Falta 1 pessoa',
+    'PENDING_CONFIRMATION': 'Falta 1 confirmação',
     'NO_SCALE': 'Não precisa de escala',
     'CANCELLED': 'Cancelada',
 }
@@ -380,7 +382,7 @@ class OverviewApiTests(TestCase):
         row = response.data['activities'][0]
 
         self.assertEqual(row['status'], 'OPEN_SLOTS')
-        self.assertEqual(row['status_label'], 'Faltam pessoas')
+        self.assertEqual(row['status_label'], 'Falta 1 pessoa')
         self.assertEqual(
             row['coverage'],
             {'required': 0, 'filled': 0, 'confirmed': 0,
@@ -406,7 +408,7 @@ class OverviewApiTests(TestCase):
         department = response.data['activities'][0]['departments'][0]
 
         self.assertEqual(department['status'], 'PENDING_CONFIRMATION')
-        self.assertEqual(department['status_label'], 'Aguardando confirmação')
+        self.assertEqual(department['status_label'], 'Falta 1 confirmação')
 
     def test_no_scale_activity_is_never_incomplete(self):
         activity = self._activity(6, 'Aviso Geral', requires_scale=False)
@@ -603,6 +605,81 @@ class OverviewApiTests(TestCase):
              general_notice.id, linked_notice.id},
         )
 
+    def test_overview_people_expose_one_tap_confirmation_fields(self):
+        activity = self._activity(6, 'Culto com Pendência')
+        collaborator = self._member_collaborator(
+            self.media, 'Pessoa Fictícia 30',
+        )
+        position = self._add_position(
+            activity, self.media, self.photography,
+            people=[(collaborator, Participation.Status.PENDING)],
+        )
+        participation = Participation.objects.get(position=position)
+
+        leader_response = self._get(self.leader)
+        secretary_response = self._get(self.secretaria)
+
+        leader_person = leader_response.data['activities'][0][
+            'departments'
+        ][0]['positions'][0]['people'][0]
+        self.assertEqual(leader_person['participation'], participation.id)
+        self.assertTrue(leader_person['can_update_status'])
+
+        secretary_person = secretary_response.data['activities'][0][
+            'departments'
+        ][0]['positions'][0]['people'][0]
+        self.assertEqual(secretary_person['participation'], participation.id)
+        self.assertTrue(secretary_person['can_update_status'])
+
+    def test_overview_group_leader_confirms_only_own_group_people(self):
+        team = make_team(self.media, name='Câmera')
+        group_leader = make_user_with_membership(
+            'lider.camera.overview@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.MEMBRO,
+        )
+        TeamRole.objects.create(
+            team=team,
+            user=group_leader,
+            role=TeamRole.Role.LEADER,
+        )
+        own_function = make_function(self.media, name='Câmera', team=team)
+        activity = self._activity(6, 'Culto com Grupos')
+        self._add_position(
+            activity,
+            self.media,
+            own_function,
+            people=[(
+                self._member_collaborator(self.media, 'Pessoa do Grupo'),
+                Participation.Status.PENDING,
+            )],
+        )
+        # A vaga sem team explícito herda o grupo da função.
+        ActivityPosition.objects.filter(
+            activity=activity, function=own_function,
+        ).update(team=None)
+        self._add_position(
+            activity,
+            self.media,
+            self.photography,
+            people=[(
+                self._member_collaborator(self.media, 'Pessoa de Fora'),
+                Participation.Status.PENDING,
+            )],
+        )
+
+        response = self._get(group_leader)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        positions = response.data['activities'][0]['departments'][0][
+            'positions'
+        ]
+        by_function = {
+            position['function']: position['people'][0]
+            for position in positions
+        }
+        self.assertTrue(by_function['Câmera']['can_update_status'])
+        self.assertFalse(by_function['Fotografia']['can_update_status'])
+
     def test_activity_status_is_global_and_department_status_is_scoped(self):
         activity = self._activity(6, 'Atividade Mista')
         self._add_position(
@@ -627,7 +704,7 @@ class OverviewApiTests(TestCase):
         for response in (leader_response, secretaria_response, scoped_response):
             row = response.data['activities'][0]
             self.assertEqual(row['status'], 'OPEN_SLOTS')
-            self.assertEqual(row['status_label'], 'Faltam pessoas')
+            self.assertEqual(row['status_label'], 'Faltam 2 pessoas')
         leader_row = leader_response.data['activities'][0]
         self.assertEqual(
             [department['name'] for department in leader_row['departments']],

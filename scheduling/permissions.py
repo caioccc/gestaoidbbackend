@@ -270,6 +270,10 @@ def is_activity_scale_coordinator(user, activity):
     active_church = _active_church(user)
     if active_church is None or activity.church_id != active_church.id:
         return False
+    # Secretaria, Admin Técnico e Pastor gerenciam a atividade inteira
+    # (inclusive escala, funções de culto e confirmações).
+    if can_manage_church_activities(user, active_church):
+        return True
     target_ids = ActivityServiceRole.objects.filter(
         activity=activity,
         department__isnull=False,
@@ -301,10 +305,11 @@ def get_activity_scale_scope(user, activity):
 def can_manage_scale(user, activity):
     """Se o usuário pode montar/publicar a escala desta atividade.
 
-    A matriz de permissões exige escopo de departamento, setor ou grupo (ou
-    ADMIN); papéis da igreja sem escopo não editam escala. Quando a escala
-    ainda não tem seções, os departamentos exigidos pela atividade servem de
-    ponto de partida. Liderança de grupo só edita as vagas do seu grupo.
+    ADMIN, Secretaria, Admin Técnico, Pastor, coordenação da atividade e
+    liderança de departamento/setor/grupo (no próprio escopo) montam a
+    escala. Quando a escala ainda não tem seções, os departamentos exigidos
+    pela atividade servem de ponto de partida. Liderança de grupo só edita
+    as vagas do seu grupo.
     """
     if activity is None:
         return False
@@ -402,28 +407,94 @@ def require_scale_manage(user, activity, department_ids=None, request=None):
     return True
 
 
+def get_department_team_scope(user, department):
+    """Escopo de gestão do usuário no departamento.
+
+    Retorna ``None`` quando gerencia o departamento inteiro (gestão plena,
+    setor, coordenação ou ADMIN), o conjunto de ids dos grupos que gerencia
+    (liderança de grupo) ou ``set()`` quando não tem escopo no departamento.
+    """
+    if user is None or department is None:
+        return set()
+    active_church = _active_church(user)
+    if (
+        active_church is None
+        or department.church_id != active_church.id
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return set()
+    scope = get_team_manage_scope(user, active_church)
+    if department.id not in scope:
+        return set()
+    return scope[department.id]
+
+
+def _position_team_id(position):
+    """Grupo da vaga: o explícito ou, se ausente, o grupo da função."""
+    if position.team_id:
+        return position.team_id
+    if position.function_id:
+        function = position.function
+        if function is not None:
+            return function.team_id
+    return None
+
+
 def can_manage_participation(user, participation):
     """Se o usuário pode confirmar/registrar ausência desta participação.
 
-    Decisão de 2026-12-21: somente a gestão plena do departamento (incluindo
-    a coordenação da atividade designada em função de culto) e ADMIN
-    confirmam ou registram ausência em nome da pessoa. Liderança de grupo
-    (TeamRole) e voluntário não têm essa ação.
+    Decisão de 2026-12-27: confirmam/ausentam a gestão plena do departamento
+    (incluindo a coordenação da atividade designada em função de culto), o
+    ADMIN e a liderança do grupo responsável pela vaga (vaga do próprio
+    grupo ou função do próprio grupo quando a vaga não tem grupo explícito).
+    Liderança de outro grupo e voluntário não têm essa ação.
     """
     if participation is None or user is None:
         return False
     position = participation.position
     if can_manage_schedule(user, position.department):
         return True
-    return is_activity_scale_coordinator(user, position.activity)
+    if is_activity_scale_coordinator(user, position.activity):
+        return True
+    scope = get_department_team_scope(user, position.department)
+    if scope is None:
+        return True
+    if not scope:
+        return False
+    team_id = _position_team_id(position)
+    return bool(team_id and team_id in scope)
 
 
 def can_manage_group_assignment(user, assignment):
     """Se o usuário pode confirmar/registrar ausência de um grupo-unidade.
 
-    Mesma regra das participações: gestão plena do departamento, coordenação
-    da atividade designada em função de culto ou ADMIN; liderança de grupo e
-    voluntário não têm essa ação.
+    Mesma regra das participações (2026-12-27): gestão plena do departamento,
+    coordenação da atividade designada em função de culto, ADMIN ou liderança
+    do próprio grupo-unidade; liderança de outro grupo e voluntário não têm
+    essa ação.
+    """
+    if assignment is None or user is None:
+        return False
+    department = assignment.scale_section.department
+    if can_manage_schedule(user, department):
+        return True
+    if is_activity_scale_coordinator(user, assignment.scale.activity):
+        return True
+    scope = get_department_team_scope(user, department)
+    if scope is None:
+        return True
+    if not scope:
+        return False
+    return bool(assignment.team_id and assignment.team_id in scope)
+
+
+def can_manage_department_assignment(user, assignment):
+    """Confirmação/ausência de um departamento responsável (unidade).
+
+    A unidade é do departamento inteiro, não de um grupo: seguem apenas a
+    gestão plena do departamento, a coordenação da atividade designada em
+    função de culto e o ADMIN; liderança de grupo e voluntário não têm essa
+    ação.
     """
     if assignment is None or user is None:
         return False
@@ -431,6 +502,38 @@ def can_manage_group_assignment(user, assignment):
     if can_manage_schedule(user, department):
         return True
     return is_activity_scale_coordinator(user, assignment.scale.activity)
+
+
+def can_reorder_activity_groups(user, activity):
+    """Quem pode reordenar a apresentação dos grupos de uma atividade.
+
+    Decisão de 2026-12-21: quem dirige o culto (pessoa designada na função
+    de culto Dirigente ou coordenação do departamento/grupo designado nessa
+    função), o pastor ou a gestão da igreja. Demais lideranças veem a ordem
+    apenas em leitura.
+    """
+    if (
+        activity is None
+        or user is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return False
+    active_church = _active_church(user)
+    if active_church is None or activity.church_id != active_church.id:
+        return False
+    if is_admin(user) or can_manage_church_activities(user, active_church):
+        return True
+    roles = ActivityServiceRole.objects.filter(
+        activity=activity, name__iexact='Dirigente',
+    ).select_related('member', 'department', 'team')
+    for role in roles:
+        if role.member_id and role.member.user_id == user.id:
+            return True
+        if role.department_id and can_manage_schedule(user, role.department):
+            return True
+        if role.team_id and can_manage_team(user, role.team):
+            return True
+    return False
 
 
 def can_view_reason(user, absence_notice):
@@ -444,8 +547,12 @@ def can_view_reason(user, absence_notice):
 
     if absence_notice.participation_id:
         department = absence_notice.participation.scale_section.department
-    else:
+    elif absence_notice.group_assignment_id:
         department = absence_notice.group_assignment.scale_section.department
+    else:
+        department = (
+            absence_notice.department_assignment.scale_section.department
+        )
     church = department.church
     if is_admin(user):
         return True
@@ -519,6 +626,11 @@ def get_visible_activity_queryset(user, church, queryset=None):
         | Q(positions__department__in=departments)
         | Q(
             scale__group_assignments__scale_section__department__in=(
+                departments
+            ),
+        )
+        | Q(
+            scale__department_assignments__scale_section__department__in=(
                 departments
             ),
         )

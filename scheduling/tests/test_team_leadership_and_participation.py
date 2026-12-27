@@ -580,25 +580,32 @@ class ParticipationLeadershipTests(TestCase):
         self.participation.refresh_from_db()
         self.assertEqual(self.participation.status, Participation.Status.PENDING)
 
-    def test_lider_de_grupo_e_voluntario_nao_confirmam_em_nome(self):
+    def test_lider_de_grupo_confirma_proprio_grupo_e_voluntario_nao(self):
+        # Liderança do Siloé confirma a vaga do próprio grupo em nome.
         self.client.force_authenticate(self.team_leader)
-        denied = self.client.post(
+        confirmed = self.client.post(
             f'/api/scheduling/participations/{self.participation.id}/confirm-on-behalf/',
         )
-        self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(confirmed.status_code, status.HTTP_200_OK)
         self.participation.refresh_from_db()
         self.assertEqual(
-            self.participation.status, Participation.Status.PENDING,
+            self.participation.status, Participation.Status.CONFIRMED,
+        )
+        self.assertEqual(
+            self.participation.confirmed_by, self.team_leader,
         )
 
+        # Voluntário não confirma nem mesmo a própria participação.
         volunteer_denied = APIClient()
         volunteer_denied.force_authenticate(self.volunteer_user)
         response = volunteer_denied.post(
             f'/api/scheduling/participations/{self.participation.id}/confirm-on-behalf/',
+            {'undo': True},
+            format='json',
         )
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
 
-        # A gestão plena do departamento confirma qualquer vaga do Louvor.
+        # Liderança do Siloé não confirma vaga do grupo Águia da Paz.
         aguias_function = make_function(
             self.worship, name='Vocal Águia', team=self.aguias,
         )
@@ -615,6 +622,12 @@ class ParticipationLeadershipTests(TestCase):
             position=other_position,
             collaborator=self.other_collab,
         )
+        denied_other = self.client.post(
+            f'/api/scheduling/participations/{other_participation.id}/confirm-on-behalf/',
+        )
+        self.assertEqual(denied_other.status_code, status.HTTP_403_FORBIDDEN)
+
+        # A gestão plena do departamento confirma qualquer vaga do Louvor.
         self.client.force_authenticate(self.dept_leader)
         own = self.client.post(
             f'/api/scheduling/participations/{self.participation.id}/confirm-on-behalf/',

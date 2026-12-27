@@ -136,6 +136,36 @@ class ActivityCoordinatorTests(TestCase):
             'notes': '',
         }
 
+    def test_coordenador_ve_visao_mensal_completa_da_atividade(self):
+        month = self.activity.occurrence_date.strftime('%Y-%m')
+        self.client.force_authenticate(self.media_leader)
+        response = self.client.get(
+            '/api/scheduling/overview/', {'month': month},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = next(
+            item for item in response.data['activities']
+            if item['id'] == self.activity.id
+        )
+        self.assertEqual(
+            {department['name'] for department in row['departments']},
+            {'Mídia', 'Louvor'},
+        )
+
+        self.client.force_authenticate(self.worship_leader)
+        response = self.client.get(
+            '/api/scheduling/overview/', {'month': month},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = next(
+            item for item in response.data['activities']
+            if item['id'] == self.activity.id
+        )
+        self.assertEqual(
+            {department['name'] for department in row['departments']},
+            {'Louvor'},
+        )
+
     def test_departamento_dirigente_le_a_escala_inteira_e_detalhe_com_flag(self):
         self.client.force_authenticate(self.media_leader)
 

@@ -28,14 +28,19 @@ from scheduling.exceptions import (
 from scheduling.models import (
     Activity,
     ActivityDepartment,
+    ActivityOrderItem,
     ActivityPosition,
     ActivityServiceRole,
+    DepartmentAssignment,
     GroupAssignment,
     Participation,
     Scale,
+    ScaleGroupOrder,
     ScaleSection,
+    Team,
 )
 from scheduling.permissions import (
+    can_reorder_activity_groups,
     get_activity_scale_scope,
     get_manageable_departments,
     get_team_manage_scope,
@@ -44,6 +49,12 @@ from scheduling.services import audit
 from scheduling.services.alerts import (
     build_activity_detail,
     photo_url_for,
+)
+from scheduling.services.order import (
+    compute_moment_order,
+    order_maps,
+    order_service_roles,
+    persist_order_items,
 )
 
 ACTIVE_PARTICIPATION_STATUSES = (
@@ -55,6 +66,62 @@ ACTIVE_PARTICIPATION_STATUSES = (
 # --------------------------------------------------------------------------- #
 # Payload de leitura
 # --------------------------------------------------------------------------- #
+def _scale_group_order_map(scale):
+    return {
+        order.team_id: order.sort_order
+        for order in ScaleGroupOrder.objects.filter(
+            scale=scale, team__isnull=False,
+        ).order_by('sort_order', 'id')
+        if order.team_id
+    }
+
+
+def _apply_section_group_order(
+    scale, position_rows, group_assignment_rows, team_order_map=None,
+):
+    """Ordena vagas e grupos-unidade pela ordem única do culto (global)."""
+    orders = team_order_map or {}
+    group_order_by_team = {}
+    for row in position_rows:
+        team_id = row.get('team')
+        if team_id and team_id not in group_order_by_team:
+            group_order_by_team[team_id] = {
+                'team': team_id,
+                'team_name': row.get('team_name', ''),
+                'order': orders.get(team_id),
+            }
+    for row in group_assignment_rows:
+        team_id = row.get('team')
+        if team_id and team_id not in group_order_by_team:
+            group_order_by_team[team_id] = {
+                'team': team_id,
+                'team_name': row.get('team_name', ''),
+                'order': orders.get(team_id),
+            }
+    group_order = [
+        row for row in group_order_by_team.values()
+        if row['order'] is not None
+    ]
+    group_order.sort(key=lambda row: row['order'])
+    for row in position_rows:
+        row['presentation_order'] = orders.get(row.get('team'))
+    for row in group_assignment_rows:
+        row['presentation_order'] = orders.get(row.get('team'))
+    position_rows.sort(
+        key=lambda row: (
+            row['presentation_order'] is None,
+            row['presentation_order'] or 0,
+        ),
+    )
+    group_assignment_rows.sort(
+        key=lambda row: (
+            row['presentation_order'] is None,
+            row['presentation_order'] or 0,
+        ),
+    )
+    return position_rows, group_assignment_rows, group_order
+
+
 def build_scale_payload(
     activity,
     scale,
@@ -82,14 +149,38 @@ def build_scale_payload(
             'notes': '',
             'sections': [],
             'service_roles': [],
+            'order_items': [],
             'can_manage': can_manage,
+            'can_reorder_groups': False,
         }
+
+    all_positions_for_order = list(
+        ActivityPosition.objects.filter(activity=activity).select_related(
+            'team',
+        )
+    )
+    all_groups_for_order = list(
+        GroupAssignment.objects.filter(scale=scale).select_related('team'),
+    )
+    service_roles = list(
+        activity.service_roles.select_related(
+            'member', 'team', 'department', 'assigned_member',
+        ).order_by('sort_order', 'id'),
+    )
+    order_items = compute_moment_order(
+        scale,
+        positions=all_positions_for_order,
+        group_assignments=all_groups_for_order,
+        service_roles=service_roles,
+    )
+    team_order_map, role_order_map = order_maps(order_items)
 
     sections = scale.sections.select_related(
         'department',
     ).prefetch_related(
         'participations__collaborator__member',
         'group_assignments__team',
+        'department_assignments__department',
     ).order_by('department__name', 'id')
     if team_scope is not None:
         sections = sections.filter(department_id__in=list(team_scope.keys()))
@@ -120,10 +211,16 @@ def build_scale_payload(
         participations_by_position = defaultdict(list)
         for participation in section.participations.select_related(
             'collaborator__member',
+        ).prefetch_related(
+            'substituted_originals__collaborator__member',
         ).order_by('id'):
             if participation.collaborator_id is None:
                 # Pessoa excluída definitivamente: o histórico fica no
                 # detalhe/exportação, mas não volta para o editor.
+                continue
+            if participation.status == Participation.Status.SUBSTITUTED:
+                # Quem substituiu aparece com a nota "Substituindo <nome>";
+                # o registro substituído fica preservado no banco.
                 continue
             participations_by_position[participation.position_id].append(
                 participation,
@@ -172,6 +269,24 @@ def build_scale_payload(
             }
             for assignment in group_assignment_query
         ]
+        position_rows, group_assignment_rows, group_order_rows = (
+            _apply_section_group_order(
+                scale, position_rows, group_assignment_rows, team_order_map,
+            )
+        )
+        department_assignment_rows = []
+        if allowed_team_ids is None:
+            for assignment in section.department_assignments.filter(
+                department__isnull=False,
+            ).select_related('department').order_by('id'):
+                department_assignment_rows.append({
+                    'id': assignment.id,
+                    'department': assignment.department_id,
+                    'department_name': assignment.department.name,
+                    'status': assignment.status,
+                    'status_label': assignment.get_status_display(),
+                    'source': assignment.source,
+                })
         section_rows.append({
             'id': section.id,
             'department': section.department_id,
@@ -179,11 +294,11 @@ def build_scale_payload(
             'notes': section.notes,
             'positions': position_rows,
             'group_assignments': group_assignment_rows,
+            'department_assignments': department_assignment_rows,
+            'group_order': group_order_rows,
         })
 
-    service_roles = activity.service_roles.select_related(
-        'member', 'team', 'department', 'assigned_member',
-    ).order_by('sort_order', 'id')
+    ordered_roles = order_service_roles(service_roles, order_items)
     return {
         'id': scale.id,
         'activity': activity.id,
@@ -196,14 +311,21 @@ def build_scale_payload(
         'notes': scale.notes,
         'sections': section_rows,
         'service_roles': [
-            _service_role_row(role) for role in service_roles
+            _service_role_row(role, role_order_map.get(role.id))
+            for role in ordered_roles
         ],
+        'order_items': order_items,
         'can_manage': can_manage,
+        'can_reorder_groups': False,
     }
 
 
 def _participation_row(entry, request=None):
     collaborator = entry.collaborator if entry.collaborator_id else None
+    originals = list(entry.substituted_originals.all())
+    replaces_name = (
+        _participation_name(originals[0]) if originals else ''
+    )
     return {
         'id': entry.id,
         'collaborator': entry.collaborator_id,
@@ -214,6 +336,8 @@ def _participation_row(entry, request=None):
         'status': entry.status,
         'status_label': entry.get_status_display(),
         'source': entry.source,
+        'substituted_by_name': entry.substituted_by_name or '',
+        'replaces_name': replaces_name,
     }
 
 
@@ -230,11 +354,13 @@ def _collaborator_name(collaborator):
     return collaborator.manual_name
 
 
-def _service_role_row(role):
+def _service_role_row(role, presentation_order=None):
     return {
         'id': role.id,
         'name': role.name,
         'sort_order': role.sort_order,
+        'in_worship_order': role.in_worship_order,
+        'presentation_order': presentation_order,
         'member': role.member_id,
         'member_name': role.member.name if role.member_id else '',
         'team': role.team_id,
@@ -269,6 +395,100 @@ def _iso(value):
 # --------------------------------------------------------------------------- #
 # Gravação
 # --------------------------------------------------------------------------- #
+
+def _order_key(item):
+    return (
+        item['kind'],
+        item['team'] if item['kind'] == 'TEAM' else item['service_role'],
+    )
+
+
+def _current_order_inputs(activity, scale):
+    positions = list(
+        ActivityPosition.objects.filter(activity=activity).select_related(
+            'team',
+        )
+    )
+    group_assignments = []
+    if scale is not None:
+        group_assignments = list(
+            GroupAssignment.objects.filter(scale=scale).select_related(
+                'team',
+            )
+        )
+    service_roles = list(
+        activity.service_roles.select_related(
+            'member', 'team', 'department', 'assigned_member',
+        ).order_by('sort_order', 'id'),
+    )
+    return positions, group_assignments, service_roles
+
+
+def _ordered_items_from_keys(keys, available_items):
+    by_key = {_order_key(item): item for item in available_items}
+    ordered_keys = []
+    seen = set()
+    for key in keys:
+        if key in by_key and key not in seen:
+            seen.add(key)
+            ordered_keys.append(key)
+    for key in by_key:
+        if key not in seen:
+            seen.add(key)
+            ordered_keys.append(key)
+    return [
+        {**by_key[key], 'order': index}
+        for index, key in enumerate(ordered_keys, start=1)
+    ]
+
+
+def _sync_moment_order(
+    activity, scale, actor, requested=None, pre_order_rows=None,
+    pre_keys=None,
+):
+    """Persiste a ordem única após o save; preserva ordem sem permissão."""
+    old_rows = pre_order_rows if pre_order_rows is not None else [
+        row for row in ActivityOrderItem.objects.filter(scale=scale)
+    ]
+    positions, group_assignments, service_roles = _current_order_inputs(
+        activity, scale,
+    )
+    auto_items = compute_moment_order(
+        scale,
+        positions=positions,
+        group_assignments=group_assignments,
+        service_roles=service_roles,
+        order_rows=old_rows,
+    )
+    available_by_key = {_order_key(item): item for item in auto_items}
+    if requested is not None:
+        requested_keys = [
+            (raw['kind'], raw['id']) for raw in requested
+        ]
+        before_common = [
+            key for key in (pre_keys or [])
+            if key in available_by_key
+        ]
+        requested_common = [
+            key for key in requested_keys
+            if key in before_common
+        ]
+        allowed = (
+            before_common == requested_common
+            or can_reorder_activity_groups(actor, activity)
+        )
+        if allowed:
+            final_items = _ordered_items_from_keys(
+                requested_keys, auto_items,
+            )
+        else:
+            final_items = auto_items
+    else:
+        final_items = auto_items
+    persist_order_items(scale, final_items)
+    return final_items
+
+
 def save_scale(
     activity, data, actor, request=None, visible_department_ids=None,
     team_scope=None, partial=False,
@@ -306,6 +526,24 @@ def save_scale(
     with transaction.atomic():
         scale = Scale.objects.filter(activity=activity).first()
         created = scale is None
+        pre_order_rows = [] if created else list(
+            ActivityOrderItem.objects.filter(scale=scale).order_by(
+                'sort_order', 'id',
+            )
+        )
+        pre_keys = []
+        if not created:
+            pre_positions, pre_groups, pre_roles = _current_order_inputs(
+                activity, scale,
+            )
+            pre_items = compute_moment_order(
+                scale,
+                positions=pre_positions,
+                group_assignments=pre_groups,
+                service_roles=pre_roles,
+                order_rows=pre_order_rows,
+            )
+            pre_keys = [_order_key(item) for item in pre_items]
         if created:
             scale = Scale.objects.create(
                 activity=activity,
@@ -332,10 +570,21 @@ def save_scale(
             _remove_sections_outside_payload(
                 scale, scope, processed_sections,
             )
+            _remove_orphan_department_links(
+                activity, scope, {item['department'].id for item in departments_payload},
+            )
         if 'service_roles' in data:
             _sync_service_roles(
                 activity, data.get('service_roles') or [],
             )
+        _sync_moment_order(
+            activity,
+            scale,
+            actor,
+            requested=data.get('moment_order'),
+            pre_order_rows=pre_order_rows,
+            pre_keys=pre_keys,
+        )
 
     metadata = {
         'source': 'app',
@@ -411,6 +660,29 @@ def _validate_structure(departments_payload, scope=None, activity=None):
                         'adicionado à escala.'
                     ),
                 })
+        department_assignments = (
+            department_payload.get('department_assignments') or []
+        )
+        seen_departments = set()
+        for item in department_assignments:
+            target = item['department']
+            if target.id != department.id:
+                raise ValidationError({
+                    'department_assignments': (
+                        'O departamento responsável deve ser o mesmo '
+                        'departamento da seção.'
+                    ),
+                })
+            if target.id in seen_departments:
+                raise ValidationError({
+                    'department_assignments': (
+                        f'O departamento "{target.name}" aparece mais de '
+                        'uma vez nesta seção.'
+                    ),
+                })
+            seen_departments.add(target.id)
+            if team_scope is not None:
+                raise ScopeDenied()
         seen_functions = set()
         for position in department_payload.get('positions') or []:
             function = position['function']
@@ -447,13 +719,55 @@ def _validate_structure(departments_payload, scope=None, activity=None):
                     raise ScopeDenied()
 
             collaborators = position.get('collaborators') or []
-            if len(collaborators) > position['required_count']:
+            collaborator_ids = {collaborator.id for collaborator in collaborators}
+            inactive_existing_ids = set()
+            position_id = position.get('id')
+            if position_id:
+                inactive_existing_ids = set(
+                    Participation.objects.filter(
+                        position_id=position_id,
+                        collaborator_id__isnull=False,
+                        status__in=(
+                            Participation.Status.ABSENCE_NOTICED,
+                            Participation.Status.DECLINED,
+                            Participation.Status.SUBSTITUTED,
+                        ),
+                    ).values_list('collaborator_id', flat=True),
+                )
+            substitute_ids = {
+                substitution['substitute'].id
+                for substitution in (position.get('substitutions') or [])
+            }
+            active_count = sum(
+                1 for collaborator in collaborators
+                if (
+                    collaborator.id not in inactive_existing_ids
+                    or collaborator.id in substitute_ids
+                )
+            )
+            if active_count > position['required_count']:
                 raise ValidationError({
                     'positions': (
                         'A quantidade de vagas não pode ser menor que o '
                         'número de pessoas escaladas.'
                     ),
                 })
+            for substitution in position.get('substitutions') or []:
+                original = substitution['original']
+                substitute = substitution['substitute']
+                if original.id == substitute.id:
+                    raise ValidationError({
+                        'positions': (
+                            'A pessoa substituta precisa ser diferente da '
+                            'pessoa substituída.'
+                        ),
+                    })
+                if substitute.id not in collaborator_ids:
+                    raise ValidationError({
+                        'positions': (
+                            'A pessoa substituta precisa estar nesta vaga.'
+                        ),
+                    })
             for collaborator in collaborators:
                 if collaborator.department_id != department.id:
                     raise ValidationError({
@@ -644,13 +958,18 @@ def _sync_sections(scale, activity, departments_payload, scope=None):
             scale, section, department_payload.get('group_assignments') or [],
             allowed_team_ids=team_scope,
         )
+        _sync_department_assignments(
+            scale, section,
+            department_payload.get('department_assignments') or [],
+            allowed_team_ids=team_scope,
+        )
     return processed
 
 
 def _sync_group_assignments(
     scale, section, group_assignments_payload, allowed_team_ids=None,
 ):
-    """Sincroniza grupos-unidade da seção preservando respostas existentes."""
+    """Sincroniza grupos-unidade da seção (respostas não bloqueiam remoção)."""
     existing_query = GroupAssignment.objects.filter(
         scale=scale, scale_section=section, team__isnull=False,
     )
@@ -679,13 +998,42 @@ def _sync_group_assignments(
 
 
 def _delete_group_assignment(assignment):
-    if assignment.status != GroupAssignment.Status.PENDING:
-        raise ValidationError({
-            'group_assignments': (
-                'Este grupo tem uma resposta registrada e não pode ser '
-                'removido pela montagem. Preserve o histórico.'
-            ),
-        })
+    """Remove o grupo-unidade da montagem, preservando o histórico na auditoria."""
+    assignment.delete()
+
+
+def _sync_department_assignments(
+    scale, section, department_assignments_payload, allowed_team_ids=None,
+):
+    """Sincroniza departamentos responsáveis (respostas não bloqueiam)."""
+    if allowed_team_ids is not None:
+        return
+    existing = {
+        assignment.department_id: assignment
+        for assignment in DepartmentAssignment.objects.filter(
+            scale=scale, scale_section=section, department__isnull=False,
+        )
+    }
+    desired_ids = set()
+    for item in department_assignments_payload:
+        department_id = item['department'].id
+        desired_ids.add(department_id)
+        if department_id in existing:
+            continue
+        existing[department_id] = DepartmentAssignment.objects.create(
+            scale=scale,
+            scale_section=section,
+            department_id=department_id,
+            status=DepartmentAssignment.Status.PENDING,
+        )
+    for department_id, assignment in existing.items():
+        if department_id in desired_ids:
+            continue
+        _delete_department_assignment(assignment)
+
+
+def _delete_department_assignment(assignment):
+    """Remove o departamento responsável, preservando o histórico na auditoria."""
     assignment.delete()
 
 
@@ -733,6 +1081,7 @@ def _sync_positions(
         _sync_participations(
             scale, section, position,
             position_payload.get('collaborators') or [],
+            substitutions=position_payload.get('substitutions') or [],
         )
 
     for position_id, position in existing_positions.items():
@@ -765,7 +1114,9 @@ def _resolve_position(
     )
 
 
-def _sync_participations(scale, section, position, collaborators):
+def _sync_participations(
+    scale, section, position, collaborators, substitutions=None,
+):
     existing = {
         participation.collaborator_id: participation
         for participation in position.participations.all()
@@ -778,27 +1129,81 @@ def _sync_participations(scale, section, position, collaborators):
     for collaborator_id in collaborator_ids:
         if collaborator_id in existing:
             continue
-        Participation.objects.create(
+        existing[collaborator_id] = Participation.objects.create(
             scale=scale,
             scale_section=section,
             position=position,
             collaborator_id=collaborator_id,
             status=Participation.Status.PENDING,
         )
+    for substitution in substitutions or []:
+        original_id = substitution['original'].id
+        substitute_id = substitution['substitute'].id
+        original = existing.get(original_id)
+        substitute = existing.get(substitute_id)
+        if original is None or substitute is None or original.pk == substitute.pk:
+            raise ValidationError({
+                'positions': 'A substituição precisa referenciar pessoas desta vaga.',
+            })
+        if original.status not in (
+            Participation.Status.ABSENCE_NOTICED,
+            Participation.Status.DECLINED,
+            Participation.Status.SUBSTITUTED,
+        ):
+            raise ValidationError({
+                'positions': (
+                    'Só é possível substituir pessoa ausente, que recusou ou '
+                    'já substituída.'
+                ),
+            })
+        if substitute.status not in (
+            Participation.Status.PENDING,
+            Participation.Status.CONFIRMED,
+        ):
+            if substitute.status in (
+                Participation.Status.ABSENCE_NOTICED,
+                Participation.Status.DECLINED,
+                Participation.Status.SUBSTITUTED,
+            ):
+                # A pessoa já tinha passado pela vaga (ausência/recusa ou
+                # substituição anterior): ao voltar como substituta, o
+                # registro é reativado e o vínculo antigo é limpo para não
+                # criar ciclo de substituições.
+                substitute.status = Participation.Status.PENDING
+                substitute.substituted_by = None
+                substitute.substituted_by_name = ''
+                substitute.save()
+            else:
+                raise ValidationError({
+                    'positions': (
+                        'A pessoa substituta precisa estar ativa na vaga.'
+                    ),
+                })
+        substitute_collaborator = substitute.collaborator
+        substitute_name = substitute.collaborator_name or (
+            _collaborator_name(substitute_collaborator)
+            if substitute_collaborator is not None else ''
+        )
+        original.status = Participation.Status.SUBSTITUTED
+        original.substituted_by = substitute
+        original.substituted_by_name = substitute_name
+        original.save()
     for collaborator_id, participation in existing.items():
         if collaborator_id in desired_ids:
+            continue
+        if participation.status == Participation.Status.SUBSTITUTED:
+            # Histórico de substituição preservado na vaga.
             continue
         _delete_participation(participation)
 
 
 def _delete_participation(participation):
-    if participation.status != Participation.Status.PENDING:
-        raise ValidationError({
-            'positions': (
-                'Esta vaga tem uma resposta registrada e não pode ser '
-                'removida pela montagem. Preserve o histórico.'
-            ),
-        })
+    """Remove a participação da montagem, mesmo com resposta registrada.
+
+    A resposta registrada não bloqueia a edição da escala: a versão é
+    incrementada (quando publicada) e a trilha append-only de auditoria
+    (confirmações/ausências) permanece como histórico.
+    """
     participation.delete()
 
 
@@ -806,6 +1211,37 @@ def _delete_position(position):
     for participation in position.participations.all():
         _delete_participation(participation)
     position.delete()
+
+
+def _remove_orphan_department_links(activity, scope, kept_department_ids):
+    """Remove vínculos de departamento que saíram da escala."""
+    for department_id, team_scope in scope.items():
+        if (
+            department_id in kept_department_ids
+            or team_scope is not None
+        ):
+            continue
+        if ActivityPosition.objects.filter(
+            activity=activity, department_id=department_id,
+        ).exists():
+            continue
+        if GroupAssignment.objects.filter(
+            scale__activity=activity,
+            scale_section__department_id=department_id,
+        ).exists():
+            continue
+        if DepartmentAssignment.objects.filter(
+            scale__activity=activity,
+            scale_section__department_id=department_id,
+        ).exists():
+            continue
+        if ScaleSection.objects.filter(
+            scale__activity=activity, department_id=department_id,
+        ).exists():
+            continue
+        ActivityDepartment.objects.filter(
+            activity=activity, department_id=department_id,
+        ).delete()
 
 
 def _remove_sections_outside_payload(scale, scope, processed_sections):
@@ -838,6 +1274,11 @@ def _remove_sections_outside_payload(scale, scope, processed_sections):
             )
         for assignment in list(group_assignments):
             _delete_group_assignment(assignment)
+        if team_scope is None:
+            for assignment in DepartmentAssignment.objects.filter(
+                scale=scale, scale_section=section, department__isnull=False,
+            ):
+                _delete_department_assignment(assignment)
         if team_scope is not None and (
             ActivityPosition.objects.filter(
                 activity=scale.activity,
@@ -855,19 +1296,38 @@ def _remove_sections_outside_payload(scale, scope, processed_sections):
 
 
 def _sync_service_roles(activity, service_roles):
-    activity.service_roles.all().delete()
+    existing = {
+        role.id: role for role in activity.service_roles.all()
+    }
+    keep_ids = set()
     for order, role in enumerate(service_roles):
-        ActivityServiceRole.objects.create(
-            activity=activity,
-            name=role['name'].strip(),
-            sort_order=role.get('sort_order', order),
-            member=role.get('member'),
-            team=role.get('team'),
-            department=role.get('department'),
-            assigned_member=role.get('assigned_member'),
-            manual_name=(role.get('manual_name') or '').strip(),
-            notes=role.get('notes', ''),
-        )
+        role_id = role.get('id')
+        target = existing.get(role_id) if role_id else None
+        values = {
+            'name': role['name'].strip(),
+            'sort_order': role.get('sort_order', order),
+            'member': role.get('member'),
+            'team': role.get('team'),
+            'department': role.get('department'),
+            'assigned_member': role.get('assigned_member'),
+            'manual_name': (role.get('manual_name') or '').strip(),
+            'notes': role.get('notes', ''),
+            'in_worship_order': role.get(
+                'in_worship_order',
+                target.in_worship_order if target is not None else True,
+            ),
+        }
+        if target is not None:
+            for field, value in values.items():
+                setattr(target, field, value)
+            target.save()
+            keep_ids.add(target.id)
+        else:
+            created = ActivityServiceRole.objects.create(
+                activity=activity, **values,
+            )
+            keep_ids.add(created.id)
+    activity.service_roles.exclude(id__in=keep_ids).delete()
 
 
 # --------------------------------------------------------------------------- #
@@ -1013,6 +1473,20 @@ def copy_scale(
                     team=source_assignment.team,
                     status=GroupAssignment.Status.PENDING,
                 )
+            if team_ids is None:
+                for source_department_assignment in (
+                    DepartmentAssignment.objects.filter(
+                        scale=source_scale,
+                        scale_section=source_section,
+                        department__isnull=False,
+                    )
+                ):
+                    DepartmentAssignment.objects.create(
+                        scale=scale,
+                        scale_section=section,
+                        department=source_department_assignment.department,
+                        status=DepartmentAssignment.Status.PENDING,
+                    )
         for role in source_activity.service_roles.all():
             ActivityServiceRole.objects.create(
                 activity=target_activity,
@@ -1024,6 +1498,7 @@ def copy_scale(
                 assigned_member=role.assigned_member,
                 manual_name=role.manual_name,
                 notes=role.notes,
+                in_worship_order=role.in_worship_order,
             )
 
     audit.record_event(
@@ -1043,6 +1518,187 @@ def copy_scale(
         can_manage=True,
         request=request,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Ordem de apresentação dos grupos (por atividade)
+# --------------------------------------------------------------------------- #
+def reorder_moments(activity, items, actor, request=None):
+    """Grava a ordem única dos momentos (grupos + funções de culto)."""
+    scale = Scale.objects.filter(activity=activity).first()
+    if scale is None:
+        raise ValidationError({
+            'detail': 'A escala ainda não foi montada.',
+        })
+    positions, group_assignments, service_roles = _current_order_inputs(
+        activity, scale,
+    )
+    available = compute_moment_order(
+        scale,
+        positions=positions,
+        group_assignments=group_assignments,
+        service_roles=service_roles,
+    )
+    available_by_key = {_order_key(item): item for item in available}
+    requested = []
+    for raw in items:
+        key = (raw['kind'], raw['id'])
+        if key in requested:
+            raise ValidationError({
+                'items': 'Cada momento deve aparecer uma vez.',
+            })
+        if key not in available_by_key:
+            raise ValidationError({
+                'items': 'Momento não pertence a esta escala.',
+            })
+        requested.append(key)
+    if set(requested) != set(available_by_key):
+        raise ValidationError({
+            'items': (
+                'Informe todos os momentos da escala na ordem desejada.'
+            ),
+        })
+    final_items = [
+        {**available_by_key[key], 'order': index}
+        for index, key in enumerate(requested, start=1)
+    ]
+    with transaction.atomic():
+        persist_order_items(scale, final_items)
+        if scale.status == Scale.Status.PUBLISHED:
+            scale.version += 1
+            scale.updated_by = actor
+            scale.save(update_fields=['version', 'updated_by', 'updated_at'])
+    audit.record_event(
+        action=AuditEvent.Action.SCHEDULE_UPDATED,
+        actor=actor,
+        church=activity.church,
+        entity_type=AuditEvent.EntityType.SCHEDULE,
+        entity_id=scale.id,
+        metadata={
+            'source': 'app',
+            'reason_code': 'activity_order',
+            'count': len(final_items),
+        },
+        request=request,
+    )
+    return {
+        'activity': activity.id,
+        'version': scale.version,
+        'order_items': final_items,
+    }
+
+
+def reorder_groups(activity, team_ids, actor, request=None):
+    """Grava a ordem de apresentação dos grupos de uma atividade.
+
+    A ordem é por atividade (escala). Exige a lista completa dos grupos da
+    escala; incrementa a versão se a escala estiver publicada e audita sem
+    PII. O frontend envia a nova ordem e recebe a ordem persistida.
+    """
+    scale = Scale.objects.filter(activity=activity).first()
+    if scale is None:
+        raise ValidationError({
+            'detail': 'A escala ainda não foi montada.',
+        })
+    available_ids = set(
+        ActivityPosition.objects.filter(
+            activity=activity, team__isnull=False,
+        ).values_list('team_id', flat=True),
+    ) | set(
+        GroupAssignment.objects.filter(
+            scale=scale, team__isnull=False,
+        ).values_list('team_id', flat=True),
+    )
+    requested = []
+    for raw in team_ids:
+        try:
+            team_id = int(raw)
+        except (TypeError, ValueError):
+            raise ValidationError({'teams': 'Grupo inválido.'})
+        if team_id in requested:
+            raise ValidationError({
+                'teams': 'Cada grupo deve aparecer uma vez.',
+            })
+        if team_id not in available_ids:
+            raise ValidationError({
+                'teams': 'Grupo não pertence a esta escala.',
+            })
+        requested.append(team_id)
+    if not requested:
+        raise ValidationError({
+            'teams': 'Informe a ordem dos grupos da escala.',
+        })
+    if set(requested) != available_ids:
+        raise ValidationError({
+            'teams': 'Informe todos os grupos da escala na ordem desejada.',
+        })
+    teams = {
+        team.id: team for team in Team.objects.filter(id__in=requested)
+    }
+    with transaction.atomic():
+        for index, team_id in enumerate(requested):
+            team = teams[team_id]
+            ScaleGroupOrder.objects.update_or_create(
+                scale=scale,
+                team=team,
+                defaults={'team_name': team.name, 'sort_order': index},
+            )
+        ScaleGroupOrder.objects.filter(scale=scale).exclude(
+            team_id__in=requested,
+        ).delete()
+        positions_now, groups_now, roles_now = _current_order_inputs(
+            activity, scale,
+        )
+        auto_items = compute_moment_order(
+            scale,
+            positions=positions_now,
+            group_assignments=groups_now,
+            service_roles=roles_now,
+        )
+        by_key = {_order_key(item): item for item in auto_items}
+        team_keys = [
+            ('TEAM', team_id) for team_id in requested
+            if ('TEAM', team_id) in by_key
+        ]
+        role_keys = [
+            key for key in (
+                _order_key(item) for item in auto_items
+                if item['kind'] == 'SERVICE_ROLE'
+            )
+        ]
+        final_items = _ordered_items_from_keys(
+            team_keys + role_keys, auto_items,
+        )
+        persist_order_items(scale, final_items)
+        if scale.status == Scale.Status.PUBLISHED:
+            scale.version += 1
+            scale.updated_by = actor
+            scale.save(update_fields=['version', 'updated_by', 'updated_at'])
+    audit.record_event(
+        action=AuditEvent.Action.SCHEDULE_UPDATED,
+        actor=actor,
+        church=activity.church,
+        entity_type=AuditEvent.EntityType.SCHEDULE,
+        entity_id=scale.id,
+        metadata={
+            'source': 'app',
+            'reason_code': 'group_order',
+            'count': len(requested),
+        },
+        request=request,
+    )
+    return {
+        'activity': activity.id,
+        'version': scale.version,
+        'group_order': [
+            {
+                'team': team_id,
+                'team_name': teams[team_id].name,
+                'order': index,
+            }
+            for index, team_id in enumerate(requested, start=1)
+        ],
+    }
 
 
 # --------------------------------------------------------------------------- #

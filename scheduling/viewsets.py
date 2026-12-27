@@ -24,6 +24,7 @@ from scheduling.exceptions import (
     AbsenceAlreadyOpen,
     ActiveChurchRequired,
     CollaboratorMustBeInactive,
+    DepartmentAssignmentNotConfirmed,
     FunctionMustBeInactive,
     GroupAssignmentNotConfirmed,
     ParticipationNotConfirmed,
@@ -42,19 +43,23 @@ from scheduling.models import (
     Coverage,
     CoverageInvite,
     Department,
+    DepartmentAssignment,
     DepartmentFunction,
     ExportSnapshot,
     GroupAssignment,
     Participation,
     Scale,
+    ScaleGroupOrder,
     Team,
     TeamRole,
 )
 from scheduling.permissions import (
     _record_activity_denied,
     can_manage_church_activities,
+    can_manage_department_assignment,
     can_manage_department_people,
     can_manage_group_assignment,
+    can_reorder_activity_groups,
     can_manage_participation,
     can_manage_schedule,
     can_manage_scale,
@@ -62,6 +67,7 @@ from scheduling.permissions import (
     can_read_church,
     get_activity_scale_scope,
     get_manageable_departments,
+    get_scale_coordinator_department_ids,
     get_team_manage_scope,
     is_activity_scale_coordinator,
     is_scale_coordinator_in_church,
@@ -77,6 +83,8 @@ from scheduling.permissions import (
 from scheduling.serializers import (
     AbsenceNoticeResponseSerializer,
     ActivityDetailSerializer,
+    ActivityOrderResponseSerializer,
+    ActivityOrderWriteSerializer,
     ActivityWriteSerializer,
     CollaboratorSerializer,
     CollaboratorUpdateSerializer,
@@ -84,10 +92,13 @@ from scheduling.serializers import (
     DepartmentDetailSerializer,
     DepartmentFunctionSerializer,
     DepartmentSummarySerializer,
+    DepartmentAssignmentStatusSerializer,
     DepartmentTeamSerializer,
     DepartmentWriteSerializer,
     ExportPreviewSerializer,
     GroupAssignmentStatusSerializer,
+    GroupOrderResponseSerializer,
+    GroupOrderWriteSerializer,
     ImportCommitRequestSerializer,
     ImportPreviewRequestSerializer,
     MyScheduleItemSerializer,
@@ -304,6 +315,37 @@ def _record_group_assignment_denied(user, assignment, request):
     )
 
 
+def _department_assignment_payload(assignment):
+    return {
+        'id': assignment.id,
+        'status': assignment.status,
+        'status_label': assignment.get_status_display(),
+        'source': assignment.source,
+        'confirmed_at': iso_utc(assignment.confirmed_at),
+        'confirmed_by_name': (
+            assignment.confirmed_by.name
+            if assignment.confirmed_by_id and assignment.confirmed_by
+            else ''
+        ),
+    }
+
+
+def _record_department_assignment_denied(user, assignment, request):
+    audit.record_event(
+        action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+        result=AuditEvent.Result.DENIED,
+        actor=user,
+        church=(
+            assignment.scale.activity.church
+            if assignment is not None else None
+        ),
+        entity_type=AuditEvent.EntityType.DEPARTMENT_ASSIGNMENT,
+        entity_id=getattr(assignment, 'pk', None),
+        metadata={'reason_code': 'scope_denied'},
+        request=request,
+    )
+
+
 def _record_participation_denied(user, participation, request):
     audit.record_event(
         action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
@@ -380,7 +422,10 @@ class OverviewView(APIView):
             if not can_read_church(request.user, church):
                 _record_scope_denied(request.user, church, request)
                 raise ScopeDenied()
-        elif not can_read_church(request.user, church):
+        coordinator_activity_ids = None
+        if department_id is None and not can_read_church(
+            request.user, church,
+        ):
             visible_department_ids = set(
                 get_visible_departments(
                     request.user, church,
@@ -389,12 +434,27 @@ class OverviewView(APIView):
             if not visible_department_ids:
                 _record_scope_denied(request.user, church, request)
                 raise ScopeDenied()
+        if department_id is None and not can_read_church(
+            request.user, church,
+        ):
+            coordinator_departments = get_scale_coordinator_department_ids(
+                request.user, church,
+            )
+            if coordinator_departments:
+                coordinator_activity_ids = set(
+                    ActivityServiceRole.objects.filter(
+                        activity__church=church,
+                        department_id__in=coordinator_departments,
+                    ).values_list('activity_id', flat=True),
+                )
 
         payload = build_overview(
             church,
             month,
             visible_department_ids=visible_department_ids,
             department_id=department_id,
+            coordinator_activity_ids=coordinator_activity_ids,
+            request=request,
         )
         return Response(OverviewSerializer(payload).data)
 
@@ -449,6 +509,9 @@ class ActivityViewSet(viewsets.GenericViewSet):
         payload['can_manage_all_scale'] = coordinator
         payload['can_manage_service_roles'] = can_manage_church_activities(
             self.request.user, activity.church,
+        )
+        payload['can_reorder_groups'] = can_reorder_activity_groups(
+            self.request.user, activity,
         )
         return ActivityDetailSerializer(payload).data
 
@@ -615,6 +678,9 @@ class ActivityViewSet(viewsets.GenericViewSet):
                 request=request,
                 **scope_args,
             )
+            payload['can_reorder_groups'] = can_reorder_activity_groups(
+                request.user, activity,
+            )
             return Response(ScaleSerializer(payload).data)
 
         serializer = ScaleWriteSerializer(data=request.data)
@@ -638,6 +704,9 @@ class ActivityViewSet(viewsets.GenericViewSet):
             team_scope=scope_args['team_scope'],
             partial=bool(data.get('partial')),
         )
+        payload['can_reorder_groups'] = can_reorder_activity_groups(
+            request.user, activity,
+        )
         return Response(ScaleSerializer(payload).data)
 
     @action(detail=True, methods=['post'], url_path='scale/publish')
@@ -658,7 +727,44 @@ class ActivityViewSet(viewsets.GenericViewSet):
             request=request,
             **scope_args,
         )
+        payload['can_reorder_groups'] = can_reorder_activity_groups(
+            request.user, activity,
+        )
         return Response(ScaleSerializer(payload).data)
+
+    @action(detail=True, methods=['post'], url_path='group-order')
+    def group_order(self, request, pk=None):
+        """Persiste a ordem de apresentação dos grupos da atividade."""
+        activity = self.get_object()
+        if not can_reorder_activity_groups(request.user, activity):
+            _record_activity_denied(request.user, activity, request)
+            raise ScopeDenied()
+        serializer = GroupOrderWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload = scale_service.reorder_groups(
+            activity,
+            serializer.validated_data['teams'],
+            request.user,
+            request=request,
+        )
+        return Response(GroupOrderResponseSerializer(payload).data)
+
+    @action(detail=True, methods=['post'], url_path='order')
+    def activity_order(self, request, pk=None):
+        """Persiste a ordem única dos momentos do culto na atividade."""
+        activity = self.get_object()
+        if not can_reorder_activity_groups(request.user, activity):
+            _record_activity_denied(request.user, activity, request)
+            raise ScopeDenied()
+        serializer = ActivityOrderWriteSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload = scale_service.reorder_moments(
+            activity,
+            serializer.validated_data['items'],
+            request.user,
+            request=request,
+        )
+        return Response(ActivityOrderResponseSerializer(payload).data)
 
     @action(
         detail=True,
@@ -721,6 +827,9 @@ class ActivityViewSet(viewsets.GenericViewSet):
             request.user,
             request=request,
             **scope_args,
+        )
+        payload['can_reorder_groups'] = can_reorder_activity_groups(
+            request.user, activity,
         )
         return Response(ScaleSerializer(payload).data)
 
@@ -1334,6 +1443,9 @@ class TeamViewSet(viewsets.ModelViewSet):
             GroupAssignment.objects.filter(team=team).update(
                 team_name=team.name, team=None,
             )
+            ScaleGroupOrder.objects.filter(team=team).update(
+                team_name=team.name, team=None,
+            )
             Collaborator.objects.filter(team=team).update(team=None)
             DepartmentFunction.objects.filter(team=team).update(team=None)
             team.delete()
@@ -1749,6 +1861,7 @@ class ParticipationViewSet(viewsets.GenericViewSet):
             'scale_section',
             'position__department',
             'position__team',
+            'position__function',
             'collaborator__member',
             'confirmed_by',
         ).first()
@@ -1960,6 +2073,129 @@ class GroupAssignmentViewSet(viewsets.GenericViewSet):
             **_absence_notice_response_payload(notice, request.user),
             'participation': None,
             'group_assignment': _group_assignment_payload(assignment),
+        }
+        return Response(
+            AbsenceNoticeResponseSerializer(payload).data,
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class DepartmentAssignmentViewSet(viewsets.GenericViewSet):
+    """Confirmação e ausência de um departamento responsável como unidade.
+
+    Mesma regra da US3: somente gestão plena do departamento (incluindo a
+    coordenação da atividade designada em função de culto) e ADMIN registram
+    em nome da unidade; liderança de grupo e voluntário não têm essa ação.
+    """
+
+    permission_classes = [IsAuthenticated]
+    http_method_names = ['post', 'head', 'options']
+
+    def _assignment(self, pk):
+        church = get_active_church(self.request)
+        assignment = DepartmentAssignment.objects.filter(
+            pk=pk, scale__activity__church=church,
+        ).select_related(
+            'scale__activity',
+            'scale_section__department',
+            'department',
+            'confirmed_by',
+        ).first()
+        if assignment is None:
+            raise Http404
+        return assignment
+
+    def _require_leader_scope(self, assignment, request):
+        if not can_manage_department_assignment(request.user, assignment):
+            _record_department_assignment_denied(
+                request.user, assignment, request,
+            )
+            raise ScopeDenied()
+
+    @staticmethod
+    def _require_published(assignment):
+        if assignment.scale.status != Scale.Status.PUBLISHED:
+            raise ScaleNotPublished()
+
+    @action(detail=True, methods=['post'])
+    def confirm(self, request, pk=None):
+        assignment = self._assignment(pk)
+        self._require_leader_scope(assignment, request)
+        self._require_published(assignment)
+        undo = bool(request.data.get('undo'))
+        if undo:
+            if assignment.status != DepartmentAssignment.Status.CONFIRMED:
+                raise DepartmentAssignmentNotConfirmed()
+            assignment.status = DepartmentAssignment.Status.PENDING
+            assignment.source = DepartmentAssignment.Source.APP
+            assignment.confirmed_by = None
+            assignment.confirmed_at = None
+        elif (
+            assignment.status != DepartmentAssignment.Status.CONFIRMED
+            or assignment.source != DepartmentAssignment.Source.LEADER
+        ):
+            assignment.status = DepartmentAssignment.Status.CONFIRMED
+            assignment.source = DepartmentAssignment.Source.LEADER
+            assignment.confirmed_by = request.user
+            assignment.confirmed_at = timezone.now()
+        assignment.save(update_fields=[
+            'status', 'source', 'confirmed_by', 'confirmed_at', 'updated_at',
+        ])
+        metadata = {'source': 'leader'}
+        if undo:
+            metadata['reason_code'] = 'undo'
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_CONFIRMED_ON_BEHALF,
+            actor=request.user,
+            church=assignment.scale.activity.church,
+            entity_type=AuditEvent.EntityType.DEPARTMENT_ASSIGNMENT,
+            entity_id=assignment.id,
+            metadata=metadata,
+            request=request,
+        )
+        return Response(
+            DepartmentAssignmentStatusSerializer(
+                _department_assignment_payload(assignment),
+            ).data,
+        )
+
+    @action(detail=True, methods=['post'])
+    def absence(self, request, pk=None):
+        assignment = self._assignment(pk)
+        self._require_leader_scope(assignment, request)
+        self._require_published(assignment)
+        if AbsenceNotice.objects.filter(
+            department_assignment=assignment,
+        ).exists():
+            raise AbsenceAlreadyOpen()
+        reason = (request.data.get('reason') or '').strip()
+        with transaction.atomic():
+            notice = AbsenceNotice.objects.create(
+                department_assignment=assignment,
+                requested_by=request.user,
+                owner=request.user,
+                reason_text=reason,
+            )
+            assignment.status = (
+                DepartmentAssignment.Status.ABSENCE_NOTICED
+            )
+            assignment.save(update_fields=['status', 'updated_at'])
+        audit.record_event(
+            action=AuditEvent.Action.ABSENCE_NOTICED,
+            actor=request.user,
+            church=assignment.scale.activity.church,
+            entity_type=AuditEvent.EntityType.ABSENCE,
+            entity_id=notice.id,
+            metadata={'source': 'leader'},
+            request=request,
+        )
+        payload = {
+            **_absence_notice_response_payload(notice, request.user),
+            'participation': None,
+            'group_assignment': None,
+            'department_assignment': _department_assignment_payload(
+                assignment,
+            ),
         }
         return Response(
             AbsenceNoticeResponseSerializer(payload).data,

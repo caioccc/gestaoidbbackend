@@ -72,6 +72,14 @@ class GroupAssignmentNotConfirmed(SchedulingError):
     )
 
 
+
+class DepartmentAssignmentNotConfirmed(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.department_assignment_not_confirmed'
+    default_message = (
+        'Este departamento não está confirmado para ser desfeito.'
+    )
+
 class AbsenceAlreadyOpen(SchedulingError):
     status_code = status.HTTP_409_CONFLICT
     code = 'scheduling.absence_already_open'
