@@ -374,6 +374,14 @@ class MinistryArea(models.Model):
         verbose_name='Igreja',
     )
     name = models.CharField('Nome', max_length=100)
+    image = models.FileField(
+        'Imagem/Logo',
+        storage=media_storage,
+        upload_to=church_upload_to('ministry_areas'),
+        max_length=255,
+        null=True,
+        blank=True,
+    )
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
 
     class Meta:
@@ -412,6 +420,10 @@ class Member(models.Model):
         BATISMO = 'BATISMO', 'Batismo'
         RECONCILIACAO = 'RECONCILIACAO', 'Reconciliação'
         TRANSFERENCIA = 'TRANSFERENCIA', 'Carta de Transferência'
+        ECC = 'ECC', 'ECC'
+        CONVITE = 'CONVITE', 'Convite'
+        EJC = 'EJC', 'EJC'
+        GC = 'GC', 'GC'
         OUTRO = 'OUTRO', 'Outro'
 
     class MaritalStatus(models.TextChoices):
@@ -430,6 +442,33 @@ class Member(models.Model):
         SUPERIOR_INCOMPLETO = 'SUPERIOR_INCOMPLETO', 'Ensino Superior Incompleto'
         SUPERIOR = 'SUPERIOR', 'Ensino Superior'
         POS_GRADUACAO = 'POS_GRADUACAO', 'Pós-graduação'
+
+    class Gender(models.TextChoices):
+        MASCULINO = 'M', 'Masculino'
+        FEMININO = 'F', 'Feminino'
+
+    class MinisterialRole(models.TextChoices):
+        MEMBRO = 'MEMBRO', 'Membro'
+        AUXILIAR = 'AUXILIAR', 'Auxiliar'
+        DIACONO = 'DIACONO', 'Diácono'
+        DIACONISA = 'DIACONISA', 'Diaconisa'
+        MISSIONARIO = 'MISSIONARIO', 'Missionário(a)'
+        EVANGELISTA = 'EVANGELISTA', 'Evangelista'
+        PASTOR = 'PASTOR', 'Pastor'
+        PASTORA = 'PASTORA', 'Pastora'
+        BISPO = 'BISPO', 'Bispo'
+
+    class AdministrativeRole(models.TextChoices):
+        PRESIDENTE = 'PRESIDENTE', 'Presidente'
+        VICE_PRESIDENTE = 'VICE_PRESIDENTE', 'Vice Presidente'
+        SECRETARIO = 'SECRETARIO', 'Secretário(a)'
+        TESOUREIRO = 'TESOUREIRO', 'Tesoureiro(a)'
+        CONSELHO_FISCAL = 'CONSELHO_FISCAL', 'Conselho Fiscal'
+        CONSELHO_GERAL = 'CONSELHO_GERAL', 'Conselho Geral'
+        SUPERINTENDENTE_NACIONAL = 'SUPERINTENDENTE_NACIONAL', 'Superintendente Nacional'
+        SUPERVISOR_REGIONAL = 'SUPERVISOR_REGIONAL', 'Supervisor Regional'
+        DIRETOR = 'DIRETOR', 'Diretor(a)'
+        COORDENADOR = 'COORDENADOR', 'Coordenador(a)'
 
     class GeocodeStatus(models.TextChoices):
         PENDING = 'PENDING', 'Pendente'
@@ -466,6 +505,37 @@ class Member(models.Model):
     )
     profession = models.CharField(
         'Profissão / Ocupação', max_length=100, blank=True,
+    )
+    gender = models.CharField(
+        'Gênero',
+        max_length=1,
+        choices=Gender.choices,
+        blank=True,
+    )
+    ministerial_role = models.CharField(
+        'Cargo Ministerial',
+        max_length=20,
+        choices=MinisterialRole.choices,
+        default=MinisterialRole.MEMBRO,
+        blank=True,
+    )
+    administrative_role = models.CharField(
+        'Cargo Administrativo',
+        max_length=30,
+        choices=AdministrativeRole.choices,
+        blank=True,
+    )
+    is_leader = models.BooleanField('Líder de área/departamento', default=False)
+    leader_area = models.ForeignKey(
+        MinistryArea,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='leaders',
+        verbose_name='Área de liderança',
+    )
+    leader_area_other = models.CharField(
+        'Área de liderança (outra)', max_length=100, blank=True,
     )
     education_level = models.CharField(
         'Escolaridade',
@@ -3192,3 +3262,23 @@ class AuditEvent(models.Model):
 
     def delete(self, *args, **kwargs):
         raise TypeError('AuditEvent é append-only: não pode ser excluído.')
+
+
+class ConsultationLink(models.Model):
+    """Portal de consulta configurável por igreja."""
+
+    church = models.ForeignKey(
+        Church, on_delete=models.CASCADE, related_name='consultation_links',
+    )
+    category = models.CharField(
+        max_length=14,
+        choices=[('CPF', 'CPF'), ('ANTECEDENTES', 'Antecedentes'), ('OUTRO', 'Outro')],
+        default='OUTRO',
+    )
+    title = models.CharField(max_length=120)
+    description = models.CharField(max_length=200, blank=True)
+    url = models.URLField(max_length=500)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['category', 'id']

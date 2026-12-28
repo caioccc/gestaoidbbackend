@@ -18,16 +18,19 @@ from django.db.models import (
     DateField,
     DateTimeField,
     Exists,
+    ExpressionWrapper,
     F,
+    FloatField,
     IntegerField,
     Max,
     OuterRef,
     Prefetch,
     Q,
+    Subquery,
     Value,
     When,
 )
-from django.db.models.functions import Replace
+from django.db.models.functions import Coalesce, Replace
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -133,7 +136,6 @@ from .serializers import (
     PendingChurchSerializer,
     PendingCongregationSerializer,
     PublicChurchLinksSerializer,
-    PublicMemberFormPrefillSerializer,
     PublicMemberFormSerializer,
     PublicQrValidationSerializer,
     PublicSubmissionSerializer,
@@ -990,6 +992,7 @@ class ChurchUserDetailView(APIView):
                 AuditEvent.Action.USER_MANAGEMENT_DENIED,
                 AuditEvent.Result.DENIED,
                 membership=membership,
+                requested_role=role,
                 status_code=status.HTTP_403_FORBIDDEN,
                 metadata={'reason_code': 'protected_role'},
             )
@@ -1191,6 +1194,24 @@ def apply_member_filters(qs, params, request=None):
     church_entry = params.get('church_entry')
     if church_entry in Member.ChurchEntry.values:
         qs = qs.filter(church_entry=church_entry)
+
+    gender = params.get('gender')
+    if gender in Member.Gender.values:
+        qs = qs.filter(gender=gender)
+
+    ministerial_role = params.get('ministerial_role')
+    if ministerial_role in Member.MinisterialRole.values:
+        qs = qs.filter(ministerial_role=ministerial_role)
+
+    administrative_role = params.get('administrative_role')
+    if administrative_role in Member.AdministrativeRole.values:
+        qs = qs.filter(administrative_role=administrative_role)
+
+    is_leader = params.get('is_leader')
+    if is_leader in ('true', '1', 'True'):
+        qs = qs.filter(is_leader=True)
+    elif is_leader in ('false', '0', 'False'):
+        qs = qs.filter(is_leader=False)
 
     photo = params.get('photo')
     if photo == 'with':
@@ -3860,22 +3881,26 @@ class PublicMemberFormView(APIView):
                 'city': church.city,
                 'state': church.state,
             },
+            'leader_area_options': [
+                {'id': area.id, 'name': area.name}
+                for area in MinistryArea.objects.filter(church=church).order_by('name')
+            ],
         }
         if resolved['member'] is not None:
             meta['member_name'] = resolved['member'].name
             meta['card_number'] = resolved['member'].card_number or ''
             meta['qr_hash'] = resolved['member'].qr_hash or None
             if resolved['mode'] == 'completion':
-                meta['prefill'] = PublicMemberFormPrefillSerializer(
-                    resolved['member'],
-                ).data
+                meta['prefill'] = resolved['member']
         return Response(PublicMemberFormSerializer(meta).data)
 
     def post(self, request, hash):
         resolved = self._resolve(hash)
         if resolved is None:
             raise NotFound('Formulário não encontrado.')
-        serializer = PublicSubmissionSerializer(data=request.data)
+        serializer = PublicSubmissionSerializer(
+            data=request.data, context={'church': resolved['church']},
+        )
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data['data']
         if resolved['mode'] == 'completion':
@@ -4116,6 +4141,19 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
         ctx['church'] = self.request.user.church
         return ctx
 
+    @staticmethod
+    def _reminder_url(group, month, year):
+        """Link wa.me para cobrar o check-in; `None` sem telefone válido."""
+        leader = group.leader
+        if leader is None or not services.normalize_whatsapp_phone(leader.phone):
+            return None
+        first_name = (leader.name.split() or [''])[0]
+        return services.build_whatsapp_url(
+            leader.phone,
+            f'Olá, {first_name}! Ainda não recebemos o check-in do '
+            f'{group.name} de {month:02d}/{year}. Pode registrar?',
+        )
+
     @action(detail=False, methods=['get'])
     def summary(self, request):
         church = request.user.church
@@ -4138,6 +4176,11 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 return Response({'month': f'{y:04d}-{m:02d}', 'results': []})
             groups = groups.filter(leader=own)
             reports = reports.filter(group__leader=own)
+        # O link com o telefone do líder só é gerado para quem acompanha todos os GCs
+        can_remind = is_admin(request.user) or role in (
+            'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC',
+        )
+        groups = groups.select_related('leader')
         by_group = {}
         for r in reports:
             by_group.setdefault(r.group_id, []).append(r)
@@ -4173,6 +4216,9 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 'visitor_average': round(realized_visitors_total / realized_count, 1) if realized_count else 0,
                 'last_report_date': last_date,
                 'sent': len(gr) > 0,
+                'reminder_whatsapp_url': (
+                    self._reminder_url(g, m, y) if can_remind and not gr else None
+                ),
             })
         return Response({'month': f'{y:04d}-{m:02d}', 'results': results})
 
@@ -4378,12 +4424,16 @@ class MemberSubmissionReviewView(APIView):
             return
         member_kwargs = {k: v for k, v in data.items() if k in (
             'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-            'born_in_city', 'born_in_state', 'profession',
+            'born_in_city', 'born_in_state', 'profession', 'gender',
+            'ministerial_role', 'administrative_role',
+            'is_leader', 'leader_area_other',
             'education_level', 'marital_status', 'marriage_date',
             'father_name', 'mother_name', 'church_entry',
             'church_entry_other', 'street', 'number', 'complement',
             'neighborhood', 'city', 'state', 'cep', 'notes',
         )}
+        if 'leader_area' in data:
+            member_kwargs['leader_area_id'] = data['leader_area']
         if photo_file is not None:
             member_kwargs['photo'] = photo_file
         submission.member = Member.objects.create(
@@ -4422,6 +4472,50 @@ class MemberSubmissionReviewView(APIView):
                     # FILHO sem escolha explícita: mantém o vínculo para foto,
                     # mas não cria a relação recíproca ambígua.
                     pass
+
+
+class MemberSubmissionUpdateView(APIView):
+    """Edita os dados de uma submissão pendente sem concluir a revisão."""
+
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+
+    def _update(self, request, pk):
+        submission = MemberSubmission.objects.filter(
+            pk=pk, church=request.user.church
+        ).first()
+        if submission is None:
+            raise NotFound('Submissão não encontrada.')
+        if submission.status != MemberSubmission.Status.PENDING:
+            return Response(
+                {'detail': ['Somente submissões pendentes podem ser editadas.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        payload = request.data
+        if not isinstance(payload, dict):
+            return Response(
+                {'data': ['Dados inválidos.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        inner = payload.get('data', payload)
+        serializer = PublicSubmissionSerializer(
+            data={'data': inner},
+            context={'church': request.user.church},
+        )
+        serializer.is_valid(raise_exception=True)
+        submission.data = serializer.validated_data['data']
+        submission.save(update_fields=['data', 'updated_at'])
+        context = {
+            'member_analysis_index': services.build_member_analysis_index(
+                Member.objects.filter(church=request.user.church).exclude(is_sentinel=True)
+            )
+        }
+        return Response(MemberSubmissionSerializer(submission, context=context).data)
+
+    def patch(self, request, pk):
+        return self._update(request, pk)
+
+    def put(self, request, pk):
+        return self._update(request, pk)
 
 
 class BirthdayMembersView(APIView):
@@ -5436,14 +5530,95 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
         church = self.request.user.church
         if church is None:
             return SundaySchoolClass.objects.none()
+        today = timezone.localdate()
+        try:
+            year = int(self.request.query_params.get('year') or today.year)
+            month = int(self.request.query_params.get('month') or today.month)
+        except (TypeError, ValueError):
+            year, month = today.year, today.month
+        month_sessions = SundaySchoolSession.objects.filter(
+            sunday_school_class=OuterRef('pk'),
+            date__year=year,
+            date__month=month,
+        )
+        month_att = SundaySchoolAttendance.objects.filter(
+            session__sunday_school_class=OuterRef('pk'),
+            session__date__year=year,
+            session__date__month=month,
+        )
         return SundaySchoolClass.objects.filter(church=church).annotate(
             enrollment_count=Count(
-                'enrollments', filter=Q(enrollments__is_active=True),
+                'enrollments', filter=Q(enrollments__is_active=True), distinct=True,
+            ),
+            month_sessions_count=Coalesce(
+                Subquery(
+                    month_sessions.values('sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+            month_present_count=Coalesce(
+                Subquery(
+                    month_att.filter(is_present=True)
+                    .values('session__sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+            month_total_count=Coalesce(
+                Subquery(
+                    month_att.values('session__sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+        ).annotate(
+            month_presence_percent=Case(
+                When(
+                    month_total_count__gt=0,
+                    then=ExpressionWrapper(
+                        100.0 * F('month_present_count') / F('month_total_count'),
+                        output_field=FloatField(),
+                    ),
+                ),
+                default=0.0,
+                output_field=FloatField(),
             ),
         ).order_by('name')
 
     def perform_create(self, serializer):
         serializer.save(church=self.request.user.church)
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        church = request.user.church
+        if church is None:
+            return Response({'active_classes': 0, 'enrolled_total': 0, 'present_today': 0})
+        today = timezone.localdate()
+        try:
+            year = int(request.query_params.get('year') or today.year)
+            month = int(request.query_params.get('month') or today.month)
+        except (TypeError, ValueError):
+            year, month = today.year, today.month
+        classes_qs = SundaySchoolClass.objects.filter(church=church)
+        active_classes = classes_qs.filter(is_active=True).count()
+        enrolled_total = SundaySchoolEnrollment.objects.filter(
+            sunday_school_class__church=church, is_active=True,
+        ).count()
+        present_today = SundaySchoolAttendance.objects.filter(
+            session__sunday_school_class__church=church,
+            session__date__year=year,
+            session__date__month=month,
+            is_present=True,
+        ).count()
+        return Response({
+            'active_classes': active_classes,
+            'enrolled_total': enrolled_total,
+            'present_today': present_today,
+        })
 
     @action(detail=True, methods=['get', 'post', 'patch', 'delete'], url_path='students')
     def students(self, request, pk=None):
@@ -5457,7 +5632,16 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
         """
         sunday_class = self.get_object()
         if request.method == 'GET':
-            qs = sunday_class.enrollments.select_related('member', 'sunday_school_class')
+            qs = sunday_class.enrollments.select_related('member', 'sunday_school_class').annotate(
+                total_sessions=Count('attendances', distinct=True),
+                present_count=Count(
+                    'attendances', filter=Q(attendances__is_present=True), distinct=True,
+                ),
+                last_presence_date=Max(
+                    'attendances__session__date',
+                    filter=Q(attendances__is_present=True),
+                ),
+            )
             search = (request.query_params.get('q') or '').strip()
             if search:
                 qs = qs.filter(
@@ -5573,6 +5757,13 @@ class SundaySchoolSessionViewSet(viewsets.ModelViewSet):
         class_id = self.request.query_params.get('class_id')
         if class_id:
             qs = qs.filter(sunday_school_class_id=class_id)
+        year = self.request.query_params.get('year')
+        month = self.request.query_params.get('month')
+        if year and month:
+            try:
+                qs = qs.filter(date__year=int(year), date__month=int(month))
+            except (TypeError, ValueError):
+                pass
         return qs
 
     def list(self, request, *args, **kwargs):
