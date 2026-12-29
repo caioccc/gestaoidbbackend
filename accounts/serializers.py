@@ -13,6 +13,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from . import services
+from .validators import is_valid_cpf
 from .models import (
     AccountingCategory,
     CertificateTemplate,
@@ -457,6 +458,10 @@ class UserSerializer(serializers.ModelSerializer):
     can_manage_church_users = serializers.SerializerMethodField()
     assignable_roles = serializers.SerializerMethodField()
     can_access_sede_congregations = serializers.BooleanField(read_only=True)
+    cfo_roles = serializers.SerializerMethodField()
+    cfo_role_displays = serializers.SerializerMethodField()
+    cfo_capabilities = serializers.SerializerMethodField()
+    effective_permissions = serializers.SerializerMethodField()
     member_id = serializers.SerializerMethodField()
     member_photo = serializers.SerializerMethodField()
     member_photo_position_x = serializers.SerializerMethodField()
@@ -468,6 +473,8 @@ class UserSerializer(serializers.ModelSerializer):
             'id', 'email', 'name', 'is_staff', 'is_active', 'church', 'role',
             'role_display', 'can_manage_churches', 'can_approve_congregations',
             'can_manage_church_users', 'assignable_roles',
+            'can_access_sede_congregations', 'cfo_roles', 'cfo_role_displays',
+            'cfo_capabilities', 'effective_permissions',
             'can_access_sede_congregations',
             'member_id', 'member_photo', 'member_photo_position_x', 'member_photo_position_y',
         ]
@@ -485,6 +492,51 @@ class UserSerializer(serializers.ModelSerializer):
     def get_assignable_roles(self, instance):
         return services.assignable_roles(instance, instance.church)
 
+    def _cfo_module(self):
+        from cfo import permissions as cfo_permissions  # noqa: PLC0415
+        from cfo.models import CFOMembership  # noqa: PLC0415
+
+        return cfo_permissions, CFOMembership
+
+    def get_cfo_roles(self, instance):
+        if not instance.is_active:
+            return []
+        try:
+            cfo_permissions, _ = self._cfo_module()
+            return sorted(cfo_permissions.get_cfo_roles(instance, instance.church))
+        except Exception:  # pragma: no cover - módulo opcional
+            return []
+
+    def get_cfo_role_displays(self, instance):
+        roles = self.get_cfo_roles(instance)
+        try:
+            _, membership = self._cfo_module()
+            labels = dict(membership.Role.choices)
+            return {role: labels.get(role, role) for role in roles}
+        except Exception:  # pragma: no cover
+            return {}
+
+    def get_cfo_capabilities(self, instance):
+        if not instance.is_active:
+            return {}
+        try:
+            cfo_permissions, _ = self._cfo_module()
+            church = instance.church
+            return {
+                'access': cfo_permissions.has_cfo_access(instance, church),
+                'staff': cfo_permissions.is_cfo_staff(instance, church),
+                'manage': cfo_permissions.can_manage_cfo(instance, church),
+                'student': cfo_permissions.is_cfo_student(instance, church),
+            }
+        except Exception:  # pragma: no cover
+            return {}
+
+    def get_effective_permissions(self, instance):
+        try:
+            from .services import effective_permissions_map
+            return effective_permissions_map(instance, instance.church)
+        except Exception:
+            return {}
     def _member_profile(self, instance):
         try:
             return instance.member_profile
@@ -562,6 +614,8 @@ class ChurchMembershipSerializer(serializers.ModelSerializer):
     user_name = serializers.CharField(source='user.name', read_only=True)
     user_is_active = serializers.BooleanField(source='user.is_active', read_only=True)
     role_display = serializers.CharField(source='get_role_display', read_only=True)
+    member_id = serializers.SerializerMethodField()
+    member_name = serializers.SerializerMethodField()
     can_change_role = serializers.SerializerMethodField()
     can_remove = serializers.SerializerMethodField()
 
@@ -569,10 +623,24 @@ class ChurchMembershipSerializer(serializers.ModelSerializer):
         model = ChurchMembership
         fields = [
             'id', 'user_id', 'user_email', 'user_name', 'user_is_active',
-            'role', 'role_display', 'created_at',
+            'role', 'role_display', 'member_id', 'member_name', 'created_at',
             'can_change_role', 'can_remove',
         ]
         read_only_fields = ['id', 'created_at']
+
+    def _member(self, instance):
+        member = getattr(instance.user, 'member_profile', None)
+        if member is not None and member.church_id == instance.church_id:
+            return member
+        return None
+
+    def get_member_id(self, instance):
+        member = self._member(instance)
+        return member.id if member else None
+
+    def get_member_name(self, instance):
+        member = self._member(instance)
+        return member.name if member else ''
 
     def _actor(self):
         request = self.context.get('request')
@@ -603,8 +671,25 @@ class AddChurchUserSerializer(serializers.Serializer):
     email = serializers.EmailField()
     name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     role = serializers.ChoiceField(choices=ChurchMembership.Role.choices)
+    member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(),
+        required=False,
+        allow_null=True,
+    )
     password = serializers.CharField(write_only=True)
     password2 = serializers.CharField(write_only=True)
+
+    def validate_member(self, value):
+        church = self.context.get('church')
+        if value is not None and (
+            church is None
+            or value.church_id != church.id
+            or value.is_sentinel
+        ):
+            raise serializers.ValidationError(
+                'Selecione um membro cadastrado nesta igreja.',
+            )
+        return value
 
     def validate_password(self, value):
         if not is_strong_password(value):
@@ -619,6 +704,83 @@ class AddChurchUserSerializer(serializers.Serializer):
             raise serializers.ValidationError({
                 'password2': ['As senhas não coincidem.'],
             })
+        return attrs
+
+
+
+class MembershipPermissionItemSerializer(serializers.Serializer):
+    code = serializers.CharField()
+    module = serializers.CharField()
+    module_label = serializers.CharField()
+    action_label = serializers.CharField()
+    default_allowed = serializers.BooleanField()
+    override = serializers.BooleanField(allow_null=True)
+    effective = serializers.BooleanField()
+
+
+class MembershipPermissionsUpdateSerializer(serializers.Serializer):
+    overrides = serializers.ListField(child=serializers.DictField(), allow_empty=True)
+
+    def validate_overrides(self, value):
+        from .permission_catalog import ALL_CODES
+        valid = set(ALL_CODES)
+        cleaned = []
+        for item in value:
+            code = item.get('code')
+            if code not in valid:
+                raise serializers.ValidationError(f'Código de permissão inválido: {code}')
+            if 'allowed' not in item:
+                raise serializers.ValidationError(f'Campo allowed obrigatório para {code}.')
+            cleaned.append({'code': code, 'allowed': bool(item.get('allowed'))})
+        return cleaned
+
+class UpdateChurchUserSerializer(serializers.Serializer):
+    """Atualiza o papel e/ou o membro associado à conta."""
+    role = serializers.ChoiceField(
+        choices=ChurchMembership.Role.choices,
+        required=False,
+    )
+    member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(),
+        required=False,
+        allow_null=True,
+    )
+
+    def validate_member(self, value):
+        church = self.context.get('church')
+        if value is not None and (
+            church is None
+            or value.church_id != church.id
+            or value.is_sentinel
+        ):
+            raise serializers.ValidationError(
+                'Selecione um membro cadastrado nesta igreja.',
+            )
+        return value
+
+    def validate(self, attrs):
+        membership = self.context['membership']
+        role = attrs.get('role', membership.role)
+        if 'member' in attrs:
+            member = attrs['member']
+        else:
+            member = getattr(membership.user, 'member_profile', None)
+        roles_requiring_member = {
+            ChurchMembership.Role.PROFESSOR_EBD,
+        }
+        if role in roles_requiring_member and member is None:
+            labels = {
+                ChurchMembership.Role.PROFESSOR_EBD: 'Professor(a) de EBD',
+            }
+            raise serializers.ValidationError({
+                'member': [
+                    f'Associe um membro para atribuir o papel {labels.get(role, role)}.',
+                ],
+            })
+        if not attrs:
+            raise serializers.ValidationError(
+                'Informe um papel ou membro para atualizar.',
+            )
         return attrs
 
 
@@ -2371,18 +2533,8 @@ PUBLIC_SUBMISSION_FIELDS = services.PUBLIC_MEMBER_EDIT_FIELDS
 
 
 def _valid_cpf(value: str) -> bool:
-    """Valida CPF (11 dígitos + dígitos verificadores)."""
-    digits = [int(c) for c in value if c.isdigit()]
-    if len(digits) != 11 or len(set(digits)) == 1:
-        return False
-    for length in (9, 10):
-        total = sum(d * (length + 1 - i) for i, d in enumerate(digits[:length]))
-        check = (total * 10) % 11
-        if check == 10:
-            check = 0
-        if check != digits[length]:
-            return False
-    return True
+    """Valida CPF (11 d��gitos + d��gitos verificadores)."""
+    return is_valid_cpf(value)
 
 
 class PublicSubmissionSerializer(serializers.Serializer):

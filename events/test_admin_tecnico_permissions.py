@@ -25,9 +25,25 @@ class AdminTecnicoCheckinParityTests(TestCase):
     def test_checkin_roles_include_admin_tecnico(self):
         self.assertIn('ADMIN_TECNICO', CHECKIN_ROLES)
 
+    def test_checkin_roles_include_lider(self):
+        self.assertIn('LIDER', CHECKIN_ROLES)
+
     def test_admin_tecnico_passes_checkin_permission(self):
         request = self.factory.get('/api/events/events/')
         request.user = self.tecnico
+
+        permission = IsChurchRole(*CHECKIN_ROLES)()
+
+        self.assertTrue(permission.has_permission(request, None))
+
+    def test_lider_passes_checkin_permission(self):
+        lider = make_user_with_membership(
+            'lider@exemplo.invalid',
+            self.congregation,
+            ChurchMembership.Role.LIDER,
+        )
+        request = self.factory.get('/api/events/events/')
+        request.user = lider
 
         permission = IsChurchRole(*CHECKIN_ROLES)()
 

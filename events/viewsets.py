@@ -43,7 +43,7 @@ from .serializers import (
 )
 from .services import CheckinServiceError
 
-CHECKIN_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO')
+CHECKIN_ROLES = ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'TESOUREIRO', 'LIDER')
 IsCheckinManager = IsChurchRole(*CHECKIN_ROLES)
 
 

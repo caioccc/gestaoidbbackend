@@ -64,8 +64,10 @@ INSTALLED_APPS = [
     # Apps locais
     'accounts',
     'boletim',
+    'cfo',
     'events',
     'finance',
+    'library',
     'music',
     'media_library',
 ]
@@ -247,6 +249,9 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'public_invite': '10/min',
         'public_invite_form': '60/min',
+        'cfo_set_password': '10/min',
+        'public_cfo_enrollment': '10/min',
+        'public_cfo_enrollment_form': '60/min',
         'growth_group_join': '30/min',
         'public_visitor': '10/min',
         'public_event_checkin': '30/min',

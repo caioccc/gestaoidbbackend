@@ -39,7 +39,7 @@ class MediaAssetViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = MediaAssetUploadSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     http_method_names = ['get', 'post', 'delete', 'head', 'options']
 
     def get_queryset(self):

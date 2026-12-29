@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    @page { size: A4 portrait; margin: 1.4cm; }
+    body { font-family: Helvetica, Arial, sans-serif; color: #1f2933; font-size: 9pt; }
+    h1 { font-size: 16pt; margin: 0 0 2px; }
+    h2 { font-size: 11pt; margin: 16px 0 6px; color: #0f766e; }
+    .church { font-weight: bold; font-size: 11pt; }
+    .subtitle { color: #52606d; font-size: 9pt; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 6px; }
+    th { background: #0f766e; color: #fff; padding: 5px 6px; text-align: left; font-size: 8.5pt; }
+    td { padding: 5px 6px; border-bottom: 1px solid #d9e2ec; font-size: 8.5pt; vertical-align: top; }
+    .label { color: #52606d; font-size: 8pt; text-transform: uppercase; }
+    .value { font-weight: bold; }
+    .summary td { border: 1px solid #d9e2ec; text-align: center; }
+    .summary .value { font-size: 14pt; color: #0f766e; }
+    .alert { margin-top: 8px; padding: 6px 8px; border: 1px solid #f0b429; background: #fffbeb; color: #7c5e10; }
+    .muted { color: #7b8794; }
+    .footer { margin-top: 16px; font-size: 8pt; color: #7b8794; }
+  </style>
+</head>
+<body>
+  <div class="church">{{ church.name }}</div>
+  <h1>Relatório individual do aluno</h1>
+  <div class="subtitle">Curso de Formação de Obreiros · Gerado em {{ generated_date }}</div>
+
+  <h2>Dados do aluno</h2>
+  <table>
+    <tr>
+      <td><span class="label">Nome</span><br /><span class="value">{{ enrollment.full_name }}</span></td>
+      <td><span class="label">Status</span><br /><span class="value">{{ enrollment.get_status_display }}</span></td>
+      <td><span class="label">Matriculado em</span><br /><span class="value">{{ enrollment.enrolled_at|date:"d/m/Y" }}</span></td>
+    </tr>
+    <tr>
+      <td><span class="label">Turma</span><br />{{ enrollment.turma.name }}</td>
+      <td><span class="label">Curso</span><br />{{ enrollment.turma.curso.name }}</td>
+      <td><span class="label">Polo</span><br />{{ enrollment.turma.polo.name }}</td>
+    </tr>
+    <tr>
+      <td><span class="label">Telefone</span><br />{{ enrollment.phone|default:"—" }}</td>
+      <td><span class="label">E-mail</span><br />{{ enrollment.email|default:"—" }}</td>
+      <td><span class="label">CPF</span><br />{{ enrollment.cpf|default:"—" }}</td>
+    </tr>
+  </table>
+
+  <h2>Resumo de frequência</h2>
+  <table class="summary">
+    <tr>
+      <td><div class="label">Aulas</div><div class="value">{{ summary.total_lessons }}</div></td>
+      <td><div class="label">Presenças</div><div class="value">{{ summary.presence_count }}</div></td>
+      <td><div class="label">Faltas</div><div class="value">{{ summary.absence_count }}</div></td>
+      <td><div class="label">Frequência</div><div class="value">{{ summary.attendance_percent }}%</div></td>
+    </tr>
+    <tr>
+      <td><div class="label">Atrasos</div><div class="value">{{ summary.late_count }}</div></td>
+      <td><div class="label">Justificadas</div><div class="value">{{ summary.justified_count }}</div></td>
+      <td><div class="label">Sem registro</div><div class="value">{{ summary.unrecorded_count }}</div></td>
+      <td><div class="label">Mínimo</div><div class="value">{{ summary.min_attendance_percent }}%</div></td>
+    </tr>
+  </table>
+  {% if summary.is_below_minimum %}
+  <div class="alert">Frequência abaixo do mínimo exigido pela turma.</div>
+  {% endif %}
+  {% if summary.consecutive_absences >= 2 %}
+  <div class="alert">{{ summary.consecutive_absences }} faltas consecutivas nas últimas aulas.</div>
+  {% endif %}
+
+  <h2>Histórico de aulas</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Data</th>
+        <th>Aula</th>
+        <th>Status</th>
+        <th>Justificativa</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for lesson in lessons %}
+      <tr>
+        <td>{{ lesson.date|date:"d/m/Y" }}</td>
+        <td>{{ lesson.title }}{% if lesson.topic %}<br /><span class="muted">{{ lesson.topic }}</span>{% endif %}</td>
+        <td>{% if lesson.status_display %}{{ lesson.status_display }}{% else %}Sem registro{% endif %}</td>
+        <td>{{ lesson.justification|default:"—" }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="4">Nenhuma aula registrada.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Certificados</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Curso</th>
+        <th>Conclusão</th>
+        <th>Status</th>
+        <th>Código de validação</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for certificate in certificates %}
+      <tr>
+        <td>{{ certificate.course_name }}</td>
+        <td>{{ certificate.completion_date|date:"d/m/Y" }}</td>
+        <td>{{ certificate.get_status_display }}</td>
+        <td>{{ certificate.validation_code }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="4">Nenhum certificado emitido.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="footer">Documento gerado automaticamente pelo sistema Gestão IDB.</div>
+</body>
+</html>

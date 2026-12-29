@@ -9,6 +9,7 @@ MEMBER_OPS_ROLES = (
     ChurchMembership.Role.SECRETARIA,
     ChurchMembership.Role.TESOUREIRO,
     ChurchMembership.Role.INTERCESSAO,
+    ChurchMembership.Role.LIDER,
 )
 
 

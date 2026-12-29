@@ -40,6 +40,7 @@ class AuditAndRoleMigrationTests(TestCase):
             'MEMBRO', 'PASTOR', 'SECRETARIA', 'TESOUREIRO',
             'INTERCESSAO', 'LOUVOR', 'MUSICO', 'PROFESSOR_EBD',
             'ADMIN_TECNICO', 'LIDER_GERAL_GC', 'LIDER_GC',
+            'PROFESSOR_CFO', 'LIDER_CFO', 'LIDER',
         }
 
         self.assertEqual(set(ChurchMembership.Role.values), expected)
