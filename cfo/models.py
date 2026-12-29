@@ -97,12 +97,22 @@ class CFOMembership(models.Model):
                 raise ValidationError('O membro precisa pertencer à mesma igreja.')
         if self.user_id and self.member_id is None:
             profile = getattr(self.user, 'member_profile', None)
-            if profile is not None:
+            if (
+                profile is not None
+                and profile.church_id == self.church_id
+                and not profile.is_sentinel
+            ):
                 self.member = profile
 
     def save(self, *args, **kwargs):
         if self.member_id is None and self.user_id is not None:
-            self.member = getattr(self.user, 'member_profile', None)
+            profile = getattr(self.user, 'member_profile', None)
+            if (
+                profile is not None
+                and profile.church_id == self.church_id
+                and not profile.is_sentinel
+            ):
+                self.member = profile
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -322,6 +332,13 @@ class CFOEnrollment(models.Model):
         CONCLUIDO = 'CONCLUIDO', 'Concluído'
         CANCELADO = 'CANCELADO', 'Cancelado'
 
+    class StudentChurch(models.TextChoices):
+        MALVINAS = 'MALVINAS', 'IDB Malvinas'
+        ALUIZIO_CAMPOS = 'ALUIZIO_CAMPOS', 'IDB Aluizio Campos'
+        BODOCONGO_3 = 'BODOCONGO_3', 'IDB Bodocongó 3'
+        QUEIMADAS = 'QUEIMADAS', 'IDB Queimadas'
+        MULUNGU = 'MULUNGU', 'IDB Mulungu'
+
     church = models.ForeignKey(
         Church,
         on_delete=models.CASCADE,
@@ -346,14 +363,29 @@ class CFOEnrollment(models.Model):
         'Status', max_length=20, choices=Status.choices, default=Status.PENDENTE
     )
     full_name = models.CharField('Nome completo', max_length=200)
-    cpf = models.CharField('CPF', max_length=14, blank=True, default='')
+    photo = models.FileField(
+        'Foto do aluno',
+        upload_to=church_upload_to('cfo/enrollment_photos'),
+        storage=media_storage,
+        max_length=255,
+        null=True,
+        blank=True,
+    )
+    cpf = models.CharField('CPF', max_length=14, blank=False, default='')
     rg = models.CharField('RG', max_length=20, blank=True, default='')
     birth_date = models.DateField('Data de nascimento', null=True, blank=True)
     marital_status = models.CharField('Estado civil', max_length=20, blank=True, default='')
     education_level = models.CharField('Escolaridade', max_length=30, blank=True, default='')
     profession = models.CharField('Profissão', max_length=120, blank=True, default='')
     phone = models.CharField('Telefone / WhatsApp', max_length=25, blank=True, default='')
-    email = models.EmailField('E-mail', blank=True, default='')
+    email = models.EmailField('E-mail', blank=False, default='')
+    student_church = models.CharField(
+        'Igreja do aluno',
+        max_length=20,
+        choices=StudentChurch.choices,
+        blank=False,
+        default='',
+    )
     father_name = models.CharField('Nome do pai', max_length=150, blank=True, default='')
     mother_name = models.CharField('Nome da mãe', max_length=150, blank=True, default='')
     born_in_city = models.CharField('Naturalidade (cidade)', max_length=100, blank=True, default='')

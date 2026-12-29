@@ -1,13 +1,22 @@
 """Testes de fumaça do módulo CFO."""
 
-from datetime import date, time
+import base64
+import warnings
+from datetime import date, time, timedelta
 from decimal import Decimal
-from io import StringIO
+from io import BytesIO, StringIO
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from PIL import Image
+
+from django.core.cache import cache
+from django.core.paginator import UnorderedObjectListWarning
 from django.core.management.base import CommandError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.factories import (
@@ -16,8 +25,9 @@ from accounts.factories import (
     make_member,
     make_user,
 )
-from accounts.models import ChurchMembership
+from accounts.models import ChurchMembership, Member
 
+from . import services
 from .models import (
     AvaliacaoCFO,
     CFOAttendance,
@@ -37,6 +47,15 @@ from .models import (
     TurmaCFO,
     TurmaDisciplinaCFO,
 )
+from .viewsets import CFOEnrollmentViewSet
+
+
+def tiny_photo_data_url(fmt='PNG'):
+    buffer = BytesIO()
+    Image.new('RGB', (2, 2), color=(180, 40, 40)).save(buffer, format=fmt)
+    b64 = base64.b64encode(buffer.getvalue()).decode('ascii')
+    mime = 'image/png' if fmt == 'PNG' else 'image/jpeg'
+    return f'data:{mime};base64,{b64}'
 
 
 class CFOTestCase(TestCase):
@@ -89,6 +108,18 @@ class CFOTestCase(TestCase):
         )
         return polo, curso, turma, enrollment
 
+    def enrollment_payload(self, turma, **overrides):
+        payload = {
+            'turma': turma.id if turma is not None else None,
+            'full_name': 'Aluno Matrícula',
+            'phone': '(11) 99999-0000',
+            'cpf': '529.982.247-25',
+            'email': 'aluno.matricula@example.invalid',
+            'student_church': 'MALVINAS',
+        }
+        payload.update(overrides)
+        return payload
+
 
 class CFOAccessTests(CFOTestCase):
     def test_secretaria_has_full_access(self):
@@ -125,83 +156,147 @@ class CFOAccessTests(CFOTestCase):
         self.assertEqual(response.data['results'][0]['id'], enrollment.id)
 
 
-class CFOEnrollmentDocumentUploadTests(CFOTestCase):
-    def test_create_enrollment_with_document_marks_checklist(self):
+class CFOEnrollmentPhotoTests(CFOTestCase):
+    def test_create_enrollment_requires_cpf_email_and_student_church(self):
         _, _, turma, _ = self.make_turma()
         self.auth(self.secretaria)
-        response = self.client.post(
-            '/api/cfo/matriculas/',
-            {
-                'turma': turma.id,
-                'full_name': 'Aluno com Anexo',
-                'phone': '(11) 99999-0000',
-                'documents': '{"rg": false}',
-                'document_rg': SimpleUploadedFile(
-                    'rg.pdf', b'%PDF-1.4 teste', content_type='application/pdf'
-                ),
-            },
-            format='multipart',
-        )
-        self.assertEqual(response.status_code, 201, response.data)
-        enrollment = CFOEnrollment.objects.get(pk=response.data['id'])
-        attachment = enrollment.attachments.get(
-            doc_type=CFOEnrollmentDocument.DocType.RG
-        )
-        self.assertEqual(attachment.original_name, 'rg.pdf')
-        self.assertTrue(enrollment.documents['rg'])
+        cases = [
+            ('missing-cpf', {'cpf': None}, 'cpf'),
+            ('blank-cpf', {'cpf': '   '}, 'cpf'),
+            ('missing-email', {'email': None}, 'email'),
+            ('blank-email', {'email': ''}, 'email'),
+            ('invalid-email', {'email': 'nao-e-email'}, 'email'),
+            ('missing-church', {'student_church': None}, 'student_church'),
+            ('blank-church', {'student_church': ''}, 'student_church'),
+            ('invalid-church', {'student_church': 'OUTRA'}, 'student_church'),
+        ]
+        for label, override, expected_key in cases:
+            with self.subTest(case=label, override=override):
+                payload = self.enrollment_payload(turma, **override)
+                if None in override.values():
+                    payload = {k: v for k, v in payload.items() if v is not None}
+                response = self.client.post(
+                    '/api/cfo/matriculas/', payload, format='json'
+                )
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(expected_key, response.data)
 
-    def test_update_enrollment_replaces_document(self):
-        _, _, turma, enrollment = self.make_turma()
-        CFOEnrollmentDocument.objects.create(
-            church=self.church,
-            enrollment=enrollment,
-            doc_type=CFOEnrollmentDocument.DocType.RG,
-            file=SimpleUploadedFile(
-                'antigo.pdf', b'%PDF-1.4 antigo', content_type='application/pdf'
-            ),
-            original_name='antigo.pdf',
-            mime_type='application/pdf',
-            size=14,
-        )
+    def test_partial_patch_keeps_existing_required_fields(self):
+        _, _, _, enrollment = self.make_turma()
+        enrollment.cpf = '529.982.247-25'
+        enrollment.email = 'existente@example.invalid'
+        enrollment.student_church = 'MULUNGU'
+        enrollment.save(update_fields=['cpf', 'email', 'student_church'])
         self.auth(self.secretaria)
         response = self.client.patch(
             f'/api/cfo/matriculas/{enrollment.id}/',
-            {
-                'document_rg': SimpleUploadedFile(
-                    'novo.pdf', b'%PDF-1.4 novo', content_type='application/pdf'
-                ),
-            },
-            format='multipart',
+            {'notes': 'Observação parcial'},
+            format='json',
         )
         self.assertEqual(response.status_code, 200, response.data)
-        attachment = enrollment.attachments.get(
-            doc_type=CFOEnrollmentDocument.DocType.RG
-        )
-        self.assertEqual(attachment.original_name, 'novo.pdf')
-        self.assertEqual(
-            enrollment.attachments.filter(
-                doc_type=CFOEnrollmentDocument.DocType.RG
-            ).count(),
-            1,
-        )
 
-    def test_create_enrollment_rejects_invalid_document(self):
+    def test_legacy_enrollment_patch_requires_filling_missing_fields(self):
+        _, _, _, enrollment = self.make_turma()
+        self.assertEqual(enrollment.cpf, '')
+        self.auth(self.secretaria)
+        response = self.client.patch(
+            f'/api/cfo/matriculas/{enrollment.id}/',
+            {'notes': 'Tentativa sem CPF'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('cpf', response.data)
+        response = self.client.patch(
+            f'/api/cfo/matriculas/{enrollment.id}/',
+            {
+                'cpf': '529.982.247-25',
+                'email': 'preenchido@example.invalid',
+                'student_church': 'ALUIZIO_CAMPOS',
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_create_enrollment_with_photo_and_church(self):
         _, _, turma, _ = self.make_turma()
         self.auth(self.secretaria)
         response = self.client.post(
             '/api/cfo/matriculas/',
-            {
-                'turma': turma.id,
-                'full_name': 'Arquivo Inválido',
-                'phone': '(11) 99999-0001',
-                'document_rg': SimpleUploadedFile(
-                    'rg.txt', b'conteudo', content_type='text/plain'
-                ),
-            },
-            format='multipart',
+            self.enrollment_payload(
+                turma,
+                full_name='Aluno com Foto',
+                student_church='BODOCONGO_3',
+                photo=tiny_photo_data_url(),
+            ),
+            format='json',
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('document_rg', response.data)
+        self.assertEqual(response.status_code, 201, response.data)
+        enrollment = CFOEnrollment.objects.get(pk=response.data['id'])
+        self.assertTrue(enrollment.photo)
+        self.assertTrue(enrollment.photo.name.endswith('.png'))
+        self.assertTrue(response.data['photo'])
+        self.assertEqual(enrollment.student_church, 'BODOCONGO_3')
+        self.assertEqual(response.data['student_church_display'], 'IDB Bodocongó 3')
+        self.assertFalse(enrollment.attachments.exists())
+
+    def test_update_photo_keeps_same_url_replaces_and_clears(self):
+        _, _, turma, _ = self.make_turma()
+        self.auth(self.secretaria)
+        created = self.client.post(
+            '/api/cfo/matriculas/',
+            self.enrollment_payload(turma, photo=tiny_photo_data_url()),
+            format='json',
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        url = f"/api/cfo/matriculas/{created.data['id']}/"
+
+        kept = self.client.patch(
+            url, {'notes': 'Sem trocar foto', 'photo': created.data['photo']}, format='json'
+        )
+        self.assertEqual(kept.status_code, 200, kept.data)
+        self.assertEqual(kept.data['photo'], created.data['photo'])
+        enrollment = CFOEnrollment.objects.get(pk=created.data['id'])
+        first_name = enrollment.photo.name
+
+        replaced = self.client.patch(
+            url, {'photo': tiny_photo_data_url('JPEG')}, format='json'
+        )
+        self.assertEqual(replaced.status_code, 200, replaced.data)
+        enrollment.refresh_from_db()
+        self.assertTrue(enrollment.photo.name.endswith('.jpg'))
+        self.assertNotEqual(enrollment.photo.name, first_name)
+
+        cleared = self.client.patch(url, {'photo': None}, format='json')
+        self.assertEqual(cleared.status_code, 200, cleared.data)
+        enrollment.refresh_from_db()
+        self.assertFalse(enrollment.photo)
+        self.assertIsNone(cleared.data['photo'])
+
+    def test_create_enrollment_rejects_invalid_photo(self):
+        _, _, turma, _ = self.make_turma()
+        self.auth(self.secretaria)
+        for bad_photo in ('https://example.com/foto.png', 'data:image/png;base64,aGVsbG8='):
+            with self.subTest(bad_photo=bad_photo):
+                response = self.client.post(
+                    '/api/cfo/matriculas/',
+                    self.enrollment_payload(turma, photo=bad_photo),
+                    format='json',
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('photo', response.data)
+
+    def test_document_upload_fields_no_longer_create_attachments(self):
+        _, _, turma, _ = self.make_turma()
+        self.auth(self.secretaria)
+        response = self.client.post(
+            '/api/cfo/matriculas/',
+            self.enrollment_payload(turma, document_rg='ignored'),
+            format='json',
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        enrollment = CFOEnrollment.objects.get(pk=response.data['id'])
+        self.assertEqual(enrollment.attachments.count(), 0)
+        self.assertEqual(enrollment.documents, {})
 
 
 class CFOFilterTests(CFOTestCase):
@@ -276,7 +371,9 @@ class CFOFilterTests(CFOTestCase):
         self.auth(self.secretaria)
         response = self.client.post(
             '/api/cfo/matriculas/',
-            {'turma': turma.id, 'full_name': 'CPF Inválido', 'cpf': '111.111.111-11'},
+            self.enrollment_payload(
+                turma, full_name='CPF Inválido', cpf='111.111.111-11'
+            ),
             format='json',
         )
         self.assertEqual(response.status_code, 400)
@@ -422,6 +519,150 @@ class CFOAssessmentTestCase(CFOTestCase):
             enrollment=enrollment,
             value=Decimal(value),
         )
+
+
+class CFOPaginatedOrderingTests(CFOAssessmentTestCase):
+    def setUp(self):
+        super().setUp()
+        self.polo_zulu = PoloCFO.objects.create(church=self.church, name='Polo Zulu')
+        self.polo_alpha = PoloCFO.objects.create(church=self.church, name='Polo Alpha')
+        self.curso_zulu = CursoCFO.objects.create(
+            church=self.church, name='Curso Zulu', workload_hours=60
+        )
+        self.curso_alpha = CursoCFO.objects.create(
+            church=self.church, name='Curso Alpha', workload_hours=60
+        )
+        self.turma_zulu = TurmaCFO.objects.create(
+            church=self.church, polo=self.polo_zulu, curso=self.curso_zulu,
+            name='Turma Zulu', start_date=date(2026, 2, 1), end_date=date(2026, 12, 1),
+        )
+        self.turma_alpha = TurmaCFO.objects.create(
+            church=self.church, polo=self.polo_alpha, curso=self.curso_alpha,
+            name='Turma Alfa', start_date=date(2026, 2, 1), end_date=date(2026, 12, 1),
+        )
+        TurmaCFO.objects.filter(pk=self.turma_zulu.pk).update(
+            created_at=timezone.now() - timedelta(days=30)
+        )
+        TurmaCFO.objects.filter(pk=self.turma_alpha.pk).update(
+            created_at=timezone.now() - timedelta(days=10)
+        )
+
+        self.disc_zulu_alfa = self.create_disciplina(self.curso_zulu, name='Alfa')
+        self.disc_alpha_zulu = self.create_disciplina(self.curso_alpha, name='Zulu')
+        self.disc_alpha_alfa = self.create_disciplina(self.curso_alpha, name='Alfa')
+
+        self.off_alfa_zulu = self.create_offering(self.turma_alpha, self.disc_alpha_zulu)
+        self.off_zulu_alfa = self.create_offering(self.turma_zulu, self.disc_zulu_alfa)
+        self.off_alfa_alfa = self.create_offering(self.turma_alpha, self.disc_alpha_alfa)
+
+        self.av_late = self.create_assessment(self.off_alfa_alfa, title='Prova Final')
+        AvaliacaoCFO.objects.filter(pk=self.av_late.pk).update(date=date(2026, 5, 20))
+        self.av_early = self.create_assessment(self.off_alfa_alfa, title='Prova 1')
+        AvaliacaoCFO.objects.filter(pk=self.av_early.pk).update(date=date(2026, 3, 10))
+
+        now = timezone.now()
+        self.notice_old = CFONotice.objects.create(
+            church=self.church, author=self.secretaria, title='Aviso Antigo',
+            body='Corpo', published_at=now - timedelta(days=4),
+        )
+        self.notice_new = CFONotice.objects.create(
+            church=self.church, author=self.secretaria, title='Aviso Novo',
+            body='Corpo', published_at=now - timedelta(days=1),
+        )
+        self.notice_pin_old = CFONotice.objects.create(
+            church=self.church, author=self.secretaria, title='Fixado Antigo',
+            body='Corpo', is_pinned=True, published_at=now - timedelta(days=4),
+        )
+        self.notice_pin_new = CFONotice.objects.create(
+            church=self.church, author=self.secretaria, title='Fixado Novo',
+            body='Corpo', is_pinned=True, published_at=now - timedelta(days=1),
+        )
+        self.auth(self.secretaria)
+
+    def test_paginated_endpoints_do_not_emit_unordered_warning(self):
+        endpoints = [
+            '/api/cfo/polos/',
+            '/api/cfo/cursos/',
+            '/api/cfo/turmas/',
+            '/api/cfo/disciplinas/',
+            '/api/cfo/ofertas/',
+            '/api/cfo/avaliacoes/',
+            '/api/cfo/equipe/',
+            '/api/cfo/matriculas/',
+            '/api/cfo/aulas/',
+            '/api/cfo/presencas/',
+            '/api/cfo/materiais/',
+            '/api/cfo/avisos/',
+            '/api/cfo/modelos-certificado/',
+            '/api/cfo/certificados/',
+        ]
+        for url in endpoints:
+            with self.subTest(url=url):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter('always', UnorderedObjectListWarning)
+                    response = self.client.get(url)
+                unordered = [
+                    item for item in caught
+                    if issubclass(item.category, UnorderedObjectListWarning)
+                ]
+                self.assertEqual(unordered, [])
+                self.assertEqual(response.status_code, 200)
+                self.assertIn('results', response.data)
+
+    def test_annotated_lists_keep_expected_order_across_pages(self):
+        base_time = timezone.now()
+        TurmaCFO.objects.filter(pk=self.turma_zulu.pk).update(created_at=base_time)
+        TurmaCFO.objects.filter(pk=self.turma_alpha.pk).update(created_at=base_time)
+
+        expectations = {
+            '/api/cfo/polos/': [self.polo_alpha.id, self.polo_zulu.id],
+            '/api/cfo/cursos/': [self.curso_alpha.id, self.curso_zulu.id],
+            '/api/cfo/turmas/': [self.turma_alpha.id, self.turma_zulu.id],
+            '/api/cfo/disciplinas/': [
+                self.disc_alpha_alfa.id,
+                self.disc_alpha_zulu.id,
+                self.disc_zulu_alfa.id,
+            ],
+            '/api/cfo/ofertas/': [
+                self.off_alfa_alfa.id,
+                self.off_alfa_zulu.id,
+                self.off_zulu_alfa.id,
+            ],
+            '/api/cfo/avaliacoes/': [self.av_early.id, self.av_late.id],
+            '/api/cfo/avisos/': [
+                self.notice_pin_new.id,
+                self.notice_pin_old.id,
+                self.notice_new.id,
+                self.notice_old.id,
+            ],
+        }
+        for url, expected_ids in expectations.items():
+            with self.subTest(url=url):
+                single = self.client.get(url)
+                self.assertEqual(single.status_code, 200)
+                self.assertEqual(
+                    [item['id'] for item in single.data['results']], expected_ids
+                )
+                paged_ids = []
+                for page in range(1, len(expected_ids) + 1):
+                    response = self.client.get(url, {'page_size': 1, 'page': page})
+                    self.assertEqual(response.status_code, 200)
+                    paged_ids.extend(item['id'] for item in response.data['results'])
+                self.assertEqual(paged_ids, expected_ids)
+
+        extra_checks = {
+            '/api/cfo/polos/': 'turma_count',
+            '/api/cfo/cursos/': 'turma_count',
+            '/api/cfo/turmas/': 'enrollment_count',
+            '/api/cfo/disciplinas/': 'offering_count',
+            '/api/cfo/ofertas/': 'assessment_count',
+            '/api/cfo/avaliacoes/': 'grade_count',
+            '/api/cfo/avisos/': 'reads_count',
+        }
+        for url, field in extra_checks.items():
+            with self.subTest(url=url, field=field):
+                response = self.client.get(url)
+                self.assertIn(field, response.data['results'][0])
 
 
 class CFOAssessmentSetupTests(CFOAssessmentTestCase):
@@ -948,6 +1189,365 @@ class CFOStudentReportTests(CFOTestCase):
         self.assertEqual(response['Content-Type'], 'application/pdf')
 
 
+class CFOBatchStudentReportTests(CFOAssessmentTestCase):
+    endpoint = '/api/cfo/matriculas/relatorio-lote-pdf/'
+
+    def make_enrollment(self, turma, name, cpf, status=CFOEnrollment.Status.DEFERIDO):
+        return CFOEnrollment.objects.create(
+            church=self.church,
+            turma=turma,
+            full_name=name,
+            cpf=cpf,
+            status=status,
+        )
+
+    def _capture_html_pdf(self):
+        captured = {}
+
+        def fake_create_pdf(html, dest=None, encoding=None):
+            captured['html'] = html
+            if dest is not None:
+                dest.write(b'%PDF-batch-test')
+            return SimpleNamespace(err=0)
+
+        patcher = patch('xhtml2pdf.pisa.CreatePDF', side_effect=fake_create_pdf)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return captured
+
+    def test_batch_items_match_individual_bulletin_and_report(self):
+        _, curso, turma, enrollment = self.make_turma()
+        enrollment.full_name = 'Aluno Teste'
+        enrollment.cpf = '529.982.247-25'
+        enrollment.save(update_fields=['full_name', 'cpf'])
+
+        disciplina_a = self.create_disciplina(curso, 'Bíblia I', workload_hours=60)
+        offering_a = self.create_offering(
+            turma,
+            disciplina_a,
+            calculation_method=TurmaDisciplinaCFO.CalculationMethod.MEDIA_PONDERADA,
+            passing_grade='6.00',
+        )
+        a1 = self.create_assessment(offering_a, 'Prova 1', weight='2.00', published=True)
+        a2 = self.create_assessment(offering_a, 'Trabalho 1', weight='1.00', published=False)
+        self.create_grade(a1, enrollment, '8.00')
+        self.create_grade(a2, enrollment, '10.00')
+
+        disciplina_b = self.create_disciplina(curso, 'Hermenêutica', workload_hours=30)
+        offering_b = self.create_offering(turma, disciplina_b)
+        self.create_assessment(offering_b, 'Seminário', published=True)
+
+        disciplina_c = self.create_disciplina(curso, 'Sem Avaliação', workload_hours=20)
+        self.create_offering(turma, disciplina_c)
+
+        disciplina_inativa = self.create_disciplina(curso, 'Inativa', workload_hours=10)
+        offering_inactive = self.create_offering(turma, disciplina_inativa)
+        offering_inactive.is_active = False
+        offering_inactive.save(update_fields=['is_active'])
+
+        lessons = [
+            CFOLesson.objects.create(
+                church=self.church, turma=turma, title=f'Aula {i}',
+                date=date(2026, 4, i),
+            )
+            for i in range(1, 5)
+        ]
+        CFOLesson.objects.create(
+            church=self.church, turma=turma, title='Cancelada',
+            date=date(2026, 4, 10), is_cancelled=True,
+        )
+        CFOAttendance.objects.create(
+            lesson=lessons[0], enrollment=enrollment,
+            status=CFOAttendance.Status.PRESENTE,
+        )
+        CFOAttendance.objects.create(
+            lesson=lessons[1], enrollment=enrollment,
+            status=CFOAttendance.Status.ATRASO,
+        )
+        CFOAttendance.objects.create(
+            lesson=lessons[2], enrollment=enrollment,
+            status=CFOAttendance.Status.FALTA,
+        )
+
+        other = self.make_enrollment(
+            turma, 'Bruno Silva', '11144477735', status=CFOEnrollment.Status.PENDENTE
+        )
+        self.create_grade(a1, other, '4.00')
+        self.create_grade(a2, other, '6.00')
+
+        items = services.build_students_batch_report_items(
+            CFOEnrollment.objects.select_related('turma__polo', 'turma__curso').filter(
+                pk__in=[other.id, enrollment.id]
+            ),
+            mode='academic',
+        )
+        self.assertEqual([i['full_name'] for i in items], ['Aluno Teste', 'Bruno Silva'])
+        self.assertEqual(items[0]['cpf'], '529.982.247-25')
+        self.assertEqual(items[1]['cpf'], '111.444.777-35')
+        self.assertEqual(items[1]['status_display'], 'Pendente')
+
+        for item, student_enrollment in zip(items, [enrollment, other]):
+            bulletin = services.student_bulletin(student_enrollment)
+            report = services.student_report(student_enrollment)['summary']
+            self.assertEqual(len(item['disciplines']), 3)
+            self.assertEqual(item['cra_display'], str(bulletin['summary']['cra']).replace('.', ','))
+            for row, expected in zip(item['disciplines'], bulletin['disciplines']):
+                self.assertEqual(row['disciplina_name'], expected['disciplina_name'])
+                self.assertEqual(row['average'], expected['average'])
+                self.assertEqual(row['status'], expected['status'])
+                self.assertEqual(row['status_display'], expected['status_display'])
+            for key in (
+                'total_lessons', 'presence_count', 'absence_count',
+                'attendance_percent', 'min_attendance_percent',
+                'is_below_minimum', 'late_count', 'justified_count',
+                'unrecorded_count',
+            ):
+                self.assertEqual(
+                    item['attendance_summary'][key], report[key], key
+                )
+        self.assertEqual(items[0]['attendance_summary']['total_lessons'], 4)
+        self.assertEqual(items[0]['attendance_summary']['attendance_percent'], 50.0)
+        self.assertTrue(items[0]['attendance_summary']['is_below_minimum'])
+        first_statuses = {d['status'] for d in items[0]['disciplines']}
+        self.assertIn('APROVADO', first_statuses)
+        self.assertIn('EM_ANDAMENTO', first_statuses)
+        self.assertIn('SEM_NOTA', first_statuses)
+        self.assertEqual(items[1]['disciplines'][0]['status'], 'REPROVADO')
+
+        simple_items = services.build_students_batch_report_items(
+            [enrollment], mode='disciplines'
+        )
+        self.assertNotIn('attendance_summary', simple_items[0])
+
+    def test_batch_pdf_puts_each_student_on_new_page(self):
+        from pypdf import PdfReader
+
+        _, _, turma, first = self.make_turma()
+        first.cpf = '529.982.247-25'
+        first.full_name = 'Primeiro Aluno'
+        first.save(update_fields=['cpf', 'full_name'])
+        second = self.make_enrollment(turma, 'Segundo Aluno', '111.444.777-35')
+        third = self.make_enrollment(turma, 'Terceiro Aluno', '390.533.447-05')
+
+        self.auth(self.secretaria)
+        response = self.client.get(
+            self.endpoint,
+            {'ids': f'{third.id},{first.id},{second.id}', 'mode': 'academic'},
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response['Content-Type'], 'application/pdf')
+        self.assertIn('relatorio-alunos-cfo.pdf', response['Content-Disposition'])
+        self.assertTrue(response.content.startswith(b'%PDF'))
+
+        reader = PdfReader(BytesIO(response.content))
+        self.assertEqual(len(reader.pages), 3)
+        cpf_digits = ['52998224725', '11144477735', '39053344705']
+        page_indexes = []
+        for digits in cpf_digits:
+            found = [
+                index
+                for index, page in enumerate(reader.pages)
+                if digits in ''.join(
+                    ch for ch in (page.extract_text() or '') if ch.isdigit()
+                )
+            ]
+            self.assertEqual(len(found), 1, f'CPF {digits} pages: {found}')
+            page_indexes.append(found[0])
+        self.assertEqual(page_indexes, [0, 1, 2])
+
+    def test_batch_pdf_modes_html_and_page_break_markers(self):
+        _, curso, turma, first = self.make_turma()
+        disciplina = self.create_disciplina(curso, 'Bíblia I')
+        offering = self.create_offering(turma, disciplina)
+        assessment = self.create_assessment(offering, 'Prova 1', published=True)
+        self.create_grade(assessment, first, '7.50')
+        second = self.make_enrollment(
+            turma, 'Aluno Pendente Lote', '111.444.777-35', status=CFOEnrollment.Status.PENDENTE
+        )
+        third = self.make_enrollment(turma, 'Aluno Trancado Lote', '390.533.447-05', status=CFOEnrollment.Status.TRANCADO)
+
+        self.auth(self.secretaria)
+        captured = self._capture_html_pdf()
+        response = self.client.get(
+            self.endpoint,
+            {
+                'ids': f'{third.id},{second.id},{first.id}',
+                'mode': 'disciplines',
+            },
+        )
+        self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
+        html = captured['html']
+        self.assertIn('Relatório de disciplinas do aluno', html)
+        self.assertNotIn('Resumo de frequência', html)
+        self.assertNotIn('CRA (média ponderada)', html)
+        self.assertIn('Disciplinas cursadas', html)
+        self.assertIn('7,50', html)
+        self.assertIn('Pendente', html)
+        self.assertIn('Trancado', html)
+        self.assertEqual(html.count('page-break-before: always'), 2)
+        self.assertLess(html.index('Aluno Pendente Lote'), html.index(first.full_name))
+        self.assertLess(html.index(first.full_name), html.index('Aluno Trancado Lote'))
+
+        response_academic = self.client.get(
+            self.endpoint, {'ids': str(first.id), 'mode': 'academic'}
+        )
+        self.assertEqual(response_academic.status_code, 200)
+        html_academic = captured['html']
+        self.assertIn('Ficha acadêmica resumida do aluno', html_academic)
+        self.assertIn('Resumo de frequência', html_academic)
+        self.assertIn('CRA (média ponderada)', html_academic)
+        self.assertNotIn('page-break-before: always', html_academic)
+
+    def test_batch_all_mode_any_status_and_ui_filters(self):
+        _, _, turma, first = self.make_turma()
+        statuses = [
+            CFOEnrollment.Status.PENDENTE,
+            CFOEnrollment.Status.INDEFERIDO,
+            CFOEnrollment.Status.TRANCADO,
+            CFOEnrollment.Status.CONCLUIDO,
+            CFOEnrollment.Status.CANCELADO,
+        ]
+        created = [first]
+        for index, status_value in enumerate(statuses, start=2):
+            created.append(
+                self.make_enrollment(
+                    turma, f'Aluno Lote {index}', f'123.456.789-{index:02d}', status=status_value
+                )
+            )
+
+        self.auth(self.secretaria)
+        captured = self._capture_html_pdf()
+        today_year = timezone.localdate().year
+
+        response = self.client.get(self.endpoint, {'mode': 'disciplines', 'year': today_year})
+        self.assertEqual(response.status_code, 200)
+        for item in created:
+            self.assertIn(item.full_name, captured['html'])
+        self.assertEqual(captured['html'].count('page-break-before: always'), len(created) - 1)
+
+        response_status = self.client.get(
+            self.endpoint,
+            {'mode': 'disciplines', 'status': 'PENDENTE', 'year': today_year},
+        )
+        self.assertEqual(response_status.status_code, 200)
+        self.assertIn('Aluno Lote 2', captured['html'])
+        self.assertNotIn(first.full_name, captured['html'])
+
+        second = created[1]
+        response_ids = self.client.get(
+            self.endpoint,
+            {
+                'ids': f'{first.id},{second.id}',
+                'mode': 'disciplines',
+                'status': 'TRANCADO',
+            },
+        )
+        self.assertEqual(response_ids.status_code, 200)
+        self.assertIn(first.full_name, captured['html'])
+        self.assertIn(second.full_name, captured['html'])
+        self.assertEqual(captured['html'].count('class="student-page-break"'), 1)
+
+    def test_batch_permissions_and_turma_scope(self):
+        _, curso, turma, enrollment = self.make_turma()
+        polo = turma.polo
+        other_turma = TurmaCFO.objects.create(
+            church=self.church, polo=polo, curso=curso,
+            name='Turma Fora de Escopo', status=TurmaCFO.Status.ABERTA,
+        )
+        other_enrollment = self.make_enrollment(
+            other_turma, 'Aluno Outra Turma', '111.444.777-35'
+        )
+
+        self.auth(self.student_user)
+        response = self.client.get(self.endpoint, {'ids': str(enrollment.id)})
+        self.assertEqual(response.status_code, 403)
+
+        teacher, membership = self.create_professor('prof-lote@example.invalid')
+        self.auth(teacher)
+        response = self.client.get(self.endpoint, {'ids': str(enrollment.id)})
+        self.assertEqual(response.status_code, 400)
+        response_all = self.client.get(self.endpoint)
+        self.assertEqual(response_all.status_code, 400)
+
+        membership.scope_turmas.add(turma)
+        self.auth(teacher)
+        response = self.client.get(
+            self.endpoint, {'ids': f'{enrollment.id},{other_enrollment.id}'}
+        )
+        self.assertEqual(response.status_code, 400)
+        response_ok = self.client.get(self.endpoint, {'ids': str(enrollment.id)})
+        self.assertEqual(response_ok.status_code, 200)
+
+        teacher_assigned, assigned_membership = self.create_professor(
+            'prof-leciona@example.invalid'
+        )
+        disciplina = self.create_disciplina(curso, 'Bíblia Lote')
+        self.create_offering(turma, disciplina, professor=assigned_membership)
+        self.auth(teacher_assigned)
+        response_assigned = self.client.get(
+            self.endpoint, {'ids': str(enrollment.id)}
+        )
+        self.assertEqual(response_assigned.status_code, 200)
+        response_assigned_other = self.client.get(
+            self.endpoint, {'ids': str(other_enrollment.id)}
+        )
+        self.assertEqual(response_assigned_other.status_code, 400)
+
+        other_church = make_church('Igreja Distante')
+        other_polo = PoloCFO.objects.create(church=other_church, name='Polo Distante')
+        other_curso = CursoCFO.objects.create(church=other_church, name='Curso Distante')
+        other_turma_ext = TurmaCFO.objects.create(
+            church=other_church, polo=other_polo, curso=other_curso,
+            name='Turma Externa', status=TurmaCFO.Status.ABERTA,
+        )
+        ext_enrollment = CFOEnrollment.objects.create(
+            church=other_church, turma=other_turma_ext,
+            full_name='Aluno Externo', cpf='111.444.777-35',
+        )
+        self.auth(self.secretaria)
+        response_ext = self.client.get(
+            self.endpoint, {'ids': str(ext_enrollment.id)}
+        )
+        self.assertEqual(response_ext.status_code, 400)
+        response_ext_turma = self.client.get(
+            self.endpoint, {'turma': str(other_turma_ext.id), 'mode': 'disciplines'}
+        )
+        self.assertEqual(response_ext_turma.status_code, 400)
+
+    def test_batch_validations_and_limit(self):
+        _, _, turma, first = self.make_turma()
+        second = self.make_enrollment(turma, 'Segundo Limite', '111.444.777-35')
+        third = self.make_enrollment(turma, 'Terceiro Limite', '390.533.447-05')
+
+        self.auth(self.secretaria)
+        self.assertEqual(
+            self.client.get(self.endpoint, {'ids': str(first.id), 'mode': 'x'}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.get(self.endpoint, {'ids': 'abc'}).status_code, 400
+        )
+        self.assertEqual(
+            self.client.get(self.endpoint, {'status': 'INEXISTENTE'}).status_code,
+            400,
+        )
+
+        with patch.object(CFOEnrollmentViewSet, 'BATCH_REPORT_MAX_ITEMS', 2):
+            response = self.client.get(
+                self.endpoint,
+                {'ids': f'{first.id},{second.id},{third.id}'},
+            )
+            self.assertEqual(response.status_code, 400)
+
+        leader_user = make_user('lider-cfo-lote@example.invalid', church=self.church)
+        add_membership(leader_user, self.church, ChurchMembership.Role.LIDER_CFO)
+        self.auth(leader_user)
+        response_leader = self.client.get(
+            self.endpoint, {'ids': str(first.id), 'mode': 'disciplines'}
+        )
+        self.assertEqual(response_leader.status_code, 200)
+
+
 class CFOMembershipValidationTests(CFOTestCase):
     def test_staff_membership_requires_linked_user_account(self):
         member = make_member(self.church, 'Professor Sem Conta')
@@ -987,6 +1587,176 @@ class CFOMembershipValidationTests(CFOTestCase):
         membership = CFOMembership.objects.get(pk=response.data['id'])
         self.assertEqual(membership.user_id, user.id)
         self.assertEqual(membership.member_id, member.id)
+
+    def test_professor_and_leader_can_link_user_without_member(self):
+        self.auth(self.secretaria)
+        for role, email in (
+            (CFOMembership.Role.PROFESSOR_CFO, 'prof-sem-membro@example.invalid'),
+            (CFOMembership.Role.LIDER_CFO, 'lider-sem-membro@example.invalid'),
+            (CFOMembership.Role.DIRETOR_CFO, 'diretor-sem-membro@example.invalid'),
+        ):
+            with self.subTest(role=role):
+                user = make_user(email, church=self.church)
+                response = self.client.post(
+                    '/api/cfo/equipe/',
+                    {
+                        'user': user.id,
+                        'member': None,
+                        'role': role,
+                        'scope_polos': [],
+                        'scope_turmas': [],
+                        'is_active': True,
+                    },
+                    format='json',
+                )
+                self.assertEqual(response.status_code, 201, response.data)
+                membership = CFOMembership.objects.get(pk=response.data['id'])
+                self.assertEqual(membership.user_id, user.id)
+                self.assertIsNone(membership.member_id)
+                self.assertEqual(response.data['user_name'], user.name or user.email)
+
+    def test_user_linked_by_church_membership_is_accepted(self):
+        user = make_user('membrocfo-cm@example.invalid', church=None)
+        add_membership(user, self.church, ChurchMembership.Role.MEMBRO)
+        self.auth(self.secretaria)
+        response = self.client.post(
+            '/api/cfo/equipe/',
+            {
+                'user': user.id,
+                'role': CFOMembership.Role.PROFESSOR_CFO,
+                'scope_polos': [],
+                'scope_turmas': [],
+                'is_active': True,
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertIsNone(response.data['member'])
+
+    def test_foreign_member_profile_on_user_does_not_break_user_link(self):
+        other_church = make_church('Outra Igreja CFO')
+        user = make_user('prof-foreign-member@example.invalid', church=self.church)
+        foreign_member = make_member(other_church, 'Membro de Outra Igreja')
+        foreign_member.user = user
+        foreign_member.save(update_fields=['user'])
+        self.auth(self.secretaria)
+        response = self.client.post(
+            '/api/cfo/equipe/',
+            {
+                'user': user.id,
+                'member': None,
+                'role': CFOMembership.Role.PROFESSOR_CFO,
+                'scope_polos': [],
+                'scope_turmas': [],
+                'is_active': True,
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertIsNone(response.data['member'])
+
+    def test_duplicate_membership_returns_400(self):
+        user = make_user('duplicado-cfo@example.invalid', church=self.church)
+        self.auth(self.secretaria)
+        payload = {
+            'user': user.id,
+            'role': CFOMembership.Role.PROFESSOR_CFO,
+            'scope_polos': [],
+            'scope_turmas': [],
+            'is_active': True,
+        }
+        first = self.client.post('/api/cfo/equipe/', payload, format='json')
+        self.assertEqual(first.status_code, 201, first.data)
+        second = self.client.post('/api/cfo/equipe/', payload, format='json')
+        self.assertEqual(second.status_code, 400)
+
+        patch_response = self.client.patch(
+            f"/api/cfo/equipe/{first.data['id']}/",
+            payload,
+            format='json',
+        )
+        self.assertEqual(patch_response.status_code, 200, patch_response.data)
+
+    def test_update_user_only_membership_preserves_user_name(self):
+        user = make_user('edicao-sem-membro@example.invalid', church=self.church)
+        self.auth(self.secretaria)
+        created = self.client.post(
+            '/api/cfo/equipe/',
+            {
+                'user': user.id,
+                'role': CFOMembership.Role.PROFESSOR_CFO,
+                'scope_polos': [],
+                'scope_turmas': [],
+                'is_active': True,
+            },
+            format='json',
+        )
+        self.assertEqual(created.status_code, 201, created.data)
+        updated = self.client.patch(
+            f"/api/cfo/equipe/{created.data['id']}/",
+            {'user': user.id, 'member': None, 'is_active': False},
+            format='json',
+        )
+        self.assertEqual(updated.status_code, 200, updated.data)
+        self.assertEqual(updated.data['user'], user.id)
+        self.assertIsNone(updated.data['member'])
+        self.assertFalse(updated.data['is_active'])
+
+    def test_options_includes_non_member_users_and_excludes_sentinel_members(self):
+        non_member_user = make_user(
+            'candidato-sem-membro@example.invalid', church=self.church,
+        )
+        member_with_user = make_member(self.church, 'Membro Candidato')
+        member_with_user.user = make_user(
+            'candidato-membro@example.invalid', church=self.church,
+        )
+        member_with_user.save(update_fields=['user'])
+        member_without_user = make_member(self.church, 'Membro sem Conta')
+        sentinel = Member.objects.filter(church=self.church, is_sentinel=True).first()
+        if sentinel is None:
+            sentinel = Member.objects.create(
+                church=self.church, name='Sentinela Teste', is_sentinel=True,
+            )
+
+        self.auth(self.secretaria)
+        response = self.client.get('/api/cfo/equipe/options/')
+        self.assertEqual(response.status_code, 200, response.data)
+
+        users_by_id = {item['id']: item for item in response.data['users']}
+        self.assertIn(non_member_user.id, users_by_id)
+        self.assertIsNone(users_by_id[non_member_user.id]['member_id'])
+        self.assertIn(member_with_user.user_id, users_by_id)
+        self.assertEqual(
+            users_by_id[member_with_user.user_id]['member_id'],
+            member_with_user.id,
+        )
+
+        member_ids = {item['id'] for item in response.data['members']}
+        self.assertIn(member_without_user.id, member_ids)
+        self.assertNotIn(sentinel.id, member_ids)
+
+    def test_options_allowed_for_cfo_leader_and_denied_for_professor(self):
+        director_user = make_user('diretor-options@example.invalid', church=self.church)
+        CFOMembership.objects.create(
+            church=self.church,
+            user=director_user,
+            role=CFOMembership.Role.DIRETOR_CFO,
+            is_active=True,
+        )
+        self.auth(director_user)
+        leader_resp = self.client.get('/api/cfo/equipe/options/')
+        self.assertEqual(leader_resp.status_code, 200, leader_resp.data)
+
+        professor_user = make_user('prof-options@example.invalid', church=self.church)
+        CFOMembership.objects.create(
+            church=self.church,
+            user=professor_user,
+            role=CFOMembership.Role.PROFESSOR_CFO,
+            is_active=True,
+        )
+        self.auth(professor_user)
+        prof_resp = self.client.get('/api/cfo/equipe/options/')
+        self.assertEqual(prof_resp.status_code, 403)
 
 
 class CFOMaterialTests(CFOTestCase):
@@ -1058,6 +1828,7 @@ class CFOCertificateTests(CFOTestCase):
 class CFOPublicEnrollmentTests(CFOTestCase):
     def setUp(self):
         super().setUp()
+        cache.clear()
         _, _, self.turma, _ = self.make_turma()
         self.turma.status = TurmaCFO.Status.ABERTA
         self.turma.save(update_fields=['status'])
@@ -1093,35 +1864,30 @@ class CFOPublicEnrollmentTests(CFOTestCase):
         ids = [item['id'] for item in response.data['turmas']]
         self.assertIn(self.turma.id, ids)
         self.assertNotIn(closed.id, ids)
-        self.assertIn('rg', response.data['documents'])
+        self.assertEqual(response.data['documents'], [])
         self.assertEqual(response['Cache-Control'], 'no-store')
 
-    def test_public_enrollment_without_documents(self):
+    def test_public_enrollment_minimal_required_fields(self):
         response = self.client.post(
             self.url,
-            {
-                'turma': self.turma.id,
-                'full_name': 'Candidato Público',
-                'phone': '(11) 99999-9999',
-            },
-            format='multipart',
+            self.enrollment_payload(self.turma, full_name='Candidato Público'),
+            format='json',
         )
         self.assertEqual(response.status_code, 201, response.data)
         enrollment = CFOEnrollment.objects.get(pk=response.data['id'])
         self.assertEqual(enrollment.status, CFOEnrollment.Status.PENDENTE)
         self.assertIsNone(enrollment.member)
         self.assertEqual(enrollment.church_id, self.church.id)
+        self.assertEqual(enrollment.student_church, 'MALVINAS')
         self.assertEqual(enrollment.documents, {})
         self.assertFalse(enrollment.attachments.exists())
 
     def test_public_enrollment_allows_duplicate_submissions(self):
-        payload = {
-            'turma': self.turma.id,
-            'full_name': 'Candidato Duplicado',
-            'phone': '(11) 98888-7777',
-        }
-        first = self.client.post(self.url, payload, format='multipart')
-        second = self.client.post(self.url, payload, format='multipart')
+        payload = self.enrollment_payload(
+            self.turma, full_name='Candidato Duplicado', phone='(11) 98888-7777'
+        )
+        first = self.client.post(self.url, payload, format='json')
+        second = self.client.post(self.url, payload, format='json')
         self.assertEqual(first.status_code, 201, first.data)
         self.assertEqual(second.status_code, 201, second.data)
         self.assertEqual(
@@ -1131,64 +1897,57 @@ class CFOPublicEnrollmentTests(CFOTestCase):
             2,
         )
 
-    def test_public_enrollment_with_document(self):
+    def test_public_enrollment_with_photo(self):
         response = self.client.post(
             self.url,
-            {
-                'turma': self.turma.id,
-                'full_name': 'Candidato com Documento',
-                'phone': '(11) 98888-8888',
-                'document_rg': SimpleUploadedFile(
-                    'rg.pdf', b'%PDF-1.4 teste', content_type='application/pdf'
-                ),
-            },
-            format='multipart',
+            self.enrollment_payload(
+                self.turma,
+                full_name='Candidato com Foto',
+                phone='(11) 98888-8888',
+                photo=tiny_photo_data_url(),
+            ),
+            format='json',
         )
         self.assertEqual(response.status_code, 201, response.data)
         enrollment = CFOEnrollment.objects.get(pk=response.data['id'])
-        attachment = enrollment.attachments.get(doc_type=CFOEnrollmentDocument.DocType.RG)
-        self.assertEqual(attachment.original_name, 'rg.pdf')
-        self.assertEqual(attachment.mime_type, 'application/pdf')
-        self.assertTrue(enrollment.documents['rg'])
+        self.assertTrue(enrollment.photo)
+        self.assertEqual(enrollment.documents, {})
+        self.assertFalse(enrollment.attachments.exists())
 
     def test_public_enrollment_accepts_all_candidate_fields(self):
         response = self.client.post(
             self.url,
-            {
-                'turma': self.turma.id,
-                'full_name': 'Candidato Completo',
-                'phone': '(11) 98888-1111',
-                'cpf': '529.982.247-25',
-                'rg': '12.345.678-9',
-                'birth_date': '1990-01-02',
-                'marital_status': 'casado',
-                'education_level': 'superior',
-                'profession': 'Professor',
-                'email': 'candidato@example.invalid',
-                'father_name': 'Pai do Candidato',
-                'mother_name': 'Mãe do Candidato',
-                'born_in_city': 'São Paulo',
-                'born_in_state': 'SP',
-                'cep': '01001-000',
-                'street': 'Praça da Sé',
-                'number': '1',
-                'neighborhood': 'Sé',
-                'city': 'São Paulo',
-                'state': 'SP',
-                'conversion_date': '2010-03-04',
-                'baptism_date': '2010-04-05',
-                'holy_spirit_baptism': 'true',
-                'previous_cfo': 'true',
-                'previous_cfo_course': 'CFO Básico',
-                'church_roles': 'Diácono',
-                'ministry': 'Ensino',
-                'testimony': 'Testemunho do candidato',
-                'notes': 'Observações do candidato',
-                'document_rg': SimpleUploadedFile(
-                    'rg.pdf', b'%PDF-1.4 completo', content_type='application/pdf'
-                ),
-            },
-            format='multipart',
+            self.enrollment_payload(
+                self.turma,
+                full_name='Candidato Completo',
+                phone='(11) 98888-1111',
+                student_church='QUEIMADAS',
+                rg='12.345.678-9',
+                birth_date='1990-01-02',
+                marital_status='casado',
+                education_level='superior',
+                profession='Professor',
+                father_name='Pai do Candidato',
+                mother_name='Mãe do Candidato',
+                born_in_city='São Paulo',
+                born_in_state='SP',
+                cep='01001-000',
+                street='Praça da Sé',
+                number='1',
+                neighborhood='Sé',
+                city='São Paulo',
+                state='SP',
+                conversion_date='2010-03-04',
+                baptism_date='2010-04-05',
+                holy_spirit_baptism=True,
+                previous_cfo=True,
+                previous_cfo_course='CFO Básico',
+                church_roles='Diácono',
+                ministry='Ensino',
+                testimony='Testemunho do candidato',
+                notes='Observações do candidato',
+            ),
+            format='json',
         )
         self.assertEqual(response.status_code, 201, response.data)
         enrollment = CFOEnrollment.objects.get(pk=response.data['id'])
@@ -1205,15 +1964,14 @@ class CFOPublicEnrollmentTests(CFOTestCase):
         self.assertTrue(enrollment.holy_spirit_baptism)
         self.assertTrue(enrollment.previous_cfo)
         self.assertEqual(enrollment.previous_cfo_course, 'CFO Básico')
-        self.assertTrue(enrollment.documents['rg'])
-        self.assertTrue(enrollment.attachments.exists())
+        self.assertEqual(enrollment.student_church, 'QUEIMADAS')
+        self.assertEqual(enrollment.documents, {})
+        self.assertFalse(enrollment.attachments.exists())
 
     def test_public_enrollment_requires_phone(self):
-        response = self.client.post(
-            self.url,
-            {'turma': self.turma.id, 'full_name': 'Sem Telefone'},
-            format='multipart',
-        )
+        payload = self.enrollment_payload(self.turma, full_name='Sem Telefone')
+        payload.pop('phone')
+        response = self.client.post(self.url, payload, format='json')
         self.assertEqual(response.status_code, 400)
         self.assertIn('phone', response.data)
 
@@ -1222,12 +1980,10 @@ class CFOPublicEnrollmentTests(CFOTestCase):
         self.turma.save(update_fields=['status'])
         response = self.client.post(
             self.url,
-            {
-                'turma': self.turma.id,
-                'full_name': 'Turma Fechada',
-                'phone': '(11) 97777-7777',
-            },
-            format='multipart',
+            self.enrollment_payload(
+                self.turma, full_name='Turma Fechada', phone='(11) 97777-7777'
+            ),
+            format='json',
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn('turma', response.data)
@@ -1244,49 +2000,60 @@ class CFOPublicEnrollmentTests(CFOTestCase):
         )
         response = self.client.post(
             self.url,
-            {
-                'turma': foreign.id,
-                'full_name': 'Turma Externa',
-                'phone': '(11) 96666-6666',
-            },
-            format='multipart',
+            self.enrollment_payload(
+                foreign, full_name='Turma Externa', phone='(11) 96666-6666'
+            ),
+            format='json',
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn('turma', response.data)
 
-    def test_public_enrollment_rejects_invalid_document(self):
-        response = self.client.post(
-            self.url,
-            {
-                'turma': self.turma.id,
-                'full_name': 'Arquivo Inválido',
-                'phone': '(11) 95555-5555',
-                'document_rg': SimpleUploadedFile(
-                    'rg.txt', b'conteudo', content_type='text/plain'
-                ),
-            },
-            format='multipart',
-        )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('document_rg', response.data)
+    def test_public_enrollment_requires_cpf_email_and_student_church(self):
+        cases = [
+            ({'cpf': None}, 'cpf'),
+            ({'cpf': ''}, 'cpf'),
+            ({'cpf': '111.111.111-11'}, 'cpf'),
+            ({'email': None}, 'email'),
+            ({'email': ''}, 'email'),
+            ({'email': 'invalido'}, 'email'),
+            ({'student_church': None}, 'student_church'),
+            ({'student_church': ''}, 'student_church'),
+            ({'student_church': 'IGREJA_X'}, 'student_church'),
+        ]
+        for override, expected_key in cases:
+            with self.subTest(override=override):
+                payload = self.enrollment_payload(self.turma, **override)
+                payload = {k: v for k, v in payload.items() if v is not None}
+                response = self.client.post(self.url, payload, format='json')
+                self.assertEqual(response.status_code, 400, response.data)
+                self.assertIn(expected_key, response.data)
 
-    def test_public_enrollment_rejects_oversized_document(self):
+    def test_public_enrollment_rejects_invalid_photo(self):
+        for bad_photo in ('https://example.com/foto.png', 'data:image/png;base64,aGVsbG8='):
+            with self.subTest(bad_photo=bad_photo):
+                response = self.client.post(
+                    self.url,
+                    self.enrollment_payload(self.turma, photo=bad_photo),
+                    format='json',
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('photo', response.data)
+
+    def test_public_enrollment_ignores_legacy_document_files(self):
         response = self.client.post(
             self.url,
             {
-                'turma': self.turma.id,
-                'full_name': 'Arquivo Grande',
-                'phone': '(11) 94444-4444',
+                **self.enrollment_payload(self.turma, full_name='Sem Anexos'),
                 'document_rg': SimpleUploadedFile(
-                    'rg.pdf',
-                    b'x' * (10 * 1024 * 1024 + 1),
-                    content_type='application/pdf',
+                    'rg.pdf', b'%PDF-1.4 teste', content_type='application/pdf'
                 ),
             },
             format='multipart',
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('document_rg', response.data)
+        self.assertEqual(response.status_code, 201, response.data)
+        enrollment = CFOEnrollment.objects.get(pk=response.data['id'])
+        self.assertEqual(enrollment.attachments.count(), 0)
+        self.assertEqual(enrollment.documents, {})
 
     def test_attachment_download_is_staff_only(self):
         enrollment = CFOEnrollment.objects.create(

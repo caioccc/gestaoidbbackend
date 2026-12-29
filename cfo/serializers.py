@@ -1,9 +1,13 @@
 """Serializers do módulo CFO."""
 
-from django.db import transaction
+from io import BytesIO
+
+from django.db.models import Q
 from django.utils import timezone
+from PIL import Image
 from rest_framework import serializers
 
+from accounts import services as account_services
 from accounts.validators import is_valid_cpf
 
 from .permissions import has_church_cfo_admin, is_cfo_staff
@@ -32,70 +36,48 @@ MAX_MATERIAL_SIZE = 20 * 1024 * 1024
 ALLOWED_MATERIAL_MIME = {'application/pdf'}
 ALLOWED_MATERIAL_EXTENSIONS = {'.pdf'}
 
-MAX_ENROLLMENT_DOCUMENT_SIZE = 10 * 1024 * 1024
-ALLOWED_ENROLLMENT_DOCUMENT_MIME = {
-    'application/pdf',
-    'image/png',
-    'image/jpeg',
-    'image/webp',
-}
-ALLOWED_ENROLLMENT_DOCUMENT_EXTENSIONS = {'.pdf', '.png', '.jpg', '.jpeg', '.webp'}
-
-
-def validate_cfo_enrollment_document(value):
-    if value is None:
-        return value
-    size = getattr(value, 'size', 0)
-    if size > MAX_ENROLLMENT_DOCUMENT_SIZE:
-        raise serializers.ValidationError('O arquivo deve ter no máximo 10 MB.')
-    name = (getattr(value, 'name', '') or '').lower()
-    extension = name[name.rfind('.'):] if '.' in name else ''
-    if extension not in ALLOWED_ENROLLMENT_DOCUMENT_EXTENSIONS:
-        raise serializers.ValidationError(
-            'Envie apenas arquivos PDF, PNG, JPG, JPEG ou WEBP.'
-        )
-    content_type = getattr(value, 'content_type', '') or ''
-    if content_type and content_type not in ALLOWED_ENROLLMENT_DOCUMENT_MIME:
-        raise serializers.ValidationError(
-            'Envie apenas arquivos PDF, PNG, JPG, JPEG ou WEBP.'
-        )
-    return value
-
-
-ENROLLMENT_DOCUMENT_FIELDS = {
-    f'document_{key}': key for key, _ in CFOEnrollmentDocument.DocType.choices
+MAX_ENROLLMENT_PHOTO_SIZE = 5 * 1024 * 1024
+ALLOWED_ENROLLMENT_PHOTO_EXTENSIONS = {
+    'image/jpeg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
 }
 
 
-def store_cfo_enrollment_documents(enrollment, document_files):
-    documents = dict(enrollment.documents or {})
-    for field_name, upload in document_files.items():
-        doc_type = ENROLLMENT_DOCUMENT_FIELDS[field_name]
-        attachment = enrollment.attachments.filter(doc_type=doc_type).first()
-        old_file = attachment.file if attachment and attachment.file else None
-        metadata = {
-            'file': upload,
-            'original_name': (getattr(upload, 'name', '') or '')[:255],
-            'mime_type': (getattr(upload, 'content_type', '') or '')[:100],
-            'size': getattr(upload, 'size', 0) or 0,
-        }
-        if attachment is None:
-            CFOEnrollmentDocument.objects.create(
-                church=enrollment.church,
-                enrollment=enrollment,
-                doc_type=doc_type,
-                **metadata,
-            )
-        else:
-            for key, value in metadata.items():
-                setattr(attachment, key, value)
-            attachment.save(update_fields=list(metadata))
-        if old_file and old_file.name != upload.name:
-            old_file.delete(save=False)
-        documents[doc_type] = True
-    if documents != (enrollment.documents or {}):
-        enrollment.documents = documents
-        enrollment.save(update_fields=['documents', 'updated_at'])
+class EnrollmentPhotoField(serializers.Field):
+    """Foto do aluno: aceita data URL (base64) e devolve a URL salva."""
+
+    def to_internal_value(self, data):
+        if data in (None, '', False):
+            return None
+        instance = getattr(self.parent, 'instance', None)
+        current = account_services.cloudinary_url(getattr(instance, 'photo', None))
+        if isinstance(data, str) and current and data == current:
+            raise serializers.SkipField()
+        if (
+            not isinstance(data, str)
+            or not data.startswith('data:image/')
+            or len(data) > 8 * 1024 * 1024
+        ):
+            raise serializers.ValidationError('Envie uma imagem válida.')
+        uploaded = account_services.data_url_to_file(data, 'enrollment_photo')
+        if uploaded is None:
+            raise serializers.ValidationError('Envie uma imagem válida.')
+        content_type = (getattr(uploaded, 'content_type', '') or '').lower()
+        extension = ALLOWED_ENROLLMENT_PHOTO_EXTENSIONS.get(content_type)
+        if extension is None or (uploaded.size or 0) > MAX_ENROLLMENT_PHOTO_SIZE:
+            raise serializers.ValidationError('Envie uma foto JPG, PNG, WEBP ou GIF de até 5 MB.')
+        try:
+            Image.open(BytesIO(uploaded.read())).verify()
+        except Exception:
+            raise serializers.ValidationError('O arquivo enviado não é uma imagem válida.')
+        uploaded.seek(0)
+        uploaded.name = f'enrollment_photo{extension}'
+        return uploaded
+
+    def to_representation(self, value):
+        return account_services.cloudinary_url(value)
 
 
 def _user_display(user):
@@ -138,7 +120,11 @@ class CFOMembershipSerializer(serializers.ModelSerializer):
             attrs['user'] = user
         if member is None and user is not None:
             profile = getattr(user, 'member_profile', None)
-            if profile is not None:
+            if (
+                profile is not None
+                and not profile.is_sentinel
+                and (church is None or profile.church_id == church.id)
+            ):
                 member = profile
                 attrs['member'] = member
         if user is None and member is None:
@@ -148,7 +134,12 @@ class CFOMembershipSerializer(serializers.ModelSerializer):
                 {'member': 'O membro precisa pertencer à igreja ativa.'}
             )
         if user is not None and church is not None:
-            if user.church_id not in (None, church.id) and not user.is_staff:
+            belongs_to_church = (
+                user.is_staff
+                or user.church_id in (None, church.id)
+                or user.church_memberships.filter(church=church).exists()
+            )
+            if not belongs_to_church:
                 raise serializers.ValidationError(
                     {'user': 'O usuário não está vinculado à igreja ativa.'}
                 )
@@ -165,6 +156,28 @@ class CFOMembershipSerializer(serializers.ModelSerializer):
                     )
                 }
             )
+        target_church = self.instance.church if self.instance is not None else church
+        if (
+            target_church is not None
+            and role is not None
+            and (user is not None or member is not None)
+        ):
+            dup_filter = Q()
+            if user is not None:
+                dup_filter |= Q(user=user)
+            if member is not None:
+                dup_filter |= Q(member=member)
+            duplicates = CFOMembership.objects.filter(
+                dup_filter, church=target_church, role=role,
+            )
+            if self.instance is not None:
+                duplicates = duplicates.exclude(pk=self.instance.pk)
+            if duplicates.exists():
+                raise serializers.ValidationError({
+                    'non_field_errors': [
+                        'Esta pessoa já possui este papel na equipe do CFO.'
+                    ],
+                })
         return attrs
 
 
@@ -484,14 +497,41 @@ class CFOPublicEnrollmentCreateSerializer(serializers.ModelSerializer):
     full_name = serializers.CharField(max_length=200, required=True, allow_blank=False)
     phone = serializers.CharField(max_length=25, required=True, allow_blank=False)
     turma = serializers.PrimaryKeyRelatedField(queryset=TurmaCFO.objects.none())
+    cpf = serializers.CharField(
+        max_length=14,
+        required=True,
+        allow_blank=False,
+        error_messages={'required': 'Informe o CPF.', 'blank': 'Informe o CPF.'},
+    )
+    email = serializers.EmailField(
+        max_length=254,
+        required=True,
+        allow_blank=False,
+        error_messages={
+            'required': 'Informe o e-mail.',
+            'blank': 'Informe o e-mail.',
+            'invalid': 'Informe um e-mail válido.',
+        },
+    )
+    student_church = serializers.ChoiceField(
+        choices=CFOEnrollment.StudentChurch.choices,
+        required=True,
+        allow_blank=False,
+        error_messages={
+            'required': 'Selecione a igreja do aluno.',
+            'blank': 'Selecione a igreja do aluno.',
+            'invalid_choice': 'Selecione uma igreja válida.',
+        },
+    )
+    photo = EnrollmentPhotoField(required=False, allow_null=True)
 
     class Meta:
         model = CFOEnrollment
         fields = [
-            'turma', 'full_name', 'cpf', 'rg', 'birth_date', 'marital_status',
-            'education_level', 'profession', 'phone', 'email', 'father_name',
-            'mother_name', 'born_in_city', 'born_in_state', 'cep', 'street',
-            'number', 'neighborhood', 'city', 'state', 'conversion_date',
+            'turma', 'full_name', 'photo', 'cpf', 'rg', 'birth_date', 'marital_status',
+            'education_level', 'profession', 'phone', 'email', 'student_church',
+            'father_name', 'mother_name', 'born_in_city', 'born_in_state', 'cep',
+            'street', 'number', 'neighborhood', 'city', 'state', 'conversion_date',
             'baptism_date', 'holy_spirit_baptism', 'previous_cfo',
             'previous_cfo_course', 'church_roles', 'ministry', 'testimony', 'notes',
         ]
@@ -506,9 +546,14 @@ class CFOPublicEnrollmentCreateSerializer(serializers.ModelSerializer):
             )
 
     def validate(self, attrs):
-        cpf = attrs.get('cpf', '')
-        if cpf and not is_valid_cpf(cpf):
+        cpf = (attrs.get('cpf') or '').strip()
+        if not cpf or not is_valid_cpf(cpf):
             raise serializers.ValidationError({'cpf': 'Informe um CPF válido.'})
+        attrs['cpf'] = cpf
+        if not (attrs.get('email') or '').strip():
+            raise serializers.ValidationError({'email': 'Informe o e-mail.'})
+        if not attrs.get('student_church'):
+            raise serializers.ValidationError({'student_church': 'Selecione a igreja do aluno.'})
         return attrs
 
 
@@ -523,32 +568,40 @@ class CFOEnrollmentSerializer(serializers.ModelSerializer):
     attendance_percent = serializers.FloatField(read_only=True)
     is_eligible_for_certificate = serializers.BooleanField(read_only=True)
     attachments = serializers.SerializerMethodField()
-    document_rg = serializers.FileField(
-        write_only=True, required=False, validators=[validate_cfo_enrollment_document]
+    cpf = serializers.CharField(
+        max_length=14,
+        required=False,
+        allow_blank=False,
+        error_messages={'blank': 'Informe o CPF.'},
     )
-    document_cpf = serializers.FileField(
-        write_only=True, required=False, validators=[validate_cfo_enrollment_document]
+    email = serializers.EmailField(
+        max_length=254,
+        required=False,
+        allow_blank=False,
+        error_messages={'blank': 'Informe o e-mail.', 'invalid': 'Informe um e-mail válido.'},
     )
-    document_photo = serializers.FileField(
-        write_only=True, required=False, validators=[validate_cfo_enrollment_document]
+    student_church = serializers.ChoiceField(
+        choices=CFOEnrollment.StudentChurch.choices,
+        required=False,
+        allow_blank=False,
+        error_messages={
+            'blank': 'Selecione a igreja do aluno.',
+            'invalid_choice': 'Selecione uma igreja válida.',
+        },
     )
-    document_address = serializers.FileField(
-        write_only=True, required=False, validators=[validate_cfo_enrollment_document]
+    student_church_display = serializers.CharField(
+        source='get_student_church_display', read_only=True
     )
-    document_baptism = serializers.FileField(
-        write_only=True, required=False, validators=[validate_cfo_enrollment_document]
-    )
-    document_recommendation = serializers.FileField(
-        write_only=True, required=False, validators=[validate_cfo_enrollment_document]
-    )
+    photo = EnrollmentPhotoField(required=False, allow_null=True)
 
     class Meta:
         model = CFOEnrollment
         fields = [
             'id', 'church', 'turma', 'turma_name', 'polo_name', 'curso_name',
             'member', 'member_name', 'status', 'status_display', 'full_name',
-            'cpf', 'rg', 'birth_date', 'marital_status', 'education_level',
-            'profession', 'phone', 'email', 'father_name', 'mother_name',
+            'photo', 'cpf', 'rg', 'birth_date', 'marital_status', 'education_level',
+            'profession', 'phone', 'email', 'student_church', 'student_church_display',
+            'father_name', 'mother_name',
             'born_in_city', 'born_in_state', 'cep', 'street', 'number',
             'neighborhood', 'city', 'state', 'conversion_date', 'baptism_date',
             'holy_spirit_baptism', 'previous_cfo', 'previous_cfo_course',
@@ -556,7 +609,6 @@ class CFOEnrollmentSerializer(serializers.ModelSerializer):
             'status_reason', 'enrolled_at', 'approved_at', 'approved_by',
             'total_lessons', 'present_count', 'attendance_percent',
             'is_eligible_for_certificate', 'attachments', 'created_at', 'updated_at',
-            *ENROLLMENT_DOCUMENT_FIELDS,
         ]
         read_only_fields = [
             'church', 'approved_at', 'approved_by', 'created_at', 'updated_at',
@@ -576,30 +628,6 @@ class CFOEnrollmentSerializer(serializers.ModelSerializer):
             obj.attachments.all(), many=True
         ).data
 
-    def _pop_document_files(self, validated_data):
-        document_files = {}
-        for field_name in ENROLLMENT_DOCUMENT_FIELDS:
-            upload = validated_data.pop(field_name, None)
-            if upload:
-                document_files[field_name] = upload
-        return document_files
-
-    def create(self, validated_data):
-        document_files = self._pop_document_files(validated_data)
-        with transaction.atomic():
-            enrollment = super().create(validated_data)
-            if document_files:
-                store_cfo_enrollment_documents(enrollment, document_files)
-        return enrollment
-
-    def update(self, instance, validated_data):
-        document_files = self._pop_document_files(validated_data)
-        with transaction.atomic():
-            enrollment = super().update(instance, validated_data)
-            if document_files:
-                store_cfo_enrollment_documents(enrollment, document_files)
-        return enrollment
-
     def validate(self, attrs):
         request = self.context.get('request')
         church = getattr(request.user, 'church', None) if request else None
@@ -613,9 +641,19 @@ class CFOEnrollmentSerializer(serializers.ModelSerializer):
             attrs['full_name'] = member.name
         if not attrs.get('full_name') and not getattr(self.instance, 'full_name', ''):
             raise serializers.ValidationError({'full_name': 'Informe o nome do aluno.'})
-        cpf = attrs.get('cpf', getattr(self.instance, 'cpf', ''))
-        if cpf and not is_valid_cpf(cpf):
+        cpf = (attrs.get('cpf', getattr(self.instance, 'cpf', '')) or '').strip()
+        if not cpf or not is_valid_cpf(cpf):
             raise serializers.ValidationError({'cpf': 'Informe um CPF válido.'})
+        attrs['cpf'] = cpf
+        email = (attrs.get('email', getattr(self.instance, 'email', '')) or '').strip()
+        if not email:
+            raise serializers.ValidationError({'email': 'Informe o e-mail.'})
+        attrs['email'] = email
+        student_church = attrs.get(
+            'student_church', getattr(self.instance, 'student_church', '')
+        )
+        if not student_church:
+            raise serializers.ValidationError({'student_church': 'Selecione a igreja do aluno.'})
         return attrs
 
 

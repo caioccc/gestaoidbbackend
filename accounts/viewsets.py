@@ -844,12 +844,10 @@ class ChurchUsersView(APIView):
         member_to_link = member if member_provided else linked_member
         roles_requiring_member = {
             ChurchMembership.Role.PROFESSOR_EBD,
-            ChurchMembership.Role.PROFESSOR_CFO,
         }
         if role in roles_requiring_member and member_to_link is None:
             labels = {
                 ChurchMembership.Role.PROFESSOR_EBD: 'Professor(a) de EBD',
-                ChurchMembership.Role.PROFESSOR_CFO: 'Professor(a) do CFO',
             }
             raise ValidationError({
                 'member': [

@@ -279,20 +279,17 @@ def _round_score(value):
     return Decimal(value).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
 
-def discipline_average(offering, enrollment, published_only=False):
-    """Média da disciplina considerando apenas avaliações com nota lançada."""
-    assessments = offering.avaliacoes.all()
-    if published_only:
-        assessments = assessments.filter(is_published=True)
-    assessments = list(assessments.order_by('date', 'id'))
-    if not assessments:
-        return None
-    grades = {
-        item.avaliacao_id: item.value
-        for item in NotaCFO.objects.filter(
-            enrollment=enrollment, avaliacao__in=assessments
-        )
-    }
+_DISCIPLINE_STATUS_LABELS = {
+    'APROVADO': 'Aprovado',
+    'REPROVADO': 'Reprovado',
+    'EM_ANDAMENTO': 'Em andamento',
+    'SEM_NOTA': 'Sem nota',
+}
+
+BATCH_REPORT_MODES = ('academic', 'disciplines')
+
+
+def _compute_average(assessments, grades, offering):
     graded = [
         (assessment, grades[assessment.id])
         for assessment in assessments
@@ -308,6 +305,39 @@ def discipline_average(offering, enrollment, published_only=False):
         return _round_score(total / total_weight)
     total = sum(value for _, value in graded)
     return _round_score(total / len(graded))
+
+
+def _discipline_summary(offering, all_items, visible_items, grades):
+    average = _compute_average(visible_items, grades, offering)
+    all_graded = bool(all_items) and all(item.id in grades for item in all_items)
+    if average is None:
+        status_value = 'EM_ANDAMENTO' if all_items else 'SEM_NOTA'
+    elif all_graded:
+        status_value = (
+            'APROVADO'
+            if average >= offering.passing_grade
+            else 'REPROVADO'
+        )
+    else:
+        status_value = 'EM_ANDAMENTO'
+    return average, status_value, all_graded
+
+
+def discipline_average(offering, enrollment, published_only=False):
+    """Média da disciplina considerando apenas avaliações com nota lançada."""
+    assessments = offering.avaliacoes.all()
+    if published_only:
+        assessments = assessments.filter(is_published=True)
+    assessments = list(assessments.order_by('date', 'id'))
+    if not assessments:
+        return None
+    grades = {
+        item.avaliacao_id: item.value
+        for item in NotaCFO.objects.filter(
+            enrollment=enrollment, avaliacao__in=assessments
+        )
+    }
+    return _compute_average(assessments, grades, offering)
 
 
 def _professor_display(professor):
@@ -353,28 +383,10 @@ def student_bulletin(enrollment, published_only=False):
         visible_items = [
             item for item in all_items if item.is_published or not published_only
         ]
-        average = discipline_average(
-            offering, enrollment, published_only=published_only
+        average, status_value, all_graded = _discipline_summary(
+            offering, all_items, visible_items, grades
         )
-        all_graded = bool(all_items) and all(
-            item.id in grades for item in all_items
-        )
-        if average is None:
-            status_value = 'EM_ANDAMENTO' if all_items else 'SEM_NOTA'
-        elif all_graded:
-            status_value = (
-                'APROVADO'
-                if average >= offering.passing_grade
-                else 'REPROVADO'
-            )
-        else:
-            status_value = 'EM_ANDAMENTO'
-        status_labels = {
-            'APROVADO': 'Aprovado',
-            'REPROVADO': 'Reprovado',
-            'EM_ANDAMENTO': 'Em andamento',
-            'SEM_NOTA': 'Sem nota',
-        }
+        status_labels = _DISCIPLINE_STATUS_LABELS
         if average is None:
             pending_disciplines += 1
         else:
@@ -500,6 +512,194 @@ def build_cfo_student_report_pdf(church, enrollment):
     status = pisa.CreatePDF(html, dest=output, encoding='utf-8')
     if status.err:
         raise RuntimeError('Erro ao gerar o PDF do relatório do aluno.')
+    return output.getvalue()
+
+
+def _format_cpf(value):
+    raw = (value or '').strip()
+    digits = ''.join(ch for ch in raw if ch.isdigit())
+    if len(digits) == 11:
+        return f'{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}'
+    return raw or '—'
+
+
+def _format_score(value):
+    if value is None:
+        return '—'
+    return str(value).replace('.', ',')
+
+
+def _batch_disciplines_by_enrollment(enrollments_list):
+    turma_ids = {item.turma_id for item in enrollments_list}
+    offerings = list(
+        TurmaDisciplinaCFO.objects.filter(
+            turma_id__in=turma_ids, is_active=True
+        )
+        .select_related('disciplina')
+        .order_by('disciplina__name')
+    )
+    offerings_by_turma = {}
+    for offering in offerings:
+        offerings_by_turma.setdefault(offering.turma_id, []).append(offering)
+    assessments_by_offering = {}
+    for assessment in AvaliacaoCFO.objects.filter(
+        turma_disciplina_id__in=[offering.id for offering in offerings]
+    ).order_by('date', 'id'):
+        assessments_by_offering.setdefault(
+            assessment.turma_disciplina_id, []
+        ).append(assessment)
+    grades_by_enrollment = {}
+    for enrollment_id, avaliacao_id, value in NotaCFO.objects.filter(
+        enrollment_id__in=[item.id for item in enrollments_list]
+    ).values_list('enrollment_id', 'avaliacao_id', 'value'):
+        grades_by_enrollment.setdefault(enrollment_id, {})[
+            avaliacao_id
+        ] = value
+
+    result = {}
+    for enrollment in enrollments_list:
+        grades = grades_by_enrollment.get(enrollment.id, {})
+        disciplines = []
+        weighted_total = Decimal('0')
+        total_weight = Decimal('0')
+        for offering in offerings_by_turma.get(enrollment.turma_id, []):
+            all_items = assessments_by_offering.get(offering.id, [])
+            average, status_value, _ = _discipline_summary(
+                offering, all_items, all_items, grades
+            )
+            if average is not None:
+                workload = offering.disciplina.workload_hours or 1
+                weighted_total += average * Decimal(workload)
+                total_weight += Decimal(workload)
+            disciplines.append({
+                'disciplina_name': offering.disciplina.name,
+                'workload_hours': offering.disciplina.workload_hours,
+                'average': average,
+                'average_display': _format_score(average),
+                'status': status_value,
+                'status_display': _DISCIPLINE_STATUS_LABELS[status_value],
+            })
+        cra = _round_score(weighted_total / total_weight) if total_weight else None
+        result[enrollment.id] = {
+            'disciplines': disciplines,
+            'cra_display': _format_score(cra),
+        }
+    return result
+
+
+def _batch_attendance_summaries(enrollments_list):
+    turma_ids = {item.turma_id for item in enrollments_list}
+    lesson_ids_by_turma = {}
+    all_lesson_ids = []
+    for lesson_id, turma_id in (
+        CFOLesson.objects.filter(turma_id__in=turma_ids, is_cancelled=False)
+        .order_by('date', 'start_time', 'id')
+        .values_list('id', 'turma_id')
+    ):
+        lesson_ids_by_turma.setdefault(turma_id, []).append(lesson_id)
+        all_lesson_ids.append(lesson_id)
+    records = {}
+    if all_lesson_ids:
+        for enrollment_id, lesson_id, status_value in CFOAttendance.objects.filter(
+            enrollment_id__in=[item.id for item in enrollments_list],
+            lesson_id__in=all_lesson_ids,
+        ).values_list('enrollment_id', 'lesson_id', 'status'):
+            records.setdefault(enrollment_id, {})[lesson_id] = status_value
+
+    summaries = {}
+    for enrollment in enrollments_list:
+        lesson_ids = lesson_ids_by_turma.get(enrollment.turma_id, [])
+        enrollment_records = records.get(enrollment.id, {})
+        counts = {
+            CFOAttendance.Status.PRESENTE: 0,
+            CFOAttendance.Status.ATRASO: 0,
+            CFOAttendance.Status.FALTA_JUSTIFICADA: 0,
+            CFOAttendance.Status.FALTA: 0,
+        }
+        unrecorded = 0
+        for lesson_id in lesson_ids:
+            status_value = enrollment_records.get(lesson_id)
+            if status_value is None:
+                unrecorded += 1
+            else:
+                counts[status_value] = counts.get(status_value, 0) + 1
+        total_lessons = len(lesson_ids)
+        attended = (
+            counts[CFOAttendance.Status.PRESENTE]
+            + counts[CFOAttendance.Status.ATRASO]
+            + counts[CFOAttendance.Status.FALTA_JUSTIFICADA]
+        )
+        attendance_percent = (
+            round((attended / total_lessons) * 100, 1) if total_lessons else 0
+        )
+        min_attendance = enrollment.turma.min_attendance_percent
+        summaries[enrollment.id] = {
+            'total_lessons': total_lessons,
+            'presence_count': counts[CFOAttendance.Status.PRESENTE],
+            'late_count': counts[CFOAttendance.Status.ATRASO],
+            'justified_count': counts[CFOAttendance.Status.FALTA_JUSTIFICADA],
+            'absence_count': counts[CFOAttendance.Status.FALTA],
+            'unrecorded_count': unrecorded,
+            'attendance_percent': attendance_percent,
+            'min_attendance_percent': min_attendance,
+            'is_below_minimum': bool(
+                total_lessons and attendance_percent < min_attendance
+            ),
+        }
+    return summaries
+
+
+def build_students_batch_report_items(enrollments, *, mode='academic'):
+    if mode not in BATCH_REPORT_MODES:
+        raise ValueError('Modo de relatório inválido.')
+    enrollments_list = sorted(
+        list(enrollments),
+        key=lambda item: ((item.full_name or '').strip(), item.id),
+    )
+    batch_disciplines = _batch_disciplines_by_enrollment(enrollments_list)
+    attendance_by_id = (
+        _batch_attendance_summaries(enrollments_list)
+        if mode == 'academic'
+        else {}
+    )
+    students = []
+    for enrollment in enrollments_list:
+        info = batch_disciplines[enrollment.id]
+        student = {
+            'enrollment_id': enrollment.id,
+            'full_name': enrollment.full_name,
+            'cpf': _format_cpf(enrollment.cpf),
+            'turma_name': enrollment.turma.name,
+            'curso_name': enrollment.turma.curso.name,
+            'polo_name': enrollment.turma.polo.name,
+            'status_display': enrollment.get_status_display(),
+            'enrolled_at': enrollment.enrolled_at,
+            'disciplines': info['disciplines'],
+            'cra_display': info['cra_display'],
+        }
+        if mode == 'academic':
+            student['attendance_summary'] = attendance_by_id[enrollment.id]
+        students.append(student)
+    return students
+
+
+def build_cfo_students_batch_report_pdf(church, enrollments, *, mode='academic'):
+    from xhtml2pdf import pisa  # noqa: PLC0415
+
+    students = build_students_batch_report_items(enrollments, mode=mode)
+    today = timezone.localdate()
+    context = {
+        'church': church,
+        'mode': mode,
+        'total': len(students),
+        'students': students,
+        'generated_date': f'{today.day} de {_MONTH_PT[today.month]} de {today.year}',
+    }
+    html = render_to_string('cfo/cfo_students_batch_report.html', context)
+    output = BytesIO()
+    status = pisa.CreatePDF(html, dest=output, encoding='utf-8')
+    if status.err:
+        raise RuntimeError('Erro ao gerar o PDF do relatório de alunos.')
     return output.getvalue()
 
 

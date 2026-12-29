@@ -11,7 +11,7 @@ from accounts.factories import (
     make_user,
     make_user_with_membership,
 )
-from accounts.models import ChurchMembership
+from accounts.models import ChurchMembership, User
 
 
 class UserManagementMatrixTests(TestCase):
@@ -159,6 +159,77 @@ class UserManagementMatrixTests(TestCase):
         )
         self.assertEqual(update_response.status_code, 400)
         self.assertIn('member', update_response.data)
+
+    def test_cfo_professor_can_be_created_without_a_member(self):
+        response = self._client(self.pastor).post(
+            self._list_url(),
+            self._create_payload(
+                'PROFESSOR_CFO', 'professor-cfo@exemplo.invalid',
+            ),
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['role'], 'PROFESSOR_CFO')
+        self.assertIsNone(response.data.get('member_id'))
+        user = User.objects.get(email='professor-cfo@exemplo.invalid')
+        self.assertFalse(hasattr(user, 'member_profile'))
+        self.assertEqual(user.church_id, self.congregation.id)
+        self.assertEqual(
+            user.get_role_for(self.congregation),
+            ChurchMembership.Role.PROFESSOR_CFO,
+        )
+        from cfo.permissions import get_cfo_roles, has_cfo_access
+        self.assertIn('PROFESSOR_CFO', get_cfo_roles(user, self.congregation))
+        self.assertTrue(has_cfo_access(user, self.congregation))
+
+    def test_cfo_professor_can_be_promoted_without_member_and_unlinked(self):
+        membership = ChurchMembership.objects.get(
+            user=self.membro, church=self.congregation,
+        )
+        member = make_member(self.congregation, name='Membro com Conta')
+        member.user = self.membro
+        member.save(update_fields=['user'])
+
+        promoted = self._client(self.pastor).patch(
+            self._detail_url(membership),
+            {'role': 'PROFESSOR_CFO', 'member': None},
+            format='json',
+        )
+
+        self.assertEqual(promoted.status_code, 200)
+        membership.refresh_from_db()
+        member.refresh_from_db()
+        self.assertEqual(membership.role, 'PROFESSOR_CFO')
+        self.assertIsNone(member.user_id)
+        self.assertIsNone(promoted.data.get('member_id'))
+
+        unlink_response = self._client(self.pastor).patch(
+            self._detail_url(membership),
+            {'member': None},
+            format='json',
+        )
+        self.assertEqual(unlink_response.status_code, 200)
+        membership.refresh_from_db()
+        self.assertEqual(membership.role, 'PROFESSOR_CFO')
+
+    def test_cfo_professor_can_optionally_link_a_member(self):
+        member = make_member(self.congregation, name='Professor Membro CFO')
+        response = self._client(self.pastor).post(
+            self._list_url(),
+            {
+                **self._create_payload(
+                    'PROFESSOR_CFO', 'professor-cfo-membro@exemplo.invalid',
+                ),
+                'member': member.id,
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        member.refresh_from_db()
+        self.assertEqual(member.user.email, 'professor-cfo-membro@exemplo.invalid')
+        self.assertEqual(response.data['member_id'], member.id)
 
     def test_existing_user_can_be_linked_and_promoted_to_ebd_professor(self):
         member = make_member(self.congregation, name='Membro Professor')

@@ -767,12 +767,10 @@ class UpdateChurchUserSerializer(serializers.Serializer):
             member = getattr(membership.user, 'member_profile', None)
         roles_requiring_member = {
             ChurchMembership.Role.PROFESSOR_EBD,
-            ChurchMembership.Role.PROFESSOR_CFO,
         }
         if role in roles_requiring_member and member is None:
             labels = {
                 ChurchMembership.Role.PROFESSOR_EBD: 'Professor(a) de EBD',
-                ChurchMembership.Role.PROFESSOR_CFO: 'Professor(a) do CFO',
             }
             raise serializers.ValidationError({
                 'member': [

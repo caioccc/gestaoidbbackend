@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Relatório de alunos do CFO</title>
+  <style>
+    @page { size: A4 portrait; margin: 1.4cm; }
+    body { font-family: Helvetica, Arial, sans-serif; color: #1f2933; font-size: 9pt; }
+    h1 { font-size: 15pt; margin: 0 0 2px; }
+    h2 { font-size: 10.5pt; margin: 12px 0 5px; color: #0f766e; }
+    .church { font-weight: bold; font-size: 11pt; }
+    .subtitle { color: #52606d; font-size: 8.5pt; margin-bottom: 8px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 4px; }
+    th { background: #0f766e; color: #fff; padding: 4px 6px; text-align: left; font-size: 8pt; }
+    td { padding: 4px 6px; border-bottom: 1px solid #d9e2ec; font-size: 8.5pt; vertical-align: top; }
+    .label { color: #52606d; font-size: 7.5pt; text-transform: uppercase; }
+    .value { font-weight: bold; }
+    .summary td { border: 1px solid #d9e2ec; text-align: center; }
+    .summary .value { font-size: 12pt; color: #0f766e; }
+    .summary-compact { margin-top: 4px; color: #52606d; font-size: 8pt; }
+    .alert { margin-top: 6px; padding: 5px 8px; border: 1px solid #f0b429; background: #fffbeb; color: #7c5e10; font-size: 8pt; }
+    .cra-line { margin-top: 6px; font-size: 9pt; text-align: right; }
+    .num { text-align: center; }
+    .footer { margin-top: 14px; font-size: 7.5pt; color: #7b8794; text-align: center; }
+  </style>
+</head>
+<body>
+  {% for student in students %}
+    {% if not forloop.first %}
+    <div class="student-page-break" style="page-break-before: always;"></div>
+    {% endif %}
+
+    <div class="church">{{ church.name }}</div>
+    {% if mode == 'academic' %}
+    <h1>Ficha acadêmica resumida do aluno</h1>
+    {% else %}
+    <h1>Relatório de disciplinas do aluno</h1>
+    {% endif %}
+    <div class="subtitle">
+      Curso de Formação de Obreiros · Aluno {{ forloop.counter }} de {{ total }} · Gerado em {{ generated_date }}
+    </div>
+
+    <h2>Dados do aluno</h2>
+    <table>
+      <tr>
+        <td><span class="label">Nome</span><br /><span class="value">{{ student.full_name }}</span></td>
+        <td><span class="label">CPF</span><br /><span class="value">{{ student.cpf }}</span></td>
+        <td><span class="label">Status</span><br />{{ student.status_display }}</td>
+      </tr>
+      <tr>
+        <td><span class="label">Turma</span><br />{{ student.turma_name }}</td>
+        <td><span class="label">Curso</span><br />{{ student.curso_name }}</td>
+        <td><span class="label">Polo</span><br />{{ student.polo_name }}</td>
+      </tr>
+    </table>
+    {% if mode == 'academic' %}
+    <div class="summary-compact">Matriculado em: {{ student.enrolled_at|date:"d/m/Y" }}</div>
+
+    {% with summary=student.attendance_summary %}
+    <h2>Resumo de frequência</h2>
+    <table class="summary">
+      <tr>
+        <td><div class="label">Aulas</div><div class="value">{{ summary.total_lessons }}</div></td>
+        <td><div class="label">Presenças</div><div class="value">{{ summary.presence_count }}</div></td>
+        <td><div class="label">Faltas</div><div class="value">{{ summary.absence_count }}</div></td>
+        <td><div class="label">Frequência</div><div class="value">{{ summary.attendance_percent }}%</div></td>
+      </tr>
+    </table>
+    <div class="summary-compact">
+      Mínimo exigido: {{ summary.min_attendance_percent }}% · Atrasos: {{ summary.late_count }} · Justificadas: {{ summary.justified_count }} · Sem registro: {{ summary.unrecorded_count }}
+    </div>
+    {% if summary.is_below_minimum %}
+    <div class="alert">Frequência abaixo do mínimo exigido pela turma.</div>
+    {% endif %}
+    {% endwith %}
+    {% endif %}
+
+    <h2>Disciplinas cursadas</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Disciplina</th>
+          <th style="text-align: center;">Carga horária (h)</th>
+          <th style="text-align: center;">Média</th>
+          <th>Situação</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for discipline in student.disciplines %}
+        <tr>
+          <td>{{ discipline.disciplina_name }}</td>
+          <td style="text-align: center;">{% if discipline.workload_hours %}{{ discipline.workload_hours }}{% else %}—{% endif %}</td>
+          <td style="text-align: center;">{{ discipline.average_display }}</td>
+          <td>{{ discipline.status_display }}</td>
+        </tr>
+        {% empty %}
+        <tr><td colspan="4">Nenhuma disciplina ofertada na turma.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if mode == 'academic' %}
+    <div class="cra-line">CRA (média ponderada): <strong>{{ student.cra_display }}</strong></div>
+    {% endif %}
+
+    <div class="footer">Documento gerado automaticamente pelo sistema Gestão IDB.</div>
+  {% endfor %}
+</body>
+</html>

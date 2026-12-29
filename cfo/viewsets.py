@@ -2,6 +2,7 @@
 
 from decimal import Decimal, InvalidOperation
 
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Count, Q
 from django.http import FileResponse, HttpResponse
@@ -17,6 +18,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from accounts.models import Member
 from accounts.permissions import resolve_own_member
 
 from . import services
@@ -26,7 +28,6 @@ from .models import (
     CFOCertificate,
     CFOCertificateTemplate,
     CFOEnrollment,
-    CFOEnrollmentDocument,
     CFOEnrollmentLink,
     CFOLesson,
     CFOMaterial,
@@ -74,7 +75,6 @@ from .serializers import (
     TurmaCFOSerializer,
     TurmaDisciplinaCFOSerializer,
     build_certificate_from_enrollment,
-    validate_cfo_enrollment_document,
 )
 
 
@@ -193,7 +193,7 @@ class PoloCFOViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.ModelV
             queryset = queryset.filter(
                 pk__in=user_polos(self.request.user).values_list('pk', flat=True)
             )
-        return queryset
+        return queryset.order_by('name', 'id')
 
     def perform_create(self, serializer):
         self.require_manager()
@@ -224,7 +224,7 @@ class CursoCFOViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.Model
             queryset = queryset.filter(is_active=False)
         elif is_active in ('1', 'true'):
             queryset = queryset.filter(is_active=True)
-        return queryset
+        return queryset.order_by('name', 'id')
 
     def perform_create(self, serializer):
         self.require_manager()
@@ -280,7 +280,7 @@ class TurmaCFOViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.Model
         if params.get('status'):
             queryset = queryset.filter(status=params['status'])
         queryset = _filter_turmas_by_year(queryset, _query_int(params, 'year'))
-        return queryset
+        return queryset.order_by('-created_at', '-id')
 
     def perform_create(self, serializer):
         self.require_manager()
@@ -317,7 +317,7 @@ class DisciplinaCFOViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
             queryset = queryset.filter(is_active=False)
         elif is_active in ('1', 'true'):
             queryset = queryset.filter(is_active=True)
-        return queryset
+        return queryset.order_by('curso__name', 'name', 'id')
 
     def perform_create(self, serializer):
         self.require_manager()
@@ -371,7 +371,7 @@ class TurmaDisciplinaCFOViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, view
             queryset = queryset.filter(is_active=False)
         elif is_active in ('1', 'true'):
             queryset = queryset.filter(is_active=True)
-        return queryset
+        return queryset.order_by('turma__name', 'disciplina__name', 'id')
 
     def perform_create(self, serializer):
         church = self.require_manager()
@@ -451,7 +451,7 @@ class AvaliacaoCFOViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.M
         elif is_published in ('1', 'true'):
             queryset = queryset.filter(is_published=True)
         queryset = _apply_year_month(queryset, params, 'date')
-        return queryset
+        return queryset.order_by('date', 'id')
 
     def _check_offering(self, serializer):
         offering = serializer.validated_data.get(
@@ -631,31 +631,74 @@ class CFOMembershipViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
         self.require_manager()
         serializer.save()
 
+    @action(detail=False, methods=['get'], url_path='options')
+    def options(self, request):
+        church = self.require_manager()
+        user_model = get_user_model()
+        users = (
+            user_model.objects.filter(
+                Q(church=church) | Q(church_memberships__church=church),
+                is_active=True,
+            )
+            .select_related('member_profile')
+            .distinct()
+            .order_by('name', 'email')
+        )
+        users_data = []
+        for item in users:
+            profile = getattr(item, 'member_profile', None)
+            has_local_profile = (
+                profile is not None
+                and profile.church_id == church.id
+                and not profile.is_sentinel
+            )
+            users_data.append({
+                'id': item.id,
+                'name': item.name or item.email,
+                'email': item.email,
+                'member_id': profile.id if has_local_profile else None,
+                'member_name': profile.name if has_local_profile else '',
+            })
+        members = (
+            Member.objects.filter(church=church, is_sentinel=False)
+            .select_related('user')
+            .order_by('name')
+        )
+        members_data = [
+            {'id': item.id, 'name': item.name, 'user_id': item.user_id}
+            for item in members
+        ]
+        return Response({'users': users_data, 'members': members_data})
+
 
 class CFOEnrollmentViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.ModelViewSet):
+    BATCH_REPORT_MAX_ITEMS = 300
     serializer_class = CFOEnrollmentSerializer
     parser_classes = [JSONParser, FormParser, MultiPartParser]
     queryset = CFOEnrollment.objects.select_related(
         'turma', 'turma__polo', 'turma__curso', 'member'
     ).prefetch_related('attachments')
 
-    def get_queryset(self):
+    def _scope_queryset(self, queryset):
         church = self.require_cfo()
         user = self.request.user
-        queryset = super().get_queryset()
         if not is_cfo_staff(user, church) and not has_church_cfo_admin(user, church):
             profile = resolve_own_member(user)
-            queryset = queryset.filter(member=profile) if profile else queryset.none()
-        elif not can_manage_cfo(user, church):
+            return queryset.filter(member=profile) if profile else queryset.none()
+        if not can_manage_cfo(user, church):
             turma_ids = user_turmas(user, church).values_list('pk', flat=True)
             assigned_turma_ids = TurmaDisciplinaCFO.objects.filter(
                 church=church,
                 professor__user=user,
                 professor__is_active=True,
             ).values_list('turma_id', flat=True)
-            queryset = queryset.filter(
+            return queryset.filter(
                 Q(turma_id__in=turma_ids) | Q(turma_id__in=assigned_turma_ids)
             )
+        return queryset
+
+    def get_queryset(self):
+        queryset = self._scope_queryset(super().get_queryset())
         params = self.request.query_params
         queryset = _apply_search(
             queryset, params.get('search'), ['full_name', 'cpf', 'phone', 'email']
@@ -669,7 +712,7 @@ class CFOEnrollmentViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
         if params.get('curso'):
             queryset = queryset.filter(turma__curso_id=params['curso'])
         queryset = _apply_year(queryset, params, 'enrolled_at')
-        return queryset
+        return queryset.order_by('full_name', 'id')
 
     def perform_create(self, serializer):
         church = self.require_staff()
@@ -792,11 +835,64 @@ class CFOEnrollmentViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
             **data,
         })
 
+    @action(detail=False, methods=['get'], url_path='relatorio-lote-pdf')
+    def relatorio_lote_pdf(self, request):
+        church = self.require_staff()
+        mode = (request.query_params.get('mode') or 'academic').strip()
+        if mode not in services.BATCH_REPORT_MODES:
+            raise ValidationError({'mode': 'Escolha um modelo de relatório válido.'})
+
+        scoped_queryset = self._scope_queryset(super().get_queryset())
+        raw_ids = (request.query_params.get('ids') or '').strip()
+        if raw_ids and raw_ids.lower() != 'all':
+            raw_parts = [
+                part.strip() for part in raw_ids.split(',') if part.strip()
+            ]
+            try:
+                requested_ids = list(
+                    dict.fromkeys(int(part) for part in raw_parts)
+                )
+            except ValueError:
+                raise ValidationError({'ids': 'Informe IDs de matrícula válidos.'})
+            if not requested_ids:
+                raise ValidationError({'ids': 'Selecione ao menos um aluno.'})
+            allowed_ids = set(
+                scoped_queryset.filter(pk__in=requested_ids).values_list(
+                    'pk', flat=True
+                )
+            )
+            if len(allowed_ids) != len(requested_ids):
+                raise ValidationError({
+                    'ids': 'Uma ou mais matrículas não estão disponíveis no seu escopo.'
+                })
+            queryset = scoped_queryset.filter(pk__in=requested_ids)
+        else:
+            queryset = self.get_queryset()
+
+        count = queryset.count()
+        if count == 0:
+            raise ValidationError(
+                'Nenhuma matrícula encontrada para gerar o relatório.'
+            )
+        if count > self.BATCH_REPORT_MAX_ITEMS:
+            raise ValidationError(
+                f'Gere no máximo {self.BATCH_REPORT_MAX_ITEMS} matrículas por PDF ou filtre por turma.'
+            )
+
+        pdf = services.build_cfo_students_batch_report_pdf(
+            church, queryset, mode=mode
+        )
+        response = HttpResponse(pdf, content_type='application/pdf')
+        response['Content-Disposition'] = (
+            'attachment; filename="relatorio-alunos-cfo.pdf"'
+        )
+        return response
+
 
 class CFOPublicEnrollmentView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
-    parser_classes = [MultiPartParser, FormParser]
+    parser_classes = [JSONParser, MultiPartParser, FormParser]
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = 'public_cfo_enrollment'
 
@@ -838,27 +934,12 @@ class CFOPublicEnrollmentView(APIView):
             'church_state': church.state,
             'church_phone': church.phone,
             'turmas': CFOPublicTurmaSerializer(turmas, many=True).data,
-            'documents': [key for key, _ in CFOEnrollmentDocument.DocType.choices],
+            'documents': [],
         })
 
     def post(self, request, token):
         link = self._resolve(token)
         church = link.church
-        document_files = {}
-        errors = {}
-        for key, _ in CFOEnrollmentDocument.DocType.choices:
-            upload = request.FILES.get(f'document_{key}')
-            if upload is None:
-                continue
-            try:
-                validate_cfo_enrollment_document(upload)
-            except ValidationError as exc:
-                errors[f'document_{key}'] = exc.detail
-                continue
-            document_files[key] = upload
-        if errors:
-            raise ValidationError(errors)
-
         serializer = CFOPublicEnrollmentCreateSerializer(
             data=request.data,
             context={'request': request, 'church': church},
@@ -869,18 +950,8 @@ class CFOPublicEnrollmentView(APIView):
                 church=church,
                 member=None,
                 status=CFOEnrollment.Status.PENDENTE,
-                documents={key: True for key in document_files},
+                documents={},
             )
-            for key, upload in document_files.items():
-                CFOEnrollmentDocument.objects.create(
-                    church=church,
-                    enrollment=enrollment,
-                    doc_type=key,
-                    file=upload,
-                    original_name=(getattr(upload, 'name', '') or '')[:255],
-                    mime_type=(getattr(upload, 'content_type', '') or '')[:100],
-                    size=getattr(upload, 'size', 0) or 0,
-                )
         return self._response(
             {'id': enrollment.id, 'status': enrollment.status},
             status_code=status.HTTP_201_CREATED,
@@ -893,9 +964,9 @@ class CFOLessonViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.Mode
     ordering_options = {
         'date_desc': ('-date', '-start_time', '-id'),
         'date_asc': ('date', 'start_time', 'id'),
-        'title_asc': ('title', 'date', 'start_time'),
-        'title_desc': ('-title', 'date', 'start_time'),
-        'attendance_desc': ('-attendance_count', '-date', '-start_time'),
+        'title_asc': ('title', 'date', 'start_time', 'id'),
+        'title_desc': ('-title', 'date', 'start_time', '-id'),
+        'attendance_desc': ('-attendance_count', '-date', '-start_time', '-id'),
     }
 
     def get_queryset(self):
@@ -1018,13 +1089,13 @@ class CFOAttendanceViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
 
     def get_queryset(self):
         church = self.require_staff()
-        queryset = super().get_queryset().filter(lesson__church=church)
+        queryset = self.queryset.all().filter(lesson__church=church)
         params = self.request.query_params
         if params.get('lesson'):
             queryset = queryset.filter(lesson_id=params['lesson'])
         if params.get('enrollment'):
             queryset = queryset.filter(enrollment_id=params['enrollment'])
-        return queryset
+        return queryset.order_by('enrollment__full_name', 'id')
 
     def perform_create(self, serializer):
         self.require_staff()
@@ -1132,7 +1203,8 @@ class CFONoticeViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.Mode
                 Q(expires_at__isnull=True) | Q(expires_at__gte=timezone.now())
             )
         queryset = _apply_year(queryset, params, 'published_at')
-        return queryset.annotate(reads_count=Count('reads', distinct=True))
+        queryset = queryset.annotate(reads_count=Count('reads', distinct=True))
+        return queryset.order_by('-is_pinned', '-published_at', '-id')
 
     def perform_create(self, serializer):
         church = self.require_staff()
