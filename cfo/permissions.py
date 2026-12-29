@@ -4,6 +4,7 @@ O acesso administrativo pleno é concedido a PASTOR, ADMIN_TECNICO e SECRETARIA
 (papéis da igreja) e a superadmins. Os papéis do CFO vêm de `CFOMembership`.
 """
 
+from django.db.models import Q
 from rest_framework.permissions import BasePermission
 
 from accounts.models import ChurchMembership
@@ -42,6 +43,16 @@ def get_cfo_memberships(user, church=None):
     return qs.filter(user=user)
 
 
+def own_enrollments_q(user):
+    """Matrículas do próprio aluno: pela conta ou pelo membro vinculado.
+
+    Sem membro, filtrar `member=None` alcançaria matrículas de terceiros.
+    """
+    query = Q(user=user)
+    profile = resolve_own_member(user)
+    return query | Q(member=profile) if profile else query
+
+
 def has_church_cfo_admin(user, church=None):
     if user is None or not getattr(user, 'is_authenticated', False):
         return False
@@ -70,13 +81,11 @@ def get_cfo_roles(user, church=None):
             roles.add(CFOMembership.Role.LIDER_CFO)
         elif church_role == ChurchMembership.Role.PROFESSOR_CFO:
             roles.add(CFOMembership.Role.PROFESSOR_CFO)
-    profile = resolve_own_member(user)
     if (
-        profile is not None
-        and church is not None
+        church is not None
         and CFOEnrollment.objects.filter(
+            own_enrollments_q(user),
             church=church,
-            member=profile,
             status__in=[
                 CFOEnrollment.Status.PENDENTE,
                 CFOEnrollment.Status.DEFERIDO,

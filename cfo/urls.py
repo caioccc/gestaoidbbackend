@@ -3,6 +3,7 @@
 from django.urls import path
 from rest_framework.routers import DefaultRouter
 
+from .access import CFOHomeView, CFOSetPasswordView
 from .viewsets import (
     AvaliacaoCFOViewSet,
     CFOAttendanceViewSet,
@@ -49,6 +50,8 @@ urlpatterns = [
         CFOPublicEnrollmentView.as_view(),
         name='cfo-public-enrollment',
     ),
+    path('home/', CFOHomeView.as_view(), name='cfo-home'),
+    path('public/definir-senha/', CFOSetPasswordView.as_view(), name='cfo-set-password'),
     path('dashboard/', CFODashboardView.as_view(), name='cfo-dashboard'),
     path('relatorios/', CFOReportView.as_view(), name='cfo-relatorios'),
     path('relatorios/pdf/', CFOReportPDFView.as_view(), name='cfo-relatorios-pdf'),

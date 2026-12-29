@@ -1,0 +1,4 @@
+<p>Olá, {{ name }}!</p>
+<p>Sua matrícula na turma <strong>{{ turma }}</strong> do Curso de Formação de Obreiros ({{ church }}) foi deferida.</p>
+<p><a href="{{ url }}">{% if needs_password %}Criar minha senha{% else %}Entrar no sistema{% endif %}</a></p>
+<p>Seu login é o e-mail <strong>{{ email }}</strong>.{% if needs_password %} O link expira; se isso acontecer, peça um novo convite à secretaria.{% endif %}</p>

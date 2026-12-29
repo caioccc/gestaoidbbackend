@@ -563,6 +563,10 @@ class CFOEnrollmentSerializer(serializers.ModelSerializer):
     curso_name = serializers.CharField(source='turma.curso.name', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     member_name = serializers.CharField(source='member.name', read_only=True, default='')
+    has_account = serializers.SerializerMethodField()
+
+    def get_has_account(self, instance):
+        return instance.user_id is not None
     total_lessons = serializers.IntegerField(read_only=True)
     present_count = serializers.IntegerField(read_only=True)
     attendance_percent = serializers.FloatField(read_only=True)
@@ -598,7 +602,7 @@ class CFOEnrollmentSerializer(serializers.ModelSerializer):
         model = CFOEnrollment
         fields = [
             'id', 'church', 'turma', 'turma_name', 'polo_name', 'curso_name',
-            'member', 'member_name', 'status', 'status_display', 'full_name',
+            'member', 'member_name', 'has_account', 'status', 'status_display', 'full_name',
             'photo', 'cpf', 'rg', 'birth_date', 'marital_status', 'education_level',
             'profession', 'phone', 'email', 'student_church', 'student_church_display',
             'father_name', 'mother_name',

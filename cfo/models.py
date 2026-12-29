@@ -345,6 +345,14 @@ class CFOEnrollment(models.Model):
         related_name='cfo_enrollments',
         verbose_name='Igreja',
     )
+    user = models.ForeignKey(
+        'accounts.User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='cfo_enrollments',
+        verbose_name='Conta do aluno',
+    )
     turma = models.ForeignKey(
         TurmaCFO,
         on_delete=models.CASCADE,

@@ -19,8 +19,8 @@ from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from accounts.models import Member
-from accounts.permissions import resolve_own_member
 
+from .access import invite_student
 from . import services
 from .models import (
     AvaliacaoCFO,
@@ -44,6 +44,7 @@ from .models import (
 from .permissions import (
     can_access_turma,
     can_manage_cfo,
+    own_enrollments_q,
     can_manage_offering,
     get_cfo_roles,
     has_church_cfo_admin,
@@ -258,9 +259,8 @@ class TurmaCFOViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.Model
         elif is_cfo_staff(user, church):
             queryset = queryset.filter(pk__in=user_turmas(user, church))
         else:
-            profile = resolve_own_member(user)
             queryset = queryset.filter(
-                enrollments__member=profile,
+                enrollments__in=CFOEnrollment.objects.filter(own_enrollments_q(user)),
                 enrollments__status__in=[
                     CFOEnrollment.Status.PENDENTE,
                     CFOEnrollment.Status.DEFERIDO,
@@ -683,8 +683,7 @@ class CFOEnrollmentViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
         church = self.require_cfo()
         user = self.request.user
         if not is_cfo_staff(user, church) and not has_church_cfo_admin(user, church):
-            profile = resolve_own_member(user)
-            return queryset.filter(member=profile) if profile else queryset.none()
+            return queryset.filter(own_enrollments_q(user))
         if not can_manage_cfo(user, church):
             turma_ids = user_turmas(user, church).values_list('pk', flat=True)
             assigned_turma_ids = TurmaDisciplinaCFO.objects.filter(
@@ -716,14 +715,23 @@ class CFOEnrollmentViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
 
     def perform_create(self, serializer):
         church = self.require_staff()
-        serializer.save(church=church)
+        enrollment = serializer.save(church=church)
+        if enrollment.status == CFOEnrollment.Status.DEFERIDO:
+            invite_student(enrollment)
 
     def perform_update(self, serializer):
         church = self.require_staff()
+        previous_email = (serializer.instance.email or '').lower()
         turma = serializer.validated_data.get('turma', serializer.instance.turma)
         if not can_access_turma(self.request.user, turma):
             raise PermissionDenied('Você não tem acesso a esta turma.')
-        serializer.save(church=church)
+        enrollment = serializer.save(church=church)
+        # E-mail corrigido: a conta antiga deixa de acessar esta matrícula
+        if enrollment.user_id and (enrollment.email or '').lower() != previous_email:
+            enrollment.user = None
+            enrollment.save(update_fields=['user', 'updated_at'])
+            if enrollment.status == CFOEnrollment.Status.DEFERIDO:
+                invite_student(enrollment)
 
     def perform_destroy(self, instance):
         self.require_manager()
@@ -771,7 +779,20 @@ class CFOEnrollmentViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
         enrollment.approved_by = request.user
         enrollment.status_reason = ''
         enrollment.save(update_fields=['status', 'approved_at', 'approved_by', 'status_reason', 'updated_at'])
-        return Response(self.get_serializer(enrollment).data)
+        result = invite_student(enrollment)
+        return Response({**self.get_serializer(enrollment).data, 'invite': result})
+
+    @action(detail=True, methods=['post'])
+    def invite(self, request, pk=None):
+        """Envia ou reenvia o acesso de um aluno deferido/concluído."""
+        self.require_staff()
+        enrollment = self.get_object()
+        if enrollment.status not in (
+            CFOEnrollment.Status.DEFERIDO, CFOEnrollment.Status.CONCLUIDO,
+        ):
+            raise ValidationError({'detail': 'Defira a matrícula antes de convidar.'})
+        result = invite_student(enrollment)
+        return Response({**self.get_serializer(enrollment).data, 'invite': result})
 
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
@@ -806,9 +827,9 @@ class CFOEnrollmentViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.
     @action(detail=False, methods=['get'], url_path='me')
     def my_enrollments(self, request):
         church = self.require_cfo()
-        profile = resolve_own_member(request.user)
-        queryset = CFOEnrollment.objects.filter(church=church)
-        queryset = queryset.filter(member=profile) if profile else queryset.none()
+        queryset = CFOEnrollment.objects.filter(
+            own_enrollments_q(request.user), church=church,
+        )
         serializer = self.get_serializer(queryset, many=True)
         return Response(serializer.data)
 
@@ -1115,10 +1136,9 @@ class CFOMaterialViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.Mo
         user = self.request.user
         queryset = super().get_queryset()
         if not is_cfo_staff(user, church) and not has_church_cfo_admin(user, church):
-            profile = resolve_own_member(user)
             turma_ids = CFOEnrollment.objects.filter(
+                own_enrollments_q(user),
                 church=church,
-                member=profile,
                 status__in=[CFOEnrollment.Status.DEFERIDO, CFOEnrollment.Status.CONCLUIDO],
             ).values_list('turma_id', flat=True)
             queryset = queryset.filter(is_published=True).filter(
@@ -1179,9 +1199,8 @@ class CFONoticeViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets.Mode
         user = self.request.user
         queryset = super().get_queryset()
         if not is_cfo_staff(user, church) and not has_church_cfo_admin(user, church):
-            profile = resolve_own_member(user)
             enrollments = CFOEnrollment.objects.filter(
-                church=church, member=profile
+                own_enrollments_q(user), church=church,
             ).select_related('turma')
             turma_ids = [e.turma_id for e in enrollments]
             polo_ids = [e.turma.polo_id for e in enrollments]
@@ -1282,8 +1301,9 @@ class CFOCertificateViewSet(CFOChurchMixin, CFOOptionalPaginationMixin, viewsets
         user = self.request.user
         queryset = super().get_queryset()
         if not is_cfo_staff(user, church) and not has_church_cfo_admin(user, church):
-            profile = resolve_own_member(user)
-            queryset = queryset.filter(member=profile) if profile else queryset.none()
+            queryset = queryset.filter(enrollment__in=CFOEnrollment.objects.filter(
+                own_enrollments_q(user),
+            ))
         params = self.request.query_params
         queryset = _apply_search(
             queryset, params.get('search'), ['student_name', 'course_name', 'validation_code']
