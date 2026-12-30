@@ -604,3 +604,55 @@ class ExportApiTests(TestCase):
 
         self.assertIn('Aviso Sem Escala Fictício', response.data['text'])
         self.assertIn('não precisa de escala', response.data['text'].lower())
+
+    def test_preview_shows_pending_acknowledgment_but_shared_text_and_pdf_omit_it(
+        self,
+    ):
+        actor = make_department_user(
+            'lider.ciencia.exporta@exemplo.invalid',
+            self.church,
+            self.media,
+            name='Liderança Ciência Exportação',
+        )
+        self.client.force_authenticate(actor)
+        ack_response = self.client.post(
+            f'/api/scheduling/activities/{self.media_activity.id}'
+            '/pending-acknowledgment/',
+            {'reason_category': 'TEAM_REORGANIZED'},
+            format='json',
+        )
+        self.assertEqual(
+            ack_response.status_code, status.HTTP_200_OK, ack_response.data,
+        )
+
+        preview = self._get(self.secretaria, PREVIEW_URL)
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        activity = next(
+            row for row in preview.data['activities']
+            if row['title'] == 'Culto da Noite Fictício'
+        )
+        self.assertNotEqual(activity['status_label'], 'Escala completa')
+        ack = activity['pending_acknowledgment']
+        self.assertTrue(ack['active'])
+        self.assertEqual(
+            ack['acknowledged_by_name'], 'Liderança Ciência Exportação',
+        )
+        self.assertIsNotNone(ack['acknowledged_at'])
+        self.assertEqual(ack['reason_category'], 'TEAM_REORGANIZED')
+
+        text = self._get(self.secretaria, TEXT_URL).data['text']
+        self.assertNotIn('Segue com pendências conhecidas', text)
+        self.assertNotIn('Liderança Ciência Exportação', text)
+
+        pdf_response = self._get(self.secretaria, PDF_URL)
+        self.assertEqual(pdf_response.status_code, status.HTTP_200_OK)
+        pdf_text, _reader = self._pdf_text(pdf_response)
+        plain = ' '.join(normalize(pdf_text).split())
+        self.assertNotIn('Segue com pendencias conhecidas', plain)
+        self.assertNotIn('Lideranca Ciencia Exportacao', plain)
+        # Outras atividades podem estar prontas; o bloco desta precisa manter
+        # o status real mesmo com ciência registrada.
+        target_block = plain.split('Culto da Noite Ficticio', 1)[1]
+        target_block = target_block.split('Semana 3', 1)[0]
+        self.assertNotIn('Escala completa', target_block)
+        self.assertIn('Falta 1 confirmacao', target_block)

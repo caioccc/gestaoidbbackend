@@ -63,7 +63,11 @@ class BusinessErrorEnvelopeTests(TestCase):
         (exceptions.TimeConflict, 409, 'scheduling.time_conflict'),
         (exceptions.ScaleNotPublished, 422, 'scheduling.scale_not_published'),
         (exceptions.AbsenceAlreadyOpen, 409, 'scheduling.absence_already_open'),
-        (exceptions.CoverageClosed, 409, 'scheduling.coverage_closed'),
+        (
+            exceptions.NoPendingToAcknowledge,
+            409,
+            'scheduling.no_pending_to_acknowledge',
+        ),
         (exceptions.ReasonForbidden, 403, 'scheduling.reason_forbidden'),
         (exceptions.ExportStale, 409, 'scheduling.export_stale'),
         (exceptions.ActiveChurchRequired, 400, 'scheduling.active_church_required'),

@@ -21,8 +21,6 @@ from scheduling.models import (
     ActivityServiceRole,
     Collaborator,
     CollaboratorFunction,
-    Coverage,
-    CoverageInvite,
     Department,
     DepartmentFunction,
     DepartmentRole,
@@ -66,8 +64,14 @@ class SchedulingSettingsModelTests(TestCase):
         self.assertEqual(settings.footer_message, '')
         self.assertEqual(settings.contact_text, '')
         self.assertTrue(settings.confirmation_required_default)
-        self.assertTrue(settings.substitution_approval_required_default)
-        self.assertFalse(settings.allow_admin_technician_reason_access)
+        self.assertNotIn(
+            'substitution_approval_required_default',
+            {field.name for field in SchedulingSettings._meta.fields},
+        )
+        self.assertNotIn(
+            'allow_admin_technician_reason_access',
+            {field.name for field in SchedulingSettings._meta.fields},
+        )
 
     def test_for_church_is_idempotent(self):
         first = SchedulingSettings.for_church(self.church)
@@ -130,7 +134,6 @@ class SectorAndDepartmentModelTests(TestCase):
         SchedulingSettings.for_church(self.church)
         SchedulingSettings.objects.filter(church=self.church).update(
             confirmation_required_default=False,
-            substitution_approval_required_default=False,
         )
 
         inherited = make_department(self.church, name='Som')
@@ -138,13 +141,14 @@ class SectorAndDepartmentModelTests(TestCase):
             self.church,
             name='Recepção',
             confirmation_required=True,
-            substitution_approval_required=True,
         )
 
         self.assertFalse(inherited.confirmation_required)
-        self.assertFalse(inherited.substitution_approval_required)
         self.assertTrue(explicit.confirmation_required)
-        self.assertTrue(explicit.substitution_approval_required)
+        self.assertNotIn(
+            'substitution_approval_required',
+            {field.name for field in Department._meta.fields},
+        )
 
     def test_department_links_ministry_areas(self):
         area = MinistryArea.objects.create(church=self.church, name='Coral')
@@ -543,7 +547,7 @@ class ParticipationModelTests(TestCase):
             mismatched.full_clean()
 
 
-class AbsenceAndCoverageModelTests(TestCase):
+class AbsenceNoticeModelTests(TestCase):
     def setUp(self):
         self.church = make_scheduling_church()
         self.activity = make_activity(self.church)
@@ -580,42 +584,19 @@ class AbsenceAndCoverageModelTests(TestCase):
             with transaction.atomic():
                 AbsenceNotice.objects.create(participation=self.participation)
 
-    def test_coverage_defaults_choices_and_one_to_one(self):
-        notice = AbsenceNotice.objects.create(participation=self.participation)
-        coverage = Coverage.objects.create(absence_notice=notice)
+    def test_absence_notice_removed_unused_fields(self):
+        field_names = {field.name for field in AbsenceNotice._meta.fields}
+        for removed in ('deadline', 'acknowledged_by', 'acknowledged_at'):
+            self.assertNotIn(removed, field_names)
+        self.assertIn(AbsenceNotice.Status.ACKNOWLEDGED, AbsenceNotice.Status)
 
-        self.assertEqual(coverage.status, Coverage.Status.OPEN)
-        self.assertIsNone(coverage.substitute_participation)
-        self.assertIsNone(coverage.substitute_collaborator)
-        self.assertEqual(
-            set(Coverage.Status.values),
-            {
-                'OPEN',
-                'INVITED',
-                'ACCEPTED',
-                'APPROVED',
-                'SUBSTITUTED',
-                'NO_REPLACEMENT',
-                'CANCELLED',
-            },
-        )
+    def test_coverage_models_were_removed(self):
+        from django.apps import apps
 
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                Coverage.objects.create(absence_notice=notice)
-
-    def test_coverage_invite_is_unique(self):
-        notice = AbsenceNotice.objects.create(participation=self.participation)
-        coverage = Coverage.objects.create(absence_notice=notice)
-        CoverageInvite.objects.create(
-            coverage=coverage, collaborator=self.collaborator,
-        )
-
-        with self.assertRaises(IntegrityError):
-            with transaction.atomic():
-                CoverageInvite.objects.create(
-                    coverage=coverage, collaborator=self.collaborator,
-                )
+        with self.assertRaises(LookupError):
+            apps.get_model('scheduling', 'Coverage')
+        with self.assertRaises(LookupError):
+            apps.get_model('scheduling', 'CoverageInvite')
 
 
 class LegacyAndExportModelTests(TestCase):

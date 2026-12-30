@@ -30,8 +30,6 @@ from scheduling.models import (
     ActivityServiceRole,
     Collaborator,
     CollaboratorFunction,
-    Coverage,
-    CoverageInvite,
     DepartmentAssignment,
     DepartmentFunction,
     DepartmentRole,
@@ -373,10 +371,9 @@ class CollaboratorPermanentDeletionTests(PermanentDeletionBase):
             collaborator,
             status=Participation.Status.CONFIRMED,
         )
-        notice = AbsenceNotice.objects.create(participation=participation)
-        coverage = Coverage.objects.create(absence_notice=notice)
-        invite = CoverageInvite.objects.create(
-            coverage=coverage, collaborator=collaborator,
+        notice = AbsenceNotice.objects.create(
+            participation=participation,
+            reason_text='Motivo fictício que permanece no histórico.',
         )
         self.client.force_authenticate(self.media_leader)
 
@@ -394,9 +391,6 @@ class CollaboratorPermanentDeletionTests(PermanentDeletionBase):
             participation.collaborator_name, 'Cadastro Manual Fictício',
         )
         self.assertTrue(AbsenceNotice.objects.filter(pk=notice.id).exists())
-        invite.refresh_from_db()
-        self.assertIsNone(invite.collaborator_id)
-        self.assertEqual(invite.collaborator_name, 'Cadastro Manual Fictício')
         event = AuditEvent.objects.filter(
             action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
             entity_type=AuditEvent.EntityType.DEPARTMENT,

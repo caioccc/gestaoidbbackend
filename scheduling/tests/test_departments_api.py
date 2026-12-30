@@ -704,7 +704,6 @@ class DepartmentCreateTests(TestCase):
         make_settings(
             self.church,
             confirmation_required_default=False,
-            substitution_approval_required_default=False,
         )
         self.client.force_authenticate(self.secretaria)
 
@@ -721,7 +720,7 @@ class DepartmentCreateTests(TestCase):
         self.assertTrue(response.data['can_manage'])
         self.assertEqual(response.data['planning_period'], 'FORTNIGHT')
         self.assertFalse(response.data['confirmation_required'])
-        self.assertFalse(response.data['substitution_approval_required'])
+        self.assertNotIn('substitution_approval_required', response.data)
         department = Department.objects.get(pk=response.data['id'])
         self.assertEqual(department.church_id, self.church.id)
         self.assertEqual(department.name, 'Acolhimento')
@@ -749,7 +748,6 @@ class DepartmentCreateTests(TestCase):
                 'sector': sector.id,
                 'planning_period': 'MONTH',
                 'confirmation_required': True,
-                'substitution_approval_required': True,
                 'ministry_areas': [area.id],
             },
             format='json',
@@ -760,7 +758,7 @@ class DepartmentCreateTests(TestCase):
         self.assertEqual(department.sector_id, sector.id)
         self.assertEqual(department.planning_period, 'MONTH')
         self.assertTrue(department.confirmation_required)
-        self.assertTrue(department.substitution_approval_required)
+        self.assertNotIn('substitution_approval_required', response.data)
         self.assertEqual(list(department.ministry_areas.all()), [area])
 
     def test_nome_duplicado_case_insensitive_e_recusado(self):

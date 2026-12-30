@@ -17,7 +17,6 @@ from scheduling.models import (
     Participation,
     Scale,
     ScaleSection,
-    SchedulingSettings,
 )
 from scheduling.permissions import (
     can_manage_schedule,
@@ -288,30 +287,27 @@ class SchedulingScopeTests(TestCase):
             reason_text='Compromisso pessoal fictício',
         )
 
-    def test_can_view_reason_follows_the_permission_matrix(self):
+    def test_can_view_reason_follows_management_scope(self):
         notice = self._make_absence(self.media)
 
         self.assertTrue(can_view_reason(self.leader, notice))
         self.assertFalse(can_view_reason(self.coordinator, notice))
         self.assertTrue(can_view_reason(self.pastor, notice))
-        self.assertFalse(can_view_reason(self.secretaria, notice))
-        self.assertFalse(can_view_reason(self.admin_tecnico, notice))
+        self.assertTrue(can_view_reason(self.secretaria, notice))
+        self.assertTrue(can_view_reason(self.admin_tecnico, notice))
         self.assertTrue(can_view_reason(self.admin, notice))
         self.assertFalse(can_view_reason(self.volunteer, notice))
         self.assertFalse(can_view_reason(self.outsider_pastor, notice))
 
-    def test_admin_tecnico_reason_access_requires_church_authorization(self):
-        notice = self._make_absence(self.media)
-        settings = SchedulingSettings.for_church(self.church)
+    def test_reason_access_requires_no_special_church_flag(self):
+        from django.apps import apps
 
-        self.assertFalse(can_view_reason(self.admin_tecnico, notice))
-
-        settings.allow_admin_technician_reason_access = True
-        settings.save(update_fields=[
-            'allow_admin_technician_reason_access', 'updated_at',
-        ])
-
-        self.assertTrue(can_view_reason(self.admin_tecnico, notice))
+        settings_fields = {
+            field.name
+            for field in apps.get_model('scheduling', 'SchedulingSettings')
+            ._meta.fields
+        }
+        self.assertNotIn('allow_admin_technician_reason_access', settings_fields)
 
     def test_sector_scope_grants_reason_access_for_its_departments(self):
         notice = self._make_absence(self.sound)
@@ -319,17 +315,7 @@ class SchedulingScopeTests(TestCase):
         self.assertTrue(can_view_reason(self.sector_leader, notice))
         self.assertFalse(can_view_reason(self.leader, notice))
 
-    def test_secretaria_views_reason_only_with_own_department_scope(self):
-        secretaria_leader = make_department_user(
-            'secretaria.lider@exemplo.invalid',
-            self.church,
-            self.media,
-            role=DepartmentRole.Role.COORDINATOR,
-        )
-        secretaria_leader.church_memberships.update(
-            role=ChurchMembership.Role.SECRETARIA,
-        )
+    def test_secretaria_views_reason_as_church_management(self):
         notice = self._make_absence(self.media)
 
-        self.assertTrue(can_view_reason(secretaria_leader, notice))
-        self.assertFalse(can_view_reason(self.secretaria, notice))
+        self.assertTrue(can_view_reason(self.secretaria, notice))

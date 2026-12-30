@@ -1,10 +1,10 @@
-"""Testes de privacidade do motivo da ausência (T083).
+"""Testes de privacidade do motivo da ausência (T083/T106).
 
-Regra decidida em 2026-12-21: o motivo é opcional, informado pela liderança no
-registro, visível à coordenação do departamento e ao Pastor; o Admin Técnico
-só acessa com `allow_admin_technician_reason_access`; colegas não veem; toda
-leitura/negativa é auditada; o motivo nunca vai para logs, exportações,
-auditoria ou notificações de colegas.
+Revisão de 2026-12-27: o motivo é opcional e visível somente a quem gerencia
+o escopo da vaga/unidade (incluindo a gestão da igreja, sem autorização
+especial por perfil); colegas/voluntário não veem; toda leitura/negativa é
+auditada; o motivo nunca vai para logs, listagens, exportações, auditoria ou
+notificações de colegas.
 """
 import logging
 from datetime import date, time
@@ -43,7 +43,6 @@ from scheduling.tests.factories import (
     make_department_user,
     make_function,
     make_scheduling_church,
-    make_settings,
     make_team,
 )
 
@@ -181,35 +180,19 @@ class AbsencePrivacyTests(TestCase):
         )
         self.client = APIClient()
 
-    def test_motivo_visivel_para_coordenacao_e_pastor(self):
+    def test_motivo_visivel_para_quem_gerencia_o_escopo(self):
         for notice in (self.notice, self.group_notice):
             self.assertTrue(can_view_reason(self.pastor, notice))
+            self.assertTrue(can_view_reason(self.secretaria, notice))
+            self.assertTrue(can_view_reason(self.admin_tecnico, notice))
+            self.assertTrue(can_view_reason(self.admin, notice))
         self.assertTrue(can_view_reason(self.media_leader, self.notice))
         self.assertTrue(can_view_reason(self.worship_leader, self.group_notice))
         self.assertFalse(can_view_reason(self.worship_leader, self.notice))
         self.assertFalse(can_view_reason(self.media_leader, self.group_notice))
-        self.assertFalse(can_view_reason(self.secretaria, self.notice))
         self.assertFalse(can_view_reason(self.volunteer, self.notice))
-        self.assertFalse(can_view_reason(self.admin_tecnico, self.notice))
-        self.assertFalse(can_view_reason(self.admin_tecnico, self.group_notice))
-        self.assertTrue(can_view_reason(self.admin, self.notice))
 
-    def test_admin_tecnico_acessa_somente_com_autorizacao_e_audita(self):
-        with self.assertRaises(ReasonForbidden):
-            absence_notice_reason_payload(self.notice, self.admin_tecnico)
-        denied = AuditEvent.objects.get(
-            action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
-            actor=self.admin_tecnico,
-            entity_type=AuditEvent.EntityType.ABSENCE,
-            entity_id=self.notice.id,
-        )
-        self.assertEqual(denied.result, AuditEvent.Result.DENIED)
-        self.assertEqual(denied.metadata, {'reason_code': 'reason_forbidden'})
-        self.assertNotIn(REASON, str(denied.metadata))
-
-        make_settings(
-            self.church, allow_admin_technician_reason_access=True,
-        )
+    def test_gestao_da_igreja_le_e_audita_o_motivo_sem_flag_especial(self):
         payload = absence_notice_reason_payload(
             self.notice, self.admin_tecnico,
         )
@@ -334,6 +317,13 @@ class AbsencePrivacyTests(TestCase):
             )
             self.assertEqual(detail.status_code, status.HTTP_200_OK)
             self.assertNotIn(REASON, str(detail.data))
+
+            notices = self.client.get(
+                '/api/scheduling/absence-notices/',
+                {'status': 'OPEN'},
+            )
+            self.assertEqual(notices.status_code, status.HTTP_200_OK)
+            self.assertNotIn(REASON, str(notices.data))
         finally:
             root.removeHandler(handler)
             root.setLevel(previous_level)

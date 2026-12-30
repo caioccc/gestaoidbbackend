@@ -33,7 +33,7 @@ MONTH = '2026-12'
 OVERVIEW_URL = '/api/scheduling/overview/'
 
 STATUS_LABELS = {
-    'READY': 'Tudo pronto',
+    'READY': 'Escala completa',
     'OPEN_SLOTS': 'Falta 1 pessoa',
     'PENDING_CONFIRMATION': 'Falta 1 confirmação',
     'NO_SCALE': 'Não precisa de escala',
@@ -714,11 +714,11 @@ class OverviewApiTests(TestCase):
             leader_row['departments'][0]['status'], 'READY',
         )
         self.assertEqual(
-            leader_row['departments'][0]['status_label'], 'Tudo pronto',
+            leader_row['departments'][0]['status_label'], 'Escala completa',
         )
         scoped_row = scoped_response.data['activities'][0]
         self.assertEqual(
-            scoped_row['departments'][0]['status_label'], 'Tudo pronto',
+            scoped_row['departments'][0]['status_label'], 'Escala completa',
         )
 
     def test_department_scope_param_filters_and_requires_permission(self):
@@ -781,4 +781,75 @@ class OverviewApiTests(TestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(
             response.data['code'], 'scheduling.active_church_required',
+        )
+
+    def test_pending_acknowledgment_is_visible_and_invalidated_without_hiding_status(
+        self,
+    ):
+        activity = self._activity(13, 'Culto com Ciência')
+        self._add_position(activity, self.media, self.photography)
+        scale = Scale.objects.get(activity=activity)
+        scale.status = Scale.Status.PUBLISHED
+        scale.version = 2
+        scale.save(update_fields=['status', 'version'])
+
+        self.client.force_authenticate(self.leader)
+        ack_response = self.client.post(
+            f'/api/scheduling/activities/{activity.id}/pending-acknowledgment/',
+            {'reason_category': 'NO_SUBSTITUTE'},
+            format='json',
+        )
+        self.assertEqual(
+            ack_response.status_code, status.HTTP_200_OK, ack_response.data,
+        )
+
+        response = self._get(self.secretaria)
+        row = next(
+            item for item in response.data['activities']
+            if item['id'] == activity.id
+        )
+        self.assertEqual(row['status'], 'OPEN_SLOTS')
+        self.assertEqual(row['status_label'], 'Falta 1 pessoa')
+        self.assertNotEqual(row['status_label'], 'Escala completa')
+        ack = row['pending_acknowledgment']
+        self.assertTrue(ack['active'])
+        self.assertEqual(
+            ack['acknowledged_by_name'], self.leader.name,
+        )
+        self.assertIsNotNone(ack['acknowledged_at'])
+        self.assertEqual(ack['reason_category'], 'NO_SUBSTITUTE')
+        self.assertIsNone(ack['invalidated_at'])
+        self.assertEqual(ack['invalidated_reason'], '')
+        self.assertTrue(row['can_acknowledge_pending'])
+
+        scale.version = 3
+        scale.save(update_fields=['version'])
+        invalidated = self._get(self.secretaria)
+        invalidated_row = next(
+            item for item in invalidated.data['activities']
+            if item['id'] == activity.id
+        )
+        self.assertEqual(invalidated_row['status'], 'OPEN_SLOTS')
+        self.assertEqual(
+            invalidated_row['status_label'], 'Falta 1 pessoa',
+        )
+        self.assertFalse(
+            invalidated_row['pending_acknowledgment']['active'],
+        )
+        self.assertIsNotNone(
+            invalidated_row['pending_acknowledgment']['invalidated_at'],
+        )
+        self.assertEqual(
+            invalidated_row['pending_acknowledgment']['invalidated_reason'],
+            'new_version',
+        )
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                action=(
+                    AuditEvent.Action
+                    .SCHEDULE_PENDING_ACKNOWLEDGMENT_INVALIDATED
+                ),
+                entity_type=AuditEvent.EntityType.ACTIVITY,
+                entity_id=activity.id,
+            ).exists(),
         )
