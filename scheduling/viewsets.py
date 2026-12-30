@@ -14,6 +14,8 @@ from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+import re
+
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -116,6 +118,7 @@ from scheduling.serializers import (
     ParticipationStatusSerializer,
     PendingAcknowledgmentResponseSerializer,
     PendingAcknowledgmentWriteSerializer,
+    ScaleCopyWriteSerializer,
     ScaleSerializer,
     ScaleWriteSerializer,
     SectorSerializer,
@@ -126,6 +129,7 @@ from scheduling.services.activity_time import activity_has_occurred
 from scheduling.services import members as member_service
 from scheduling.services.audit import record_scope_denied
 from scheduling.services import pending as pending_service
+from scheduling.services import scale_copy as scale_copy_service
 from scheduling.services import scales as scale_service
 from scheduling.services.alerts import (
     build_activity_detail,
@@ -842,62 +846,78 @@ class ActivityViewSet(viewsets.GenericViewSet):
         source = get_object_or_404(
             Activity, pk=source_activity_id, church=church,
         )
-        source_scale = Scale.objects.filter(activity=source).first()
-        manage_scope = get_activity_scale_scope(request.user, activity)
-        if source_scale is not None:
-            copy_ids = set(
-                source_scale.sections.values_list(
-                    'department_id', flat=True,
-                ),
-            ) & set(manage_scope.keys())
-            if not copy_ids:
-                audit.record_event(
-                    action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
-                    result=AuditEvent.Result.DENIED,
-                    actor=request.user,
-                    church=church,
-                    entity_type=AuditEvent.EntityType.ACTIVITY,
-                    entity_id=source.id,
-                    metadata={'reason_code': 'scope_denied'},
-                    request=request,
-                )
-                raise ScopeDenied()
-            require_scale_manage(
-                request.user,
-                activity,
-                department_ids=copy_ids,
-                request=request,
-            )
-        elif not manage_scope:
-            audit.record_event(
-                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
-                result=AuditEvent.Result.DENIED,
-                actor=request.user,
-                church=church,
-                entity_type=AuditEvent.EntityType.ACTIVITY,
-                entity_id=source.id,
-                metadata={'reason_code': 'scope_denied'},
-                request=request,
-            )
-            raise ScopeDenied()
-        _require_activity_not_occurred(activity)
+        serializer = ScaleCopyWriteSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
         scope_args = _scale_scope_args(
             request.user,
             church,
             self._scoped_department_ids(),
             activity=activity,
         )
-        payload = scale_service.copy_scale(
-            activity,
-            source,
-            request.user,
-            request=request,
-            **scope_args,
-        )
+        try:
+            payload = scale_copy_service.copy_scale(
+                activity,
+                source,
+                request.user,
+                request=request,
+                include_people=data.get('include_people', True),
+                selection=data.get('selection'),
+                **scope_args,
+            )
+        except ScopeDenied:
+            scale_copy_service.record_copy_denied(
+                request.user, activity, request,
+            )
+            raise
         payload['can_reorder_groups'] = can_reorder_activity_groups(
             request.user, activity,
         )
         return Response(ScaleSerializer(payload).data)
+
+    @action(detail=True, methods=['get'], url_path='scale/copy-preview')
+    def scale_copy_preview(self, request, pk=None):
+        activity = self.get_object()
+        raw_include = request.query_params.get('include_people', 'true')
+        if raw_include.lower() not in ('true', 'false', '1', '0'):
+            raise ValidationError({
+                'include_people': 'Use true ou false.',
+            })
+        include_people = raw_include.lower() in ('true', '1')
+        source_ref = request.query_params.get('source') or 'latest'
+        try:
+            payload = scale_copy_service.copy_preview(
+                activity,
+                request.user,
+                source_ref=source_ref,
+                include_people=include_people,
+                request=request,
+            )
+        except ScopeDenied:
+            scale_copy_service.record_copy_denied(
+                request.user, activity, request,
+            )
+            raise
+        return Response(payload)
+
+    @action(detail=True, methods=['get'], url_path='scale/copy-candidates')
+    def scale_copy_candidates(self, request, pk=None):
+        activity = self.get_object()
+        month = request.query_params.get('month') or None
+        if month and not re.match(r'^\d{4}-(0[1-9]|1[0-2])$', month):
+            raise ValidationError({
+                'month': 'Informe o mês no formato AAAA-MM.',
+            })
+        try:
+            payload = scale_copy_service.copy_candidates(
+                activity, request.user, month=month,
+            )
+        except ScopeDenied:
+            scale_copy_service.record_copy_denied(
+                request.user, activity, request,
+            )
+            raise
+        return Response(payload)
 
 
 class _ExportBaseView(APIView):

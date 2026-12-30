@@ -165,3 +165,49 @@ class DepartmentMustBeInactive(SchedulingError):
     default_message = (
         'Desative o departamento antes de excluí-lo definitivamente.'
     )
+
+
+class NoPreviousScale(SchedulingError):
+    status_code = status.HTTP_200_OK
+    code = 'scheduling.no_previous_scale'
+    default_message = (
+        'Ainda não há uma escala anterior deste departamento para repetir. '
+        'Monte a primeira do zero.'
+    )
+
+
+class SourceHasNoScale(SchedulingError):
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    code = 'scheduling.source_has_no_scale'
+    default_message = (
+        'A atividade de origem ainda não tem escala para copiar.'
+    )
+
+
+class SourceNotPrevious(SchedulingError):
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    code = 'scheduling.source_not_previous'
+    default_message = 'Escolha uma atividade anterior a esta para copiar.'
+
+
+class NothingToCopy(SchedulingError):
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    code = 'scheduling.nothing_to_copy'
+    default_message = (
+        'Não há nada para copiar com a seleção atual. '
+        'Tudo o que foi escolhido já está na escala ou foi pulado.'
+    )
+
+
+class ActivityCancelled(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.activity_cancelled'
+    default_message = (
+        'Esta atividade foi cancelada e não participa da cópia de escala.'
+    )
+
+
+class ActivityNotRequiringScale(SchedulingError):
+    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY
+    code = 'scheduling.activity_not_requiring_scale'
+    default_message = 'Esta atividade não precisa de escala.'

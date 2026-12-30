@@ -2913,6 +2913,10 @@ AUDIT_METADATA_ALLOWED_KEYS = frozenset({
     'recipient_phone_masked',
     'attempts',
     'max_attempts',
+    # Reuso de escala: ID interno da origem, contagem e booleano, sem PII.
+    'source_activity_id',
+    'include_people',
+    'skipped_count',
 })
 
 

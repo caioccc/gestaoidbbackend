@@ -1461,6 +1461,28 @@ class ScaleServiceRoleSerializer(serializers.Serializer):
     )
 
 
+class ScaleCopySelectionSerializer(serializers.Serializer):
+    team_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, default=list,
+    )
+    unassigned_department_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, default=list,
+    )
+    department_assignment_ids = serializers.ListField(
+        child=serializers.IntegerField(), required=False, default=list,
+    )
+    service_role_names = serializers.ListField(
+        child=serializers.CharField(), required=False, default=list,
+    )
+
+
+class ScaleCopyWriteSerializer(serializers.Serializer):
+    include_people = serializers.BooleanField(required=False, default=True)
+    selection = ScaleCopySelectionSerializer(
+        required=False, allow_null=True, default=None,
+    )
+
+
 class ScaleSerializer(serializers.Serializer):
     id = serializers.IntegerField(allow_null=True)
     activity = serializers.IntegerField()
@@ -1482,6 +1504,9 @@ class ScaleSerializer(serializers.Serializer):
     official_url = serializers.CharField(
         required=False, allow_blank=True,
     )
+    source = serializers.JSONField(required=False)
+    applied = serializers.JSONField(required=False)
+    skipped = serializers.JSONField(required=False)
 
 
 

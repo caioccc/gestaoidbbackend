@@ -19,6 +19,10 @@ ALLOWED_METADATA_KEYS = frozenset({
     'channel',
     'count',
     'scope_type',
+    # Reuso de escala: apenas IDs internos, contagens e booleano, sem PII.
+    'source_activity_id',
+    'include_people',
+    'skipped_count',
 })
 
 FORBIDDEN_METADATA_KEYS = frozenset({
