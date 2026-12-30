@@ -3035,8 +3035,14 @@ class AuditEvent(models.Model):
             'Presença confirmada pelo líder',
         )
         ABSENCE_NOTICED = 'ABSENCE_NOTICED', 'Ausência avisada'
-        COVERAGE_INVITED = 'COVERAGE_INVITED', 'Convite de cobertura enviado'
-        COVERAGE_CLOSED = 'COVERAGE_CLOSED', 'Cobertura encerrada'
+        SCHEDULE_PENDING_ACKNOWLEDGED = (
+            'SCHEDULE_PENDING_ACKNOWLEDGED',
+            'Ciência de pendências registrada',
+        )
+        SCHEDULE_PENDING_ACKNOWLEDGMENT_INVALIDATED = (
+            'SCHEDULE_PENDING_ACKNOWLEDGMENT_INVALIDATED',
+            'Ciência de pendências invalidada',
+        )
         SCHEDULE_EXPORTED = 'SCHEDULE_EXPORTED', 'Escala exportada'
         SCHEDULE_SCOPE_CHANGED = 'SCHEDULE_SCOPE_CHANGED', 'Escopo alterado'
         SCHEDULE_REASON_VIEWED = 'SCHEDULE_REASON_VIEWED', 'Motivo consultado'
@@ -3059,7 +3065,6 @@ class AuditEvent(models.Model):
         GROUP_ASSIGNMENT = 'GROUP_ASSIGNMENT', 'Grupo escalado'
         DEPARTMENT_ASSIGNMENT = 'DEPARTMENT_ASSIGNMENT', 'Departamento escalado'
         ABSENCE = 'ABSENCE', 'Ausência'
-        COVERAGE = 'COVERAGE', 'Cobertura'
         SCOPE = 'SCOPE', 'Escopo'
         EXPORT = 'EXPORT', 'Exportação'
         NONE = 'NONE', 'Nenhum'
@@ -3094,7 +3099,7 @@ class AuditEvent(models.Model):
         'ID da igreja (snapshot)', null=True, blank=True,
     )
     action = models.CharField(
-        'Ação', max_length=40, choices=Action.choices,
+        'Ação', max_length=64, choices=Action.choices,
     )
     result = models.CharField(
         'Resultado', max_length=10, choices=Result.choices,

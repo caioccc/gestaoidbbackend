@@ -25,9 +25,12 @@ from scheduling.models import (
     DepartmentAssignment,
     GroupAssignment,
     Participation,
+    PendingAcknowledgment,
     Scale,
     ScaleGroupOrder,
 )
+from scheduling.services import pending as pending_service
+from scheduling.services.activity_time import activity_has_occurred
 from scheduling.services.calendar import month_range, sync_month
 from scheduling.services.order import (
     compute_moment_order,
@@ -36,7 +39,7 @@ from scheduling.services.order import (
 )
 
 STATUS_LABELS = {
-    'READY': 'Tudo pronto',
+    'READY': 'Escala completa',
     'OPEN_SLOTS': 'Falta 1 pessoa',
     'PENDING_CONFIRMATION': 'Falta 1 confirmação',
     'NO_SCALE': 'Não precisa de escala',
@@ -218,6 +221,34 @@ def service_role_target_type(service_role):
     return 'MANUAL'
 
 
+def service_role_is_visitor(service_role):
+    """Pessoa da função de culto marcada como visitante.
+
+    Vale para membro no estágio Visitante, para nome manual (pessoa sem
+    cadastro no diretório, como um preletor visitante) e para o responsável
+    assignado quando ele está no estágio Visitante.
+    """
+    from accounts.models import Member
+
+    if service_role.member_id and service_role.member is not None:
+        return (
+            service_role.member.lifecycle_stage
+            == Member.LifecycleStage.VISITOR
+        )
+    if service_role.assigned_member_id and service_role.assigned_member:
+        return (
+            service_role.assigned_member.lifecycle_stage
+            == Member.LifecycleStage.VISITOR
+        )
+    return bool(
+        (service_role.manual_name or '').strip()
+        and not service_role.member_id
+        and not service_role.team_id
+        and not service_role.team_name
+        and not service_role.department_id
+    )
+
+
 def service_role_has_responsible(service_role):
     """Função de culto com pessoa, grupo, departamento ou nome responsável.
 
@@ -315,7 +346,10 @@ def _group_assignment_row(
     can_update_status = False
     if user is not None and getattr(user, 'is_authenticated', False):
         from scheduling.permissions import can_manage_group_assignment
-        can_update_status = can_manage_group_assignment(user, assignment)
+        can_update_status = (
+            can_manage_group_assignment(user, assignment)
+            and not activity_has_occurred(assignment.scale.activity)
+        )
     return {
         'id': assignment.id,
         'team': assignment.team_id,
@@ -339,8 +373,9 @@ def _department_assignment_row(
     can_update_status = False
     if user is not None and getattr(user, 'is_authenticated', False):
         from scheduling.permissions import can_manage_department_assignment
-        can_update_status = can_manage_department_assignment(
-            user, assignment,
+        can_update_status = (
+            can_manage_department_assignment(user, assignment)
+            and not activity_has_occurred(assignment.scale.activity)
         )
     return {
         'id': assignment.id,
@@ -476,6 +511,7 @@ def _department_row(
 ):
     """Situação e cobertura de um departamento em uma atividade."""
     user = getattr(request, 'user', None) if request is not None else None
+    occurred = activity_has_occurred(activity)
     use_position_scope = (
         user is not None
         and getattr(user, 'is_authenticated', False)
@@ -532,6 +568,8 @@ def _department_row(
         )
         if not use_position_scope:
             position_can_update = None
+        elif occurred:
+            position_can_update = False
         elif full_person_scope:
             position_can_update = True
         else:
@@ -749,6 +787,17 @@ def _load_context(activities):
 
     participations_by_position = _participations_by_position(participations)
 
+    pending_acks_latest = {}
+    pending_acks_active = {}
+    for ack in (
+        PendingAcknowledgment.objects.filter(activity_id__in=activity_ids)
+        .select_related('acknowledged_by')
+        .order_by('acknowledged_at', 'id')
+    ):
+        pending_acks_latest[ack.activity_id] = ack
+        if ack.active:
+            pending_acks_active[ack.activity_id] = ack
+
     return {
         'scales': scales,
         'positions_by_activity': positions_by_activity,
@@ -761,6 +810,8 @@ def _load_context(activities):
         'group_orders_by_scale': group_orders_by_scale,
         'order_items_by_scale': order_items_by_scale,
         'participations_by_position': participations_by_position,
+        'pending_acks_latest': pending_acks_latest,
+        'pending_acks_active': pending_acks_active,
     }
 
 
@@ -882,6 +933,7 @@ def _build_row(activity, context, department_ids=None, request=None):
         activity, all_department_rows, service_roles,
     )
     status = _activity_status(activity, all_department_rows, event_attention)
+    occurred = activity_has_occurred(activity)
 
     if department_ids is not None:
         visible_ids = set(department_ids)
@@ -916,6 +968,7 @@ def _build_row(activity, context, department_ids=None, request=None):
             'presentation_order': role_order_map.get(role.id),
             'person': service_role_label(role),
             'has_responsible': service_role_has_responsible(role),
+            'is_visitor': service_role_is_visitor(role),
             'in_worship_order': role.in_worship_order,
             'member_photo_url': member_photo_url(
                 role.member if role.member_id else None, request,
@@ -953,7 +1006,7 @@ def _build_row(activity, context, department_ids=None, request=None):
     if scale is not None and scale.updated_at > updated_at:
         updated_at = scale.updated_at
 
-    return {
+    row = {
         'id': activity.id,
         'date': activity.occurrence_date.isoformat(),
         'start_time': (
@@ -971,6 +1024,7 @@ def _build_row(activity, context, department_ids=None, request=None):
         'requires_scale': activity.requires_scale,
         'source': activity.source,
         'lifecycle': activity.status,
+        'has_occurred': occurred,
         'status': status,
         'status_label': status_label_for(status, coverage, event_attention),
         'coverage': coverage,
@@ -992,6 +1046,48 @@ def _build_row(activity, context, department_ids=None, request=None):
         ),
         'updated_at': iso_utc(updated_at),
     }
+    actor = None
+    if request is not None:
+        user = getattr(request, 'user', None)
+        if user is not None and getattr(user, 'is_authenticated', False):
+            actor = user
+    active_acks = context.setdefault('pending_acks_active', {})
+    latest_acks = context.setdefault('pending_acks_latest', {})
+    active_ack = active_acks.get(activity.id)
+    latest_ack = latest_acks.get(activity.id)
+    pending_row = {
+        'lifecycle': row['lifecycle'],
+        'requires_scale': row['requires_scale'],
+        'scale': row['scale'],
+        'departments': all_department_rows,
+    }
+    active_ack, latest_ack, pending_summary, _fingerprint = (
+        pending_service.sync_pending_acknowledgment(
+            activity, pending_row, active_ack, latest_ack,
+            actor=actor, request=request,
+        )
+    )
+    if active_ack is not None:
+        active_acks[activity.id] = active_ack
+    else:
+        active_acks.pop(activity.id, None)
+    if latest_ack is not None:
+        latest_acks[activity.id] = latest_ack
+    row['pending_acknowledgment'] = (
+        pending_service.pending_acknowledgment_payload(latest_ack)
+    )
+    can_acknowledge = False
+    if (
+        actor is not None
+        and pending_summary['has_pending']
+        and not occurred
+    ):
+        from scheduling.permissions import can_manage_pending_acknowledgment
+        can_acknowledge = can_manage_pending_acknowledgment(
+            actor, activity,
+        )
+    row['can_acknowledge_pending'] = can_acknowledge
+    return row
 
 def load_activity_rows(activities, department_ids=None, request=None):
     """Linhas ricas (com vagas e pessoas) para a visão, export e detalhe."""
@@ -1079,6 +1175,7 @@ def _overview_activity(row):
         'requires_scale': row['requires_scale'],
         'source': row['source'],
         'lifecycle': row['lifecycle'],
+        'has_occurred': row.get('has_occurred', False),
         'status': row['status'],
         'status_label': row['status_label'],
         'coverage': row['coverage'],
@@ -1124,6 +1221,7 @@ def _overview_activity(row):
                 'has_responsible': role.get(
                     'has_responsible', bool(role['person']),
                 ),
+                'is_visitor': role.get('is_visitor', False),
                 'in_worship_order': role.get('in_worship_order', True),
                 'member_photo_url': role.get('member_photo_url'),
                 'assigned_member_photo_url': role.get(
@@ -1144,6 +1242,10 @@ def _overview_activity(row):
             for role in row['service_roles']
         ],
         'order_items': row.get('order_items', []),
+        'pending_acknowledgment': row.get('pending_acknowledgment'),
+        'can_acknowledge_pending': row.get(
+            'can_acknowledge_pending', False,
+        ),
         'attention': row['attention'],
         'location': row['location'],
         'description': row['description'],
@@ -1221,7 +1323,10 @@ def build_overview(
     summary = {
         'activities': len(rows),
         'attention': sum(
-            1 for row in rows if row['status'] in ATTENTION_STATUSES
+            1 for row in rows
+            if row['status'] in ATTENTION_STATUSES
+            and not row.get('has_occurred')
+            and not (row.get('pending_acknowledgment') or {}).get('active')
         ),
         'ready': sum(1 for row in rows if row['status'] == READY),
     }
@@ -1310,6 +1415,7 @@ def build_activity_detail(activity, department_ids=None, request=None):
         'requires_scale': row['requires_scale'],
         'source': row['source'],
         'lifecycle': row['lifecycle'],
+        'has_occurred': row.get('has_occurred', False),
         'status': row['status'],
         'status_label': row['status_label'],
         'coverage': row['coverage'],
@@ -1322,6 +1428,7 @@ def build_activity_detail(activity, department_ids=None, request=None):
                 'has_responsible': role.get(
                     'has_responsible', bool(role['person']),
                 ),
+                'is_visitor': role.get('is_visitor', False),
                 'in_worship_order': role.get('in_worship_order', True),
                 'member_photo_url': role.get('member_photo_url'),
                 'assigned_member_photo_url': role.get(
@@ -1342,6 +1449,10 @@ def build_activity_detail(activity, department_ids=None, request=None):
             for role in row['service_roles']
         ],
         'order_items': row.get('order_items', []),
+        'pending_acknowledgment': row.get('pending_acknowledgment'),
+        'can_acknowledge_pending': row.get(
+            'can_acknowledge_pending', False,
+        ),
         'scale': row['scale'],
         'attention': row['attention'],
         'updated_at': row['updated_at'],

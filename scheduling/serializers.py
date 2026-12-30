@@ -85,6 +85,22 @@ class CoverageSummarySerializer(serializers.Serializer):
     pending_confirmation = serializers.IntegerField(min_value=0)
 
 
+class PendingAcknowledgmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    active = serializers.BooleanField()
+    acknowledged_by_name = serializers.CharField(allow_blank=True)
+    acknowledged_at = serializers.CharField(allow_null=True)
+    reason_category = serializers.CharField(allow_blank=True)
+    invalidated_at = serializers.CharField(allow_null=True)
+    invalidated_reason = serializers.CharField(allow_blank=True)
+    undone_at = serializers.CharField(
+        allow_null=True, required=False, default=None,
+    )
+    scope_department = serializers.IntegerField(
+        allow_null=True, required=False, default=None,
+    )
+
+
 class OverviewPositionPersonSerializer(serializers.Serializer):
     participation = serializers.IntegerField(allow_null=True, required=False)
     name = serializers.CharField()
@@ -179,6 +195,7 @@ class OverviewServiceRoleSerializer(serializers.Serializer):
     name = serializers.CharField()
     person = serializers.CharField(allow_blank=True)
     has_responsible = serializers.BooleanField(required=False)
+    is_visitor = serializers.BooleanField(required=False, default=False)
     in_worship_order = serializers.BooleanField(required=False, default=True)
     member_photo_url = serializers.CharField(
         allow_null=True, required=False,
@@ -206,12 +223,17 @@ class OverviewActivitySerializer(serializers.Serializer):
     title = serializers.CharField()
     category = serializers.CharField(allow_blank=True)
     requires_scale = serializers.BooleanField()
+    has_occurred = serializers.BooleanField(required=False, default=False)
     status = serializers.CharField()
     status_label = serializers.CharField()
     coverage = CoverageSummarySerializer()
     departments = DepartmentCoverageSerializer(many=True)
     service_roles = OverviewServiceRoleSerializer(many=True, required=False)
     order_items = OrderItemSerializer(many=True, required=False)
+    pending_acknowledgment = PendingAcknowledgmentSerializer(
+        required=False, allow_null=True, default=None,
+    )
+    can_acknowledge_pending = serializers.BooleanField(required=False)
     attention = serializers.ListField(child=serializers.CharField())
     updated_at = serializers.CharField(allow_null=True)
     source = serializers.CharField(required=False)
@@ -336,6 +358,7 @@ class ActivityServiceRoleSerializer(serializers.Serializer):
     name = serializers.CharField()
     person = serializers.CharField(allow_blank=True)
     has_responsible = serializers.BooleanField(required=False)
+    is_visitor = serializers.BooleanField(required=False, default=False)
     in_worship_order = serializers.BooleanField(required=False, default=True)
     member_photo_url = serializers.CharField(
         allow_null=True, required=False,
@@ -386,6 +409,7 @@ class ActivityDetailSerializer(serializers.Serializer):
     requires_scale = serializers.BooleanField()
     source = serializers.CharField()
     lifecycle = serializers.CharField()
+    has_occurred = serializers.BooleanField(required=False, default=False)
     status = serializers.CharField()
     status_label = serializers.CharField()
     coverage = CoverageSummarySerializer()
@@ -393,6 +417,10 @@ class ActivityDetailSerializer(serializers.Serializer):
     service_roles = ActivityServiceRoleSerializer(many=True)
     order_items = OrderItemSerializer(many=True, required=False)
     scale = ActivityScaleInfoSerializer(allow_null=True)
+    pending_acknowledgment = PendingAcknowledgmentSerializer(
+        required=False, allow_null=True, default=None,
+    )
+    can_acknowledge_pending = serializers.BooleanField(required=False)
     attention = serializers.ListField(child=serializers.CharField())
     updated_at = serializers.CharField(allow_null=True)
     can_manage = serializers.BooleanField(required=False)
@@ -400,6 +428,24 @@ class ActivityDetailSerializer(serializers.Serializer):
     can_manage_all_scale = serializers.BooleanField(required=False)
     can_manage_service_roles = serializers.BooleanField(required=False)
     can_reorder_groups = serializers.BooleanField(required=False)
+
+
+class PendingAcknowledgmentWriteSerializer(serializers.Serializer):
+    reason_category = serializers.ChoiceField(
+        choices=['NO_SUBSTITUTE', 'TEAM_REORGANIZED'],
+        allow_blank=True,
+        required=False,
+        default='',
+    )
+    undo = serializers.BooleanField(required=False, default=False)
+
+
+class PendingAcknowledgmentResponseSerializer(serializers.Serializer):
+    activity = ActivityDetailSerializer()
+    pending_acknowledgment = PendingAcknowledgmentSerializer(
+        allow_null=True,
+    )
+    version = serializers.IntegerField(min_value=0)
 
 
 # --------------------------------------------------------------------------- #
@@ -466,6 +512,7 @@ class ExportServiceRoleSerializer(serializers.Serializer):
     name = serializers.CharField()
     person = serializers.CharField(allow_blank=True)
     has_responsible = serializers.BooleanField(required=False)
+    is_visitor = serializers.BooleanField(required=False, default=False)
     in_worship_order = serializers.BooleanField(required=False, default=True)
     member_photo_url = serializers.CharField(
         allow_null=True, required=False,
@@ -493,11 +540,15 @@ class ExportActivitySerializer(serializers.Serializer):
     title = serializers.CharField()
     category = serializers.CharField(allow_blank=True)
     requires_scale = serializers.BooleanField()
+    has_occurred = serializers.BooleanField(required=False, default=False)
     status = serializers.CharField()
     status_label = serializers.CharField()
     departments = ExportDepartmentSerializer(many=True)
     service_roles = ExportServiceRoleSerializer(many=True)
     order_items = OrderItemSerializer(many=True, required=False)
+    pending_acknowledgment = PendingAcknowledgmentSerializer(
+        required=False, allow_null=True, default=None,
+    )
 
 
 class PdfColumnSerializer(serializers.Serializer):
@@ -1080,7 +1131,7 @@ class DepartmentSummarySerializer(serializers.ModelSerializer):
         model = Department
         fields = [
             'id', 'name', 'color', 'active', 'planning_period',
-            'confirmation_required', 'substitution_approval_required',
+            'confirmation_required',
             'sector', 'ministry_areas', 'teams_count',
             'collaborators_count', 'can_manage', 'leaders',
             'managed_team_ids',
@@ -1140,8 +1191,7 @@ class DepartmentWriteSerializer(serializers.ModelSerializer):
         model = Department
         fields = [
             'name', 'color', 'is_active', 'sector', 'planning_period',
-            'confirmation_required', 'substitution_approval_required',
-            'ministry_areas',
+            'confirmation_required', 'ministry_areas',
         ]
 
     def validate_name(self, value):
@@ -1193,9 +1243,7 @@ class DepartmentWriteSerializer(serializers.ModelSerializer):
         church = validated_data.pop('church')
         data = dict(validated_data)
         # Campos não informados herdam os padrões da igreja no model.
-        for flag in (
-            'confirmation_required', 'substitution_approval_required',
-        ):
+        for flag in ('confirmation_required',):
             if flag not in self.initial_data:
                 data.pop(flag, None)
         areas = data.pop('ministry_areas', None)
@@ -1557,6 +1605,38 @@ class AbsenceNoticeSerializer(serializers.Serializer):
 
     def to_representation(self, instance):
         return absence_notice_summary_payload(instance)
+
+
+class AbsenceNoticeListSerializer(serializers.Serializer):
+    """Item de `GET /absence-notices/`: resumo sem motivo e com próximo passo."""
+
+    id = serializers.IntegerField()
+    status = serializers.CharField()
+    status_label = serializers.CharField()
+    created_at = serializers.CharField()
+    closed_at = serializers.CharField(allow_null=True, required=False)
+    has_reason = serializers.BooleanField()
+    next_step = serializers.CharField(allow_null=True, required=False)
+    target_type = serializers.CharField()
+    target_id = serializers.IntegerField()
+    target_name = serializers.CharField(allow_blank=True)
+    function_name = serializers.CharField(allow_blank=True, required=False)
+    team_name = serializers.CharField(allow_blank=True, required=False)
+    position_id = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
+    activity = serializers.IntegerField()
+    activity_title = serializers.CharField()
+    activity_date = serializers.CharField()
+    activity_start_time = serializers.CharField(
+        allow_null=True, required=False,
+    )
+    department = serializers.IntegerField()
+    department_name = serializers.CharField()
+    requested_by_name = serializers.CharField(
+        allow_blank=True, required=False,
+    )
+    owner_name = serializers.CharField(allow_blank=True, required=False)
 
 
 def absence_notice_reason_payload(notice, user, request=None):

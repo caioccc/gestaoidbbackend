@@ -8,20 +8,24 @@ e-mail, CPF ou motivo de ausência.
 from datetime import date
 
 from django.db import transaction
+from django.db.models import Q
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import AuditEvent, ChurchMembership, Member, User
+from accounts.permissions import is_admin
 
 from scheduling.exceptions import (
     AbsenceAlreadyOpen,
+    ActivityAlreadyOccurred,
     ActiveChurchRequired,
     CollaboratorMustBeInactive,
     DepartmentAssignmentNotConfirmed,
@@ -43,8 +47,6 @@ from scheduling.models import (
     ActivityServiceRole,
     Collaborator,
     CollaboratorFunction,
-    Coverage,
-    CoverageInvite,
     Department,
     DepartmentAssignment,
     DepartmentFunction,
@@ -60,12 +62,14 @@ from scheduling.models import (
 )
 from scheduling.permissions import (
     _record_activity_denied,
+    can_manage_absence_notice,
     can_manage_church_activities,
     can_manage_department_assignment,
     can_manage_department_people,
     can_manage_group_assignment,
     can_reorder_activity_groups,
     can_manage_participation,
+    can_manage_pending_acknowledgment,
     can_manage_schedule,
     can_manage_scale,
     can_manage_team,
@@ -86,6 +90,7 @@ from scheduling.permissions import (
     require_team_manage,
 )
 from scheduling.serializers import (
+    AbsenceNoticeListSerializer,
     AbsenceNoticeResponseSerializer,
     ActivityDetailSerializer,
     ActivityOrderResponseSerializer,
@@ -109,14 +114,18 @@ from scheduling.serializers import (
     MyScheduleItemSerializer,
     OverviewSerializer,
     ParticipationStatusSerializer,
+    PendingAcknowledgmentResponseSerializer,
+    PendingAcknowledgmentWriteSerializer,
     ScaleSerializer,
     ScaleWriteSerializer,
     SectorSerializer,
     get_active_church,
 )
 from scheduling.services import audit
+from scheduling.services.activity_time import activity_has_occurred
 from scheduling.services import members as member_service
 from scheduling.services.audit import record_scope_denied
+from scheduling.services import pending as pending_service
 from scheduling.services import scales as scale_service
 from scheduling.services.alerts import (
     build_activity_detail,
@@ -124,7 +133,7 @@ from scheduling.services.alerts import (
     iso_utc,
     load_activity_rows,
 )
-from scheduling.services.calendar import month_start_from_value
+from scheduling.services.calendar import month_range, month_start_from_value
 from scheduling.services.exports import (
     build_export,
     build_pdf,
@@ -132,6 +141,12 @@ from scheduling.services.exports import (
     build_text,
     record_export,
 )
+
+
+def _require_activity_not_occurred(activity):
+    """Bloqueia novos registros em atividades que já aconteceram."""
+    if activity_has_occurred(activity):
+        raise ActivityAlreadyOccurred()
 
 
 def _parse_month(request):
@@ -611,6 +626,7 @@ class ActivityViewSet(viewsets.GenericViewSet):
         ):
             _record_activity_denied(request.user, activity, request)
             raise ScopeDenied()
+        _require_activity_not_occurred(activity)
         serializer = ActivityWriteSerializer(
             activity,
             data=request.data,
@@ -635,6 +651,7 @@ class ActivityViewSet(viewsets.GenericViewSet):
     def cancel(self, request, pk=None):
         activity = self.get_object()
         require_activity_manage(request.user, activity, request)
+        _require_activity_not_occurred(activity)
         if activity.status != Activity.Status.CANCELLED:
             activity.status = Activity.Status.CANCELLED
             activity.save(update_fields=['status', 'updated_at'])
@@ -701,15 +718,20 @@ class ActivityViewSet(viewsets.GenericViewSet):
             department_ids=department_ids,
             request=request,
         )
-        payload = scale_service.save_scale(
-            activity,
-            data,
-            request.user,
-            request=request,
-            visible_department_ids=scope_args['visible_department_ids'],
-            team_scope=scope_args['team_scope'],
-            partial=bool(data.get('partial')),
-        )
+        _require_activity_not_occurred(activity)
+        try:
+            payload = scale_service.save_scale(
+                activity,
+                data,
+                request.user,
+                request=request,
+                visible_department_ids=scope_args['visible_department_ids'],
+                team_scope=scope_args['team_scope'],
+                partial=bool(data.get('partial')),
+            )
+        except ScopeDenied:
+            _record_activity_denied(request.user, activity, request)
+            raise
         payload['can_reorder_groups'] = can_reorder_activity_groups(
             request.user, activity,
         )
@@ -721,6 +743,7 @@ class ActivityViewSet(viewsets.GenericViewSet):
         if not Scale.objects.filter(activity=activity).exists():
             raise Http404
         require_scale_manage(request.user, activity, request=request)
+        _require_activity_not_occurred(activity)
         scope_args = _scale_scope_args(
             request.user,
             self.get_church(),
@@ -745,6 +768,7 @@ class ActivityViewSet(viewsets.GenericViewSet):
         if not can_reorder_activity_groups(request.user, activity):
             _record_activity_denied(request.user, activity, request)
             raise ScopeDenied()
+        _require_activity_not_occurred(activity)
         serializer = GroupOrderWriteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         payload = scale_service.reorder_groups(
@@ -762,6 +786,7 @@ class ActivityViewSet(viewsets.GenericViewSet):
         if not can_reorder_activity_groups(request.user, activity):
             _record_activity_denied(request.user, activity, request)
             raise ScopeDenied()
+        _require_activity_not_occurred(activity)
         serializer = ActivityOrderWriteSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         payload = scale_service.reorder_moments(
@@ -771,6 +796,40 @@ class ActivityViewSet(viewsets.GenericViewSet):
             request=request,
         )
         return Response(ActivityOrderResponseSerializer(payload).data)
+
+    @action(
+        detail=True,
+        methods=['post'],
+        url_path='pending-acknowledgment',
+    )
+    def pending_acknowledgment(self, request, pk=None):
+        """Registra ou desfaz a ciência de pendências conhecidas (US8)."""
+        activity = self.get_object()
+        if not can_manage_pending_acknowledgment(request.user, activity):
+            _record_activity_denied(request.user, activity, request)
+            raise ScopeDenied()
+        _require_activity_not_occurred(activity)
+        serializer = PendingAcknowledgmentWriteSerializer(
+            data=request.data,
+        )
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        result = pending_service.record_pending_acknowledgment(
+            activity,
+            request.user,
+            reason_category=data.get('reason_category') or '',
+            undo=bool(data.get('undo')),
+            request=request,
+        )
+        activity.refresh_from_db()
+        payload = {
+            'activity': self._detail_payload(activity),
+            'pending_acknowledgment': result['pending_acknowledgment'],
+            'version': result['version'],
+        }
+        return Response(
+            PendingAcknowledgmentResponseSerializer(payload).data,
+        )
 
     @action(
         detail=True,
@@ -821,6 +880,7 @@ class ActivityViewSet(viewsets.GenericViewSet):
                 request=request,
             )
             raise ScopeDenied()
+        _require_activity_not_occurred(activity)
         scope_args = _scale_scope_args(
             request.user,
             church,
@@ -1000,15 +1060,6 @@ def _delete_department_permanently(department, request):
             display_name = _collaborator_display_name(collaborator)
             Participation.objects.filter(collaborator=collaborator).update(
                 collaborator_name=display_name, collaborator=None,
-            )
-            CoverageInvite.objects.filter(collaborator=collaborator).update(
-                collaborator_name=display_name, collaborator=None,
-            )
-            Coverage.objects.filter(
-                substitute_collaborator=collaborator,
-            ).update(
-                substitute_collaborator_name=display_name,
-                substitute_collaborator=None,
             )
         ActivityDepartment.objects.filter(department=department).delete()
         DepartmentRole.objects.filter(department=department).delete()
@@ -1870,17 +1921,6 @@ class CollaboratorViewSet(viewsets.ModelViewSet):
                 ).update(
                     collaborator_name=display_name, collaborator=None,
                 )
-                CoverageInvite.objects.filter(
-                    collaborator=collaborator,
-                ).update(
-                    collaborator_name=display_name, collaborator=None,
-                )
-                Coverage.objects.filter(
-                    substitute_collaborator=collaborator,
-                ).update(
-                    substitute_collaborator_name=display_name,
-                    substitute_collaborator=None,
-                )
                 collaborator.delete()
                 _record_department_change(
                     department,
@@ -1982,6 +2022,255 @@ def _absence_notice_response_payload(notice, actor):
     }
 
 
+def _user_display_name(user):
+    return getattr(user, 'name', '') or ''
+
+
+def _absence_notice_target(notice):
+    """Alvo legível do aviso (pessoa, grupo-unidade ou departamento)."""
+    if notice.participation_id:
+        participation = notice.participation
+        position = participation.position
+        collaborator = (
+            participation.collaborator
+            if participation.collaborator_id else None
+        )
+        if collaborator is not None:
+            if collaborator.member_id and collaborator.member is not None:
+                target_name = collaborator.member.name
+            else:
+                target_name = collaborator.manual_name or ''
+        else:
+            target_name = participation.collaborator_name or 'Pessoa removida'
+        return {
+            'target_type': 'PARTICIPATION',
+            'target_id': participation.id,
+            'target_name': target_name,
+            'function_name': (
+                position.function.name
+                if position.function_id and position.function
+                else position.function_name
+            ),
+            'team_name': (
+                position.team.name
+                if position.team_id and position.team
+                else position.team_name
+            ),
+            'position_id': position.id,
+            'activity': participation.scale.activity,
+            'department': participation.scale_section.department,
+        }
+    if notice.group_assignment_id:
+        assignment = notice.group_assignment
+        team_name = (
+            assignment.team.name
+            if assignment.team_id and assignment.team
+            else assignment.team_name
+        )
+        return {
+            'target_type': 'GROUP_ASSIGNMENT',
+            'target_id': assignment.id,
+            'target_name': team_name,
+            'function_name': '',
+            'team_name': team_name,
+            'position_id': None,
+            'activity': assignment.scale.activity,
+            'department': assignment.scale_section.department,
+        }
+    assignment = notice.department_assignment
+    department_name = (
+        assignment.department.name
+        if assignment.department_id and assignment.department
+        else assignment.department_name
+    )
+    return {
+        'target_type': 'DEPARTMENT_ASSIGNMENT',
+        'target_id': assignment.id,
+        'target_name': department_name,
+        'function_name': '',
+        'team_name': '',
+        'position_id': None,
+        'activity': assignment.scale.activity,
+        'department': assignment.scale_section.department,
+    }
+
+
+def _absence_notice_next_step(notice, target_type, activity=None):
+    if notice.status != AbsenceNotice.Status.OPEN:
+        return None
+    if activity is not None and activity_has_occurred(activity):
+        return None
+    if target_type == 'PARTICIPATION':
+        return 'CHOOSE_SUBSTITUTE'
+    return 'REGISTER_ACKNOWLEDGMENT'
+
+
+def _absence_notice_list_row(notice):
+    target = _absence_notice_target(notice)
+    activity = target['activity']
+    department = target['department']
+    return {
+        'id': notice.id,
+        'status': notice.status,
+        'status_label': notice.get_status_display(),
+        'created_at': iso_utc(notice.created_at),
+        'closed_at': iso_utc(notice.closed_at),
+        'has_reason': bool((notice.reason_text or '').strip()),
+        'next_step': _absence_notice_next_step(
+            notice, target['target_type'], activity,
+        ),
+        'target_type': target['target_type'],
+        'target_id': target['target_id'],
+        'target_name': target['target_name'],
+        'function_name': target['function_name'],
+        'team_name': target['team_name'],
+        'position_id': target['position_id'],
+        'activity': activity.id,
+        'activity_title': activity.title,
+        'activity_date': activity.occurrence_date.isoformat(),
+        'activity_start_time': (
+            activity.start_time.strftime('%H:%M')
+            if activity.start_time else None
+        ),
+        'department': department.id,
+        'department_name': department.name,
+        'requested_by_name': _user_display_name(notice.requested_by),
+        'owner_name': _user_display_name(notice.owner),
+    }
+
+
+class AbsenceNoticesView(APIView):
+    """Lista ausências do escopo de quem gerencia a vaga/unidade (US4).
+
+    Nunca devolve o motivo nem dados fora do escopo; cada item traz o próximo
+    passo legível e a lista é paginada.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        church = get_active_church(request)
+        user = request.user
+        manage_scope = get_team_manage_scope(user, church)
+        if (
+            not manage_scope
+            and not can_manage_church_activities(user, church)
+            and not is_admin(user)
+        ):
+            _record_scope_denied(user, church, request)
+            raise ScopeDenied()
+
+        raw_status = request.query_params.get('status')
+        if raw_status and raw_status not in AbsenceNotice.Status.values:
+            raise ValidationError({
+                'status': 'Informe um status válido.',
+            })
+
+        department_id = None
+        raw_department = request.query_params.get('department')
+        if raw_department:
+            try:
+                department_id = int(raw_department)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError({
+                    'department': 'Informe um departamento válido.',
+                }) from exc
+            department = Department.objects.filter(
+                pk=department_id,
+                church=church,
+                deleted_at__isnull=True,
+            ).first()
+            if department is None:
+                _record_scope_denied(
+                    user, church, request, entity_id=department_id,
+                )
+                raise ScopeDenied()
+            if department_id not in manage_scope:
+                record_scope_denied(
+                    actor=user, department=department, request=request,
+                )
+                raise ScopeDenied()
+
+        month_range_dates = None
+        raw_month = request.query_params.get('month')
+        if raw_month:
+            try:
+                start = month_start_from_value(raw_month)
+            except ValueError as exc:
+                raise ValidationError({
+                    'month': 'Informe o mês no formato AAAA-MM.',
+                }) from exc
+            month_range_dates = month_range(start)
+
+        notices = AbsenceNotice.objects.filter(
+            Q(participation__scale__activity__church=church)
+            | Q(group_assignment__scale__activity__church=church)
+            | Q(department_assignment__scale__activity__church=church)
+        ).select_related(
+            'participation__scale__activity',
+            'participation__scale_section__department',
+            'participation__position__function',
+            'participation__position__team',
+            'participation__collaborator__member',
+            'group_assignment__scale__activity',
+            'group_assignment__scale_section__department',
+            'group_assignment__team',
+            'department_assignment__scale__activity',
+            'department_assignment__scale_section__department',
+            'department_assignment__department',
+            'requested_by',
+            'owner',
+        )
+        if raw_status:
+            notices = notices.filter(status=raw_status)
+        if department_id is not None:
+            notices = notices.filter(
+                Q(participation__scale_section__department_id=department_id)
+                | Q(
+                    group_assignment__scale_section__department_id=(
+                        department_id
+                    ),
+                )
+                | Q(
+                    department_assignment__scale_section__department_id=(
+                        department_id
+                    ),
+                ),
+            )
+        if month_range_dates is not None:
+            first, last = month_range_dates
+            notices = notices.filter(
+                Q(
+                    participation__scale__activity__occurrence_date__range=(
+                        first, last,
+                    ),
+                )
+                | Q(
+                    group_assignment__scale__activity__occurrence_date__range=(
+                        first, last,
+                    ),
+                )
+                | Q(
+                    department_assignment__scale__activity__occurrence_date__range=(
+                        first, last,
+                    ),
+                ),
+            )
+
+        rows = []
+        for notice in notices.order_by('-created_at', '-id'):
+            if not can_manage_absence_notice(user, notice):
+                continue
+            rows.append(_absence_notice_list_row(notice))
+        rows.sort(key=lambda row: row['status'] != AbsenceNotice.Status.OPEN)
+
+        paginator = PageNumberPagination()
+        paginator.page_size = 20
+        page = paginator.paginate_queryset(rows, request, view=self)
+        serializer = AbsenceNoticeListSerializer(page, many=True)
+        return paginator.get_paginated_response(serializer.data)
+
+
 class ParticipationViewSet(viewsets.GenericViewSet):
     """Confirmação e aviso de ausência da participação pela liderança.
 
@@ -2024,10 +2313,15 @@ class ParticipationViewSet(viewsets.GenericViewSet):
         if participation.scale.status != Scale.Status.PUBLISHED:
             raise ScaleNotPublished()
 
+    @staticmethod
+    def _require_not_occurred(participation):
+        _require_activity_not_occurred(participation.scale.activity)
+
     @action(detail=True, methods=['post'], url_path='confirm-on-behalf')
     def confirm_on_behalf(self, request, pk=None):
         participation = self._participation(pk)
         self._require_leader_scope(participation, request)
+        self._require_not_occurred(participation)
         self._require_published(participation)
         undo = bool(request.data.get('undo'))
         if undo:
@@ -2060,6 +2354,9 @@ class ParticipationViewSet(viewsets.GenericViewSet):
             metadata=metadata,
             request=request,
         )
+        pending_service.refresh_pending_acknowledgment(
+            participation.scale.activity, request=request,
+        )
         return Response(
             ParticipationStatusSerializer(
                 _participation_payload(participation),
@@ -2070,6 +2367,7 @@ class ParticipationViewSet(viewsets.GenericViewSet):
     def absence(self, request, pk=None):
         participation = self._participation(pk)
         self._require_leader_scope(participation, request)
+        self._require_not_occurred(participation)
         self._require_published(participation)
         if AbsenceNotice.objects.filter(
             participation=participation,
@@ -2093,6 +2391,9 @@ class ParticipationViewSet(viewsets.GenericViewSet):
             entity_id=notice.id,
             metadata={'source': 'leader'},
             request=request,
+        )
+        pending_service.refresh_pending_acknowledgment(
+            participation.scale.activity, request=request,
         )
         payload = {
             **_absence_notice_response_payload(notice, request.user),
@@ -2142,10 +2443,15 @@ class GroupAssignmentViewSet(viewsets.GenericViewSet):
         if assignment.scale.status != Scale.Status.PUBLISHED:
             raise ScaleNotPublished()
 
+    @staticmethod
+    def _require_not_occurred(assignment):
+        _require_activity_not_occurred(assignment.scale.activity)
+
     @action(detail=True, methods=['post'])
     def confirm(self, request, pk=None):
         assignment = self._assignment(pk)
         self._require_leader_scope(assignment, request)
+        self._require_not_occurred(assignment)
         self._require_published(assignment)
         undo = bool(request.data.get('undo'))
         if undo:
@@ -2178,6 +2484,9 @@ class GroupAssignmentViewSet(viewsets.GenericViewSet):
             metadata=metadata,
             request=request,
         )
+        pending_service.refresh_pending_acknowledgment(
+            assignment.scale.activity, request=request,
+        )
         return Response(
             GroupAssignmentStatusSerializer(
                 _group_assignment_payload(assignment),
@@ -2188,6 +2497,7 @@ class GroupAssignmentViewSet(viewsets.GenericViewSet):
     def absence(self, request, pk=None):
         assignment = self._assignment(pk)
         self._require_leader_scope(assignment, request)
+        self._require_not_occurred(assignment)
         self._require_published(assignment)
         if AbsenceNotice.objects.filter(
             group_assignment=assignment,
@@ -2211,6 +2521,9 @@ class GroupAssignmentViewSet(viewsets.GenericViewSet):
             entity_id=notice.id,
             metadata={'source': 'leader'},
             request=request,
+        )
+        pending_service.refresh_pending_acknowledgment(
+            assignment.scale.activity, request=request,
         )
         payload = {
             **_absence_notice_response_payload(notice, request.user),
@@ -2260,10 +2573,15 @@ class DepartmentAssignmentViewSet(viewsets.GenericViewSet):
         if assignment.scale.status != Scale.Status.PUBLISHED:
             raise ScaleNotPublished()
 
+    @staticmethod
+    def _require_not_occurred(assignment):
+        _require_activity_not_occurred(assignment.scale.activity)
+
     @action(detail=True, methods=['post'])
     def confirm(self, request, pk=None):
         assignment = self._assignment(pk)
         self._require_leader_scope(assignment, request)
+        self._require_not_occurred(assignment)
         self._require_published(assignment)
         undo = bool(request.data.get('undo'))
         if undo:
@@ -2296,6 +2614,9 @@ class DepartmentAssignmentViewSet(viewsets.GenericViewSet):
             metadata=metadata,
             request=request,
         )
+        pending_service.refresh_pending_acknowledgment(
+            assignment.scale.activity, request=request,
+        )
         return Response(
             DepartmentAssignmentStatusSerializer(
                 _department_assignment_payload(assignment),
@@ -2306,6 +2627,7 @@ class DepartmentAssignmentViewSet(viewsets.GenericViewSet):
     def absence(self, request, pk=None):
         assignment = self._assignment(pk)
         self._require_leader_scope(assignment, request)
+        self._require_not_occurred(assignment)
         self._require_published(assignment)
         if AbsenceNotice.objects.filter(
             department_assignment=assignment,
@@ -2331,6 +2653,9 @@ class DepartmentAssignmentViewSet(viewsets.GenericViewSet):
             entity_id=notice.id,
             metadata={'source': 'leader'},
             request=request,
+        )
+        pending_service.refresh_pending_acknowledgment(
+            assignment.scale.activity, request=request,
         )
         payload = {
             **_absence_notice_response_payload(notice, request.user),

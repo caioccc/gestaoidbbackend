@@ -3,6 +3,7 @@ from django.urls import path
 from rest_framework.routers import DefaultRouter
 
 from .viewsets import (
+    AbsenceNoticesView,
     ActivityViewSet,
     CollaboratorViewSet,
     DepartmentAssignmentViewSet,
@@ -43,6 +44,11 @@ urlpatterns = [
     path('health/', HealthView.as_view(), name='health'),
     path('overview/', OverviewView.as_view(), name='overview'),
     path('my-schedule/', MyScheduleView.as_view(), name='my-schedule'),
+    path(
+        'absence-notices/',
+        AbsenceNoticesView.as_view(),
+        name='absence-notice-list',
+    ),
     path(
         'exports/monthly/preview/',
         ExportPreviewView.as_view(),

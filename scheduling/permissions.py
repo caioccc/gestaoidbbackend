@@ -12,11 +12,16 @@ from accounts.permissions import is_admin
 from scheduling.exceptions import ReasonForbidden, ScopeDenied
 from scheduling.models import (
     Activity,
+    ActivityDepartment,
+    ActivityPosition,
     ActivityServiceRole,
     Department,
+    DepartmentAssignment,
     DepartmentRole,
+    GroupAssignment,
+    Participation,
     Scale,
-    SchedulingSettings,
+    ScaleSection,
     SectorRole,
     Team,
     TeamRole,
@@ -522,6 +527,130 @@ def can_manage_department_assignment(user, assignment):
     return is_activity_scale_coordinator(user, assignment.scale.activity)
 
 
+def can_manage_absence_notice(user, absence_notice):
+    """Quem gerencia o escopo da vaga/unidade de um aviso de ausência."""
+    if (
+        user is None
+        or absence_notice is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return False
+    if absence_notice.participation_id:
+        return can_manage_participation(
+            user, absence_notice.participation,
+        )
+    if absence_notice.group_assignment_id:
+        return can_manage_group_assignment(
+            user, absence_notice.group_assignment,
+        )
+    if absence_notice.department_assignment_id:
+        return can_manage_department_assignment(
+            user, absence_notice.department_assignment,
+        )
+    return False
+
+
+def _position_has_pending(position, department):
+    entries = list(
+        Participation.objects.filter(position=position).only('status'),
+    )
+    active = [
+        entry for entry in entries
+        if entry.status in (
+            Participation.Status.PENDING,
+            Participation.Status.CONFIRMED,
+        )
+    ]
+    if len(active) < position.required_count:
+        return True
+    if department.confirmation_required and any(
+        entry.status == Participation.Status.PENDING for entry in active
+    ):
+        return True
+    return False
+
+
+def _team_has_pending(activity, department, team_scope):
+    positions = ActivityPosition.objects.filter(
+        activity=activity, department=department,
+    ).select_related('function')
+    for position in positions:
+        team_id = _position_team_id(position)
+        if team_id in team_scope and _position_has_pending(
+            position, department,
+        ):
+            return True
+    groups = GroupAssignment.objects.filter(
+        scale_section__scale__activity=activity,
+        scale_section__department=department,
+        team_id__in=team_scope,
+    )
+    for assignment in groups:
+        if assignment.status == GroupAssignment.Status.ABSENCE_NOTICED:
+            return True
+        if (
+            department.confirmation_required
+            and assignment.status == GroupAssignment.Status.PENDING
+        ):
+            return True
+    return False
+
+
+def can_manage_pending_acknowledgment(user, activity):
+    """Quem pode registrar/desfazer a ciência de pendências da atividade.
+
+    ADMIN, gestão da igreja, coordenação da atividade e gestão plena do
+    departamento atuam na atividade; a liderança de grupo somente quando há
+    pendência real no próprio grupo dentro da atividade.
+    """
+    if (
+        activity is None
+        or user is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return False
+    active_church = _active_church(user)
+    if active_church is None or activity.church_id != active_church.id:
+        return False
+    if (
+        is_admin(user)
+        or can_manage_church_activities(user, active_church)
+        or is_activity_scale_coordinator(user, activity)
+    ):
+        return True
+    department_ids = set(
+        ActivityDepartment.objects.filter(
+            activity=activity,
+        ).values_list('department_id', flat=True),
+    ) | set(
+        ActivityPosition.objects.filter(
+            activity=activity,
+        ).values_list('department_id', flat=True),
+    ) | set(
+        ScaleSection.objects.filter(
+            scale__activity=activity,
+        ).values_list('department_id', flat=True),
+    )
+    if not department_ids:
+        return False
+    departments = Department.objects.filter(
+        id__in=department_ids,
+        church=active_church,
+        deleted_at__isnull=True,
+    )
+    for department in departments:
+        if can_manage_schedule(user, department):
+            return True
+        team_scope = get_department_team_scope(user, department)
+        if team_scope is None:
+            return True
+        if team_scope and _team_has_pending(
+            activity, department, team_scope,
+        ):
+            return True
+    return False
+
+
 def can_reorder_activity_groups(user, activity):
     """Quem pode reordenar a apresentação dos grupos de uma atividade.
 
@@ -555,45 +684,12 @@ def can_reorder_activity_groups(user, activity):
 
 
 def can_view_reason(user, absence_notice):
-    """Quem pode ler o motivo de uma ausência (matriz de permissões)."""
-    if (
-        user is None
-        or absence_notice is None
-        or not getattr(user, 'is_authenticated', False)
-    ):
-        return False
+    """Quem pode ler o motivo: quem gerencia o escopo da vaga/unidade.
 
-    if absence_notice.participation_id:
-        department = absence_notice.participation.scale_section.department
-    elif absence_notice.group_assignment_id:
-        department = absence_notice.group_assignment.scale_section.department
-    else:
-        department = (
-            absence_notice.department_assignment.scale_section.department
-        )
-    church = department.church
-    if is_admin(user):
-        return True
-
-    role = user.get_role_for(church)
-    if role == ChurchMembership.Role.PASTOR:
-        return True
-    if role == ChurchMembership.Role.ADMIN_TECNICO:
-        return SchedulingSettings.for_church(
-            church,
-        ).allow_admin_technician_reason_access
-    if role == ChurchMembership.Role.SECRETARIA:
-        # Secretaria só lê o motivo com escopo próprio de departamento/setor;
-        # a gestão da igreja não abre o motivo (FR-032).
-        return Department.objects.filter(
-            pk=department.pk,
-            church=church,
-            deleted_at__isnull=True,
-        ).filter(_scope_filter(user, church)).exists()
-
-    return get_manageable_departments(user, church).filter(
-        pk=department.pk,
-    ).exists()
+    Revisão de 2026-12-27: inclui a gestão da igreja (ADMIN, Secretaria,
+    Admin Técnico e Pastor), sem flag nem autorização especial por perfil.
+    """
+    return can_manage_absence_notice(user, absence_notice)
 
 
 def require_reason_access(user, absence_notice, request=None):

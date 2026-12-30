@@ -86,10 +86,20 @@ class AbsenceAlreadyOpen(SchedulingError):
     default_message = 'Já existe um aviso de ausência registrado.'
 
 
-class CoverageClosed(SchedulingError):
+class NoPendingToAcknowledge(SchedulingError):
     status_code = status.HTTP_409_CONFLICT
-    code = 'scheduling.coverage_closed'
-    default_message = 'Esta cobertura já foi encerrada.'
+    code = 'scheduling.no_pending_to_acknowledge'
+    default_message = (
+        'Não há vaga aberta nem confirmação pendente para registrar a decisão.'
+    )
+
+
+class ActivityAlreadyOccurred(SchedulingError):
+    status_code = status.HTTP_409_CONFLICT
+    code = 'scheduling.activity_already_occurred'
+    default_message = (
+        'Esta atividade já aconteceu e não aceita novos registros.'
+    )
 
 
 class ReasonForbidden(SchedulingError):

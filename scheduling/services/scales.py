@@ -46,6 +46,7 @@ from scheduling.permissions import (
     get_team_manage_scope,
 )
 from scheduling.services import audit
+from scheduling.services import pending as pending_service
 from scheduling.services.alerts import (
     build_activity_detail,
     photo_url_for,
@@ -560,6 +561,7 @@ def save_scale(
 
         processed_sections = _sync_sections(
             scale, activity, departments_payload, scope,
+            actor=actor, request=request,
         )
         for department_payload in departments_payload:
             ActivityDepartment.objects.get_or_create(
@@ -603,6 +605,9 @@ def save_scale(
         entity_id=scale.id,
         metadata=metadata,
         request=request,
+    )
+    pending_service.refresh_pending_acknowledgment(
+        activity, request=request,
     )
     payload_scope = (
         team_scope if team_scope is not None
@@ -938,7 +943,10 @@ def _times_overlap(activity, other):
 # --------------------------------------------------------------------------- #
 # Sincronização da estrutura
 # --------------------------------------------------------------------------- #
-def _sync_sections(scale, activity, departments_payload, scope=None):
+def _sync_sections(
+    scale, activity, departments_payload, scope=None,
+    actor=None, request=None,
+):
     processed = set()
     for order, department_payload in enumerate(departments_payload):
         department = department_payload['department']
@@ -953,6 +961,7 @@ def _sync_sections(scale, activity, departments_payload, scope=None):
         _sync_positions(
             scale, activity, section, department_payload.get('positions') or [],
             allowed_team_ids=team_scope,
+            actor=actor, request=request,
         )
         _sync_group_assignments(
             scale, section, department_payload.get('group_assignments') or [],
@@ -1039,6 +1048,7 @@ def _delete_department_assignment(assignment):
 
 def _sync_positions(
     scale, activity, section, positions_payload, allowed_team_ids=None,
+    actor=None, request=None,
 ):
     desired_positions = set()
     existing_query = ActivityPosition.objects.filter(
@@ -1082,6 +1092,7 @@ def _sync_positions(
             scale, section, position,
             position_payload.get('collaborators') or [],
             substitutions=position_payload.get('substitutions') or [],
+            actor=actor, request=request,
         )
 
     for position_id, position in existing_positions.items():
@@ -1116,6 +1127,7 @@ def _resolve_position(
 
 def _sync_participations(
     scale, section, position, collaborators, substitutions=None,
+    actor=None, request=None,
 ):
     existing = {
         participation.collaborator_id: participation
@@ -1173,6 +1185,12 @@ def _sync_participations(
                 substitute.substituted_by = None
                 substitute.substituted_by_name = ''
                 substitute.save()
+                pending_service.close_open_absence_notice_for_participation(
+                    substitute,
+                    actor=actor,
+                    request=request,
+                    reason_code='absence_closed_substitution',
+                )
             else:
                 raise ValidationError({
                     'positions': (
@@ -1188,6 +1206,12 @@ def _sync_participations(
         original.substituted_by = substitute
         original.substituted_by_name = substitute_name
         original.save()
+        pending_service.close_open_absence_notice_for_participation(
+            original,
+            actor=actor,
+            request=request,
+            reason_code='absence_closed_substitution',
+        )
     for collaborator_id, participation in existing.items():
         if collaborator_id in desired_ids:
             continue
@@ -1581,6 +1605,9 @@ def reorder_moments(activity, items, actor, request=None):
         },
         request=request,
     )
+    pending_service.refresh_pending_acknowledgment(
+        activity, request=request,
+    )
     return {
         'activity': activity.id,
         'version': scale.version,
@@ -1686,6 +1713,9 @@ def reorder_groups(activity, team_ids, actor, request=None):
             'count': len(requested),
         },
         request=request,
+    )
+    pending_service.refresh_pending_acknowledgment(
+        activity, request=request,
     )
     return {
         'activity': activity.id,

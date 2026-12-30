@@ -12,6 +12,7 @@ from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 
 class SchedulingSettings(models.Model):
@@ -43,12 +44,6 @@ class SchedulingSettings(models.Model):
     )
     confirmation_required_default = models.BooleanField(
         'Confirmação obrigatória por padrão', default=True,
-    )
-    substitution_approval_required_default = models.BooleanField(
-        'Aprovação de substituição por padrão', default=True,
-    )
-    allow_admin_technician_reason_access = models.BooleanField(
-        'Admin Técnico pode ver o motivo da ausência', default=False,
     )
     updated_by = models.ForeignKey(
         'accounts.User',
@@ -141,10 +136,6 @@ class Department(models.Model):
         'Exige confirmação', default=True,
         help_text='Padrão herdado da configuração da igreja ao criar o departamento.',
     )
-    substitution_approval_required = models.BooleanField(
-        'Exige aprovação de substituição', default=True,
-        help_text='Padrão herdado da configuração da igreja ao criar o departamento.',
-    )
     ministry_areas = models.ManyToManyField(
         'accounts.MinistryArea',
         blank=True,
@@ -183,23 +174,16 @@ class Department(models.Model):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Permite herdar os padrões da igreja apenas quando o campo não foi
+        # Permite herdar o padrão da igreja apenas quando o campo não foi
         # informado explicitamente na criação.
         self._explicit_confirmation_required = 'confirmation_required' in kwargs
-        self._explicit_substitution_approval = (
-            'substitution_approval_required' in kwargs
-        )
 
     def save(self, *args, **kwargs):
         if self._state.adding and self.church_id:
-            settings = SchedulingSettings.for_church(self.church)
             if not self._explicit_confirmation_required:
+                settings = SchedulingSettings.for_church(self.church)
                 self.confirmation_required = (
                     settings.confirmation_required_default
-                )
-            if not self._explicit_substitution_approval:
-                self.substitution_approval_required = (
-                    settings.substitution_approval_required_default
                 )
         super().save(*args, **kwargs)
 
@@ -1425,18 +1409,6 @@ class AbsenceNotice(models.Model):
         related_name='scheduling_absences_owned',
         verbose_name='Responsável',
     )
-    deadline = models.DateTimeField('Prazo', null=True, blank=True)
-    acknowledged_by = models.ForeignKey(
-        'accounts.User',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='scheduling_absences_acknowledged',
-        verbose_name='Reconhecido por',
-    )
-    acknowledged_at = models.DateTimeField(
-        'Reconhecido em', null=True, blank=True,
-    )
     closed_at = models.DateTimeField('Encerrado em', null=True, blank=True)
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
     updated_at = models.DateTimeField('Atualizado em', auto_now=True)
@@ -1468,10 +1440,6 @@ class AbsenceNotice(models.Model):
         ]
         indexes = [
             models.Index(
-                fields=['status', 'deadline'],
-                name='sched_absence_status_deadline',
-            ),
-            models.Index(
                 fields=['owner', 'status'],
                 name='sched_absence_owner_status_idx',
             ),
@@ -1486,150 +1454,104 @@ class AbsenceNotice(models.Model):
         return f'Ausência — {target}'
 
 
-class Coverage(models.Model):
-    """Processo de cobertura de uma ausência."""
+class PendingAcknowledgment(models.Model):
+    """Ciência de pendências conhecidas registrada pela liderança (US8).
 
-    class Status(models.TextChoices):
-        OPEN = 'OPEN', 'Aberta'
-        INVITED = 'INVITED', 'Convidados'
-        ACCEPTED = 'ACCEPTED', 'Aceite'
-        APPROVED = 'APPROVED', 'Aprovada'
-        SUBSTITUTED = 'SUBSTITUTED', 'Substituída'
-        NO_REPLACEMENT = 'NO_REPLACEMENT', 'Sem reposição'
-        CANCELLED = 'CANCELLED', 'Cancelada'
+    Não resolve a vaga nem confirma ninguém: registra quem decidiu seguir
+    com a pendência, quando, em qual escopo e, opcionalmente, por qual
+    categoria. É invalidada automaticamente quando o estado pendente mudar
+    ou quando uma nova versão da escala for publicada.
+    """
 
-    absence_notice = models.OneToOneField(
-        AbsenceNotice,
+    class ReasonCategory(models.TextChoices):
+        NO_SUBSTITUTE = 'NO_SUBSTITUTE', 'Sem substituto'
+        TEAM_REORGANIZED = 'TEAM_REORGANIZED', 'Equipe reorganizada'
+
+    church = models.ForeignKey(
+        'accounts.Church',
         on_delete=models.CASCADE,
-        related_name='coverage',
-        verbose_name='Aviso de ausência',
+        related_name='scheduling_pending_acknowledgments',
+        verbose_name='Igreja',
     )
-    status = models.CharField(
-        'Situação', max_length=20, choices=Status.choices, default=Status.OPEN,
+    activity = models.ForeignKey(
+        Activity,
+        on_delete=models.CASCADE,
+        related_name='pending_acknowledgments',
+        verbose_name='Atividade',
     )
-    original_participation = models.ForeignKey(
-        Participation,
-        on_delete=models.PROTECT,
-        related_name='original_coverages',
-        verbose_name='Participação original',
-    )
-    substitute_participation = models.ForeignKey(
-        Participation,
+    scope_department = models.ForeignKey(
+        Department,
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name='substitute_coverages',
-        verbose_name='Participação substituta',
+        related_name='pending_acknowledgments',
+        verbose_name='Departamento do escopo',
     )
-    substitute_collaborator = models.ForeignKey(
-        Collaborator,
+    acknowledged_by = models.ForeignKey(
+        'accounts.User',
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name='coverages',
-        verbose_name='Colaborador substituto',
+        related_name='scheduling_pending_acknowledgments',
+        verbose_name='Registrada por',
     )
-    substitute_collaborator_name = models.CharField(
-        'Nome do substituto (histórico)', max_length=150, blank=True,
+    acknowledged_at = models.DateTimeField(
+        'Registrada em', default=timezone.now,
+    )
+    reason_category = models.CharField(
+        'Motivo por categoria',
+        max_length=30,
+        choices=ReasonCategory.choices,
+        blank=True,
         default='',
     )
-    approved_by = models.ForeignKey(
+    state_fingerprint = models.CharField(
+        'Assinatura do estado pendente',
+        max_length=128,
+        blank=True,
+        default='',
+    )
+    active = models.BooleanField('Ativa', default=True)
+    invalidated_at = models.DateTimeField(
+        'Invalidada em', null=True, blank=True,
+    )
+    invalidated_reason = models.CharField(
+        'Motivo da invalidação', max_length=40, blank=True, default='',
+    )
+    invalidated_by = models.ForeignKey(
         'accounts.User',
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name='scheduling_coverages_approved',
-        verbose_name='Aprovada por',
+        related_name='scheduling_pending_invalidated',
+        verbose_name='Invalidada por',
     )
-    approved_at = models.DateTimeField('Aprovada em', null=True, blank=True)
-    closed_by = models.ForeignKey(
+    undone_by = models.ForeignKey(
         'accounts.User',
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name='scheduling_coverages_closed',
-        verbose_name='Encerrada por',
+        related_name='scheduling_pending_undone',
+        verbose_name='Desfeita por',
     )
-    closed_at = models.DateTimeField('Encerrada em', null=True, blank=True)
-    close_reason = models.TextField('Motivo do encerramento', blank=True, default='')
-    notes = models.TextField('Observações', blank=True, default='')
+    undone_at = models.DateTimeField('Desfeita em', null=True, blank=True)
     created_at = models.DateTimeField('Criada em', auto_now_add=True)
     updated_at = models.DateTimeField('Atualizada em', auto_now=True)
 
     class Meta:
-        verbose_name = 'Cobertura'
-        verbose_name_plural = 'Coberturas'
+        verbose_name = 'Ciência de Pendência Conhecida'
+        verbose_name_plural = 'Ciências de Pendências Conhecidas'
+        ordering = ['-acknowledged_at', '-id']
         indexes = [
-            models.Index(fields=['status'], name='sched_coverage_status_idx'),
-        ]
-
-    def save(self, *args, **kwargs):
-        # A participação original é sempre a do aviso de ausência; preencher
-        # automaticamente evita um vínculo redundante inconsistente.
-        if self.original_participation_id is None and self.absence_notice_id:
-            self.original_participation_id = (
-                self.absence_notice.participation_id
-            )
-        super().save(*args, **kwargs)
-
-    def __str__(self):
-        return f'Cobertura — {self.absence_notice}'
-
-
-class CoverageInvite(models.Model):
-    """Convite para um colaborador cobrir a ausência."""
-
-    class Status(models.TextChoices):
-        PENDING = 'PENDING', 'Pendente'
-        ACCEPTED = 'ACCEPTED', 'Aceito'
-        DECLINED = 'DECLINED', 'Recusado'
-        EXPIRED = 'EXPIRED', 'Expirado'
-
-    coverage = models.ForeignKey(
-        Coverage,
-        on_delete=models.CASCADE,
-        related_name='invites',
-        verbose_name='Cobertura',
-    )
-    collaborator = models.ForeignKey(
-        Collaborator,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='coverage_invites',
-        verbose_name='Colaborador',
-    )
-    collaborator_name = models.CharField(
-        'Nome da pessoa (histórico)', max_length=150, blank=True, default='',
-    )
-    status = models.CharField(
-        'Situação', max_length=10, choices=Status.choices,
-        default=Status.PENDING,
-    )
-    invited_by = models.ForeignKey(
-        'accounts.User',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='scheduling_invites_sent',
-        verbose_name='Convidado por',
-    )
-    invited_at = models.DateTimeField('Convidado em', auto_now_add=True)
-    responded_at = models.DateTimeField('Respondido em', null=True, blank=True)
-
-    class Meta:
-        verbose_name = 'Convite de Cobertura'
-        verbose_name_plural = 'Convites de Cobertura'
-        constraints = [
-            models.UniqueConstraint(
-                fields=['coverage', 'collaborator'],
-                name='sched_unique_coverage_invite',
+            models.Index(
+                fields=['activity', 'active'],
+                name='sched_pending_ack_act_idx',
             ),
         ]
 
     def __str__(self):
-        person = self.collaborator or self.collaborator_name
-        return f'{person} — {self.coverage}'
+        state = 'ativa' if self.active else 'inativa'
+        return f'Ciência — {self.activity} ({state})'
 
 
 class LegacyScale(models.Model):

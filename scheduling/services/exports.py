@@ -207,9 +207,11 @@ def _export_activity(row):
         'title': row['title'],
         'category': row['category'],
         'requires_scale': row['requires_scale'],
+        'has_occurred': row.get('has_occurred', False),
         'status': row['status'],
         'status_label': row['status_label'],
         'order_items': row.get('order_items', []),
+        'pending_acknowledgment': row.get('pending_acknowledgment'),
         'departments': [
             {
                 'id': department['id'],
@@ -270,6 +272,7 @@ def _export_activity(row):
                 'name': role['name'],
                 'person': role['person'],
                 'has_responsible': role.get('has_responsible', bool(role['person'])),
+                'is_visitor': role.get('is_visitor', False),
                 'in_worship_order': role.get('in_worship_order', True),
                 'member_photo_url': role.get('member_photo_url'),
                 'assigned_member_photo_url': role.get(
@@ -494,7 +497,7 @@ def build_text(data):
 
 
 EXPORT_STATUS_LABELS = {
-    'READY': 'Tudo pronto',
+    'READY': 'Escala completa',
     'OPEN_SLOTS': 'Falta 1 pessoa',
     'PENDING_CONFIRMATION': 'Falta 1 confirmação',
     'NO_SCALE': 'Não precisa de escala',
