@@ -924,8 +924,17 @@ class DepartmentFunctionSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'department', 'team', 'name',
             'is_active', 'sort_order',
+            'used_in_activities', 'default_required_count',
+            'rotation_enabled',
         ]
         validators = []
+
+    def validate_default_required_count(self, value):
+        if value is None or value < 1 or value > 99:
+            raise serializers.ValidationError(
+                'Informe entre 1 e 99 pessoas necessárias por culto.',
+            )
+        return value
 
     def validate(self, attrs):
         instance = self.instance
@@ -972,7 +981,7 @@ class CollaboratorFunctionReadSerializer(serializers.ModelSerializer):
         model = CollaboratorFunction
         fields = [
             'id', 'function', 'function_name', 'is_primary', 'is_active',
-            'notes',
+            'in_rotation', 'notes',
         ]
 
 
@@ -981,6 +990,7 @@ class CollaboratorFunctionWriteSerializer(serializers.Serializer):
         queryset=DepartmentFunction.objects.all(),
     )
     is_primary = serializers.BooleanField(required=False, default=False)
+    in_rotation = serializers.BooleanField(required=False)
     notes = serializers.CharField(
         required=False, allow_blank=True, default='',
     )
@@ -1717,3 +1727,27 @@ def absence_notice_reason_payload(notice, user, request=None):
         'reason_visibility': notice.reason_visibility,
         'has_reason': bool((notice.reason_text or '').strip()),
     }
+
+
+class RotationSuggestionItemSerializer(serializers.Serializer):
+    """Item do rodízio: função-alvo, quantidade e exclusões do rascunho."""
+
+    function = serializers.PrimaryKeyRelatedField(
+        queryset=DepartmentFunction.objects.all(),
+    )
+    count = serializers.IntegerField(
+        required=False, min_value=1, max_value=99, default=1,
+    )
+    exclude_collaborator_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        required=False, default=list, allow_empty=True, max_length=500,
+    )
+
+
+class RotationSuggestionRequestSerializer(serializers.Serializer):
+    department = serializers.PrimaryKeyRelatedField(
+        queryset=Department.objects.all(),
+    )
+    items = RotationSuggestionItemSerializer(
+        many=True, allow_empty=True, max_length=50,
+    )

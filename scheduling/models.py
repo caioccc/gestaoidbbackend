@@ -9,7 +9,7 @@ Nenhum dado pessoal sensível é duplicado aqui: o diretório (`accounts.Member`
 continua sendo a fonte de nome/telefone. O cadastro manual é exceção.
 """
 from django.core.exceptions import ValidationError
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
@@ -383,6 +383,24 @@ class DepartmentFunction(models.Model):
     name = models.CharField('Nome', max_length=120)
     is_active = models.BooleanField('Ativa', default=True)
     sort_order = models.PositiveIntegerField('Ordem', default=0)
+    used_in_activities = models.BooleanField(
+        'Usada nos cultos', default=False,
+        help_text=(
+            'Ao adicionar o departamento a uma atividade, cria a vaga desta '
+            'função com a quantidade padrão.'
+        ),
+    )
+    default_required_count = models.PositiveSmallIntegerField(
+        'Pessoas necessárias por culto', default=1,
+        validators=[MinValueValidator(1), MaxValueValidator(99)],
+    )
+    rotation_enabled = models.BooleanField(
+        'Rodízio de pessoas', default=True,
+        help_text=(
+            'Sugere no rascunho da escala quem está há mais tempo sem servir '
+            'nesta função.'
+        ),
+    )
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
     updated_at = models.DateTimeField('Atualizado em', auto_now=True)
 
@@ -400,6 +418,10 @@ class DepartmentFunction(models.Model):
                 fields=['department', 'name'],
                 condition=models.Q(team__isnull=True),
                 name='sched_unique_function_department_name_no_team',
+            ),
+            models.CheckConstraint(
+                condition=Q(default_required_count__gte=1),
+                name='sched_function_default_count_positive',
             ),
         ]
 
@@ -497,6 +519,13 @@ class CollaboratorFunction(models.Model):
     )
     is_primary = models.BooleanField('Função principal', default=False)
     is_active = models.BooleanField('Ativa', default=True)
+    in_rotation = models.BooleanField(
+        'Participa do rodízio', default=True,
+        help_text=(
+            'Quando ligado, a pessoa pode ser sugerida pelo rodízio desta '
+            'função.'
+        ),
+    )
     notes = models.TextField('Observações', blank=True, default='')
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
     updated_at = models.DateTimeField('Atualizado em', auto_now=True)

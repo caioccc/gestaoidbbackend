@@ -78,6 +78,7 @@ from scheduling.permissions import (
     can_manage_team,
     can_read_church,
     get_activity_scale_scope,
+    get_department_team_scope,
     get_manageable_departments,
     get_scale_coordinator_department_ids,
     get_team_manage_scope,
@@ -119,6 +120,7 @@ from scheduling.serializers import (
     ParticipationStatusSerializer,
     PendingAcknowledgmentResponseSerializer,
     PendingAcknowledgmentWriteSerializer,
+    RotationSuggestionRequestSerializer,
     ScaleCopyWriteSerializer,
     ScaleSerializer,
     ScaleWriteSerializer,
@@ -130,6 +132,7 @@ from scheduling.services.activity_time import activity_has_occurred
 from scheduling.services import members as member_service
 from scheduling.services.audit import record_scope_denied
 from scheduling.services import pending as pending_service
+from scheduling.services import rotation as rotation_service
 from scheduling.services import scale_copy as scale_copy_service
 from scheduling.services import scales as scale_service
 from scheduling.services.alerts import (
@@ -867,6 +870,76 @@ class ActivityViewSet(viewsets.GenericViewSet):
         )
         return Response(ActivityOrderResponseSerializer(payload).data)
 
+    @action(detail=True, methods=['post'], url_path='rotation-suggestions')
+    def rotation_suggestions(self, request, pk=None):
+        """Sugere as próximas pessoas do rodízio por função (FR-118).
+
+        Cálculo somente leitura: não grava dados nem auditoria no sucesso;
+        negativas de escopo são auditadas sem PII.
+        """
+        activity = self.get_object()
+        serializer = RotationSuggestionRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        department = data['department']
+        if (
+            department.church_id != activity.church_id
+            or department.deleted_at is not None
+        ):
+            raise ValidationError({
+                'department': 'Departamento inválido para esta atividade.',
+            })
+        for item in data['items']:
+            if item['function'].department_id != department.id:
+                raise ValidationError({
+                    'items': (
+                        'A função precisa ser do departamento informado.'
+                    ),
+                })
+        require_scale_manage(
+            request.user, activity, department_ids=[department.id],
+            request=request,
+        )
+        _require_activity_not_occurred(activity)
+        team_scope = get_department_team_scope(request.user, department)
+        if is_activity_scale_coordinator(request.user, activity):
+            team_scope = None
+        results = []
+        already_suggested = set()
+        for item in data['items']:
+            function = item['function']
+            if team_scope is not None and (
+                function.team_id is None
+                or function.team_id not in team_scope
+            ):
+                _record_activity_denied(request.user, activity, request)
+                raise ScopeDenied()
+            excluded = set(item['exclude_collaborator_ids'])
+            excluded |= already_suggested
+            candidates = rotation_service.suggest_rotation_candidates(
+                activity,
+                function,
+                item['count'],
+                exclude_collaborator_ids=excluded,
+                team_scope=team_scope,
+            )
+            suggested = [
+                {
+                    'collaborator_id': collaborator.id,
+                    'name': rotation_service.collaborator_name(collaborator),
+                }
+                for collaborator in candidates
+            ]
+            already_suggested.update(
+                row['collaborator_id'] for row in suggested
+            )
+            results.append({
+                'function': function.id,
+                'rotation_enabled': function.rotation_enabled,
+                'suggested': suggested,
+            })
+        return Response({'items': results})
+
     @action(
         detail=True,
         methods=['post'],
@@ -1241,14 +1314,18 @@ def _sync_collaborator_functions(collaborator, functions):
                 collaborator=collaborator,
                 function_id=function_id,
                 is_primary=item.get('is_primary', False),
+                in_rotation=item.get('in_rotation', True),
                 notes=item.get('notes', ''),
             )
         else:
             link.is_primary = item.get('is_primary', link.is_primary)
             link.is_active = True
+            if 'in_rotation' in item:
+                link.in_rotation = item['in_rotation']
             link.notes = item.get('notes', link.notes)
             link.save(update_fields=[
-                'is_primary', 'is_active', 'notes', 'updated_at',
+                'is_primary', 'is_active', 'in_rotation', 'notes',
+                'updated_at',
             ])
     for function_id, link in existing.items():
         if function_id not in desired:
