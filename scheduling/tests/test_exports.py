@@ -656,3 +656,84 @@ class ExportApiTests(TestCase):
         target_block = target_block.split('Semana 3', 1)[0]
         self.assertNotIn('Escala completa', target_block)
         self.assertIn('Falta 1 confirmacao', target_block)
+
+    # ------------------------------------------------------------------ #
+    # Configurações da igreja na exportação (US5, T122)
+    # ------------------------------------------------------------------ #
+    def test_settings_patch_changes_preview_text_and_pdf(self):
+        self.client.force_authenticate(user=self.secretaria)
+        patch = self.client.patch(
+            '/api/scheduling/settings/',
+            {
+                'verse': 'Versículo editado fictício.',
+                'verse_reference': 'Jo 3:16',
+                'verse_translation': 'Tradução Revisada',
+                'footer_message': 'Mensagem editada fictícia.',
+                'contact_text': 'Secretaria: (83) 0000-1111',
+                'pdf_columns': [
+                    {'key': 'activity', 'visible': True, 'order': 0},
+                    {'key': 'date', 'visible': True, 'order': 1},
+                    {'key': 'time', 'visible': False, 'order': 2},
+                ],
+            },
+            format='json',
+        )
+        self.assertEqual(patch.status_code, status.HTTP_200_OK, patch.data)
+
+        preview = self._get(self.secretaria, PREVIEW_URL)
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        self.assertEqual(preview.data['verse'], 'Versículo editado fictício.')
+        self.assertEqual(preview.data['verse_reference'], 'Jo 3:16')
+        self.assertEqual(preview.data['verse_translation'], 'Tradução Revisada')
+        self.assertEqual(preview.data['footer_message'], 'Mensagem editada fictícia.')
+        self.assertEqual(
+            preview.data['contact_text'], 'Secretaria: (83) 0000-1111',
+        )
+        self.assertEqual(
+            [column['key'] for column in preview.data['columns']],
+            ['activity', 'date', 'time'],
+        )
+        self.assertFalse(preview.data['columns'][2]['visible'])
+
+        text = self._get(self.secretaria, TEXT_URL).data['text']
+        self.assertIn('Versículo editado fictício.', text)
+        self.assertIn('Jo 3:16', text)
+        self.assertIn('Tradução Revisada', text)
+        self.assertIn('Mensagem editada fictícia.', text)
+        self.assertIn('Secretaria: (83) 0000-1111', text)
+
+        pdf_response = self._get(self.secretaria, PDF_URL)
+        self.assertEqual(pdf_response.status_code, status.HTTP_200_OK)
+        pdf_text, _reader = self._pdf_text(pdf_response)
+        plain = ' '.join(normalize(pdf_text).split())
+        self.assertIn('Versiculo editado ficticio.', plain)
+        self.assertIn('Jo 3:16', pdf_text)
+        self.assertIn('Traducao Revisada', plain)
+        self.assertIn('Mensagem editada ficticia.', plain)
+        self.assertIn('Secretaria: (83) 0000-1111', plain)
+        self.assertNotIn(PERSONAL_PHONE, text)
+        self.assertNotIn(PERSONAL_PHONE, pdf_text)
+        self.assertNotIn(MANUAL_PHONE, text)
+        self.assertNotIn(MANUAL_PHONE, pdf_text)
+
+    def test_settings_patch_response_never_exposes_other_church(self):
+        other_church = make_scheduling_church('Outra Igreja Config Export')
+        make_settings(
+            other_church,
+            verse='Versículo sigiloso de outra igreja.',
+        )
+        self.client.force_authenticate(user=self.secretaria)
+        response = self.client.patch(
+            '/api/scheduling/settings/',
+            {'verse': 'Texto da igreja da exportação.'},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response.data['verse'], 'Texto da igreja da exportação.',
+        )
+        self.assertNotIn('outra igreja', str(response.data))
+        self.assertEqual(
+            SchedulingSettings.objects.get(church=other_church).verse,
+            'Versículo sigiloso de outra igreja.',
+        )
