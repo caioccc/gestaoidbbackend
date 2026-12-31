@@ -325,6 +325,13 @@ class ScopesApiTests(TestCase):
 
         duplicate = self._post(self.admin, DEPARTMENT_ROLES_URL, payload)
         self.assertEqual(duplicate.status_code, status.HTTP_400_BAD_REQUEST)
+        duplicate_text = str(duplicate.data)
+        self.assertIn(
+            'Esta pessoa já tem este papel neste departamento.',
+            duplicate_text,
+        )
+        self.assertNotIn('set único', duplicate_text)
+        self.assertNotIn('department, user, role', duplicate_text)
 
         sector_payload = {
             'sector': self.sector.id, 'user': self.target.id, 'role': 'LEADER',
@@ -335,12 +342,17 @@ class ScopesApiTests(TestCase):
             ).status_code,
             status.HTTP_201_CREATED,
         )
-        self.assertEqual(
-            self._post(
-                self.admin, SECTOR_ROLES_URL, sector_payload,
-            ).status_code,
-            status.HTTP_400_BAD_REQUEST,
+        sector_duplicate = self._post(
+            self.admin, SECTOR_ROLES_URL, sector_payload,
         )
+        self.assertEqual(
+            sector_duplicate.status_code, status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn(
+            'Esta pessoa já tem este papel neste setor.',
+            str(sector_duplicate.data),
+        )
+        self.assertNotIn('set único', str(sector_duplicate.data))
 
     def test_invalid_role_and_cross_church_targets_are_rejected(self):
         cases = [

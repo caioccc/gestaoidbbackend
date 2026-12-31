@@ -1807,6 +1807,9 @@ class DepartmentRoleSerializer(serializers.ModelSerializer):
             'role', 'role_label', 'is_active',
         ]
         read_only_fields = ['id']
+        # A duplicidade é validada abaixo com mensagem humana, sem o jargão
+        # do validador automático de unicidade do DRF.
+        validators = []
 
     def validate_department(self, value):
         church = get_active_church(self.context['request'])
@@ -1836,9 +1839,11 @@ class DepartmentRoleSerializer(serializers.ModelSerializer):
             if instance is not None:
                 existing = existing.exclude(pk=instance.pk)
             if existing.exists():
-                raise serializers.ValidationError(
-                    {'role': 'Este papel já está atribuído a esta pessoa.'},
-                )
+                raise serializers.ValidationError({
+                    'role': (
+                        'Esta pessoa já tem este papel neste departamento.'
+                    ),
+                })
         return attrs
 
 
@@ -1854,6 +1859,8 @@ class SectorRoleSerializer(serializers.ModelSerializer):
             'role', 'role_label', 'is_active',
         ]
         read_only_fields = ['id']
+        # Ver DepartmentRoleSerializer: mensagem humana para duplicidade.
+        validators = []
 
     def validate_sector(self, value):
         church = get_active_church(self.context['request'])
@@ -1881,9 +1888,11 @@ class SectorRoleSerializer(serializers.ModelSerializer):
             if instance is not None:
                 existing = existing.exclude(pk=instance.pk)
             if existing.exists():
-                raise serializers.ValidationError(
-                    {'role': 'Este papel já está atribuído a esta pessoa.'},
-                )
+                raise serializers.ValidationError({
+                    'role': (
+                        'Esta pessoa já tem este papel neste setor.'
+                    ),
+                })
         return attrs
 
 
