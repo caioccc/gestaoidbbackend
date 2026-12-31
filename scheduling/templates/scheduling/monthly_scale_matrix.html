@@ -19,12 +19,12 @@
     .header-left { width: 58%; }
     .header-right { width: 30%; text-align: right; }
     .header-qr { width: 12%; text-align: right; }
-    .logo { width: 17mm; max-height: 15mm; }
-    .monogram {
-      display: inline-block; width: 28px; height: 28px;
-      line-height: 28px; text-align: center;
-      background: #0f766e; color: #ffffff;
-      font-weight: bold; font-size: 9pt; border-radius: 5px;
+    .logo { width: 16mm; max-height: 15mm; }
+    table.monogram-table { width: auto; border-collapse: collapse; margin: 0; }
+    table.monogram-table td.monogram-cell {
+      width: 28px; padding: 5px 4px; text-align: center; vertical-align: middle;
+      background-color: #0f766e; color: #ffffff;
+      font-weight: bold; font-size: 8.5pt; line-height: 1;
     }
     .church { font-size: 8pt; font-weight: bold; color: #0f766e; margin-top: 0.5mm; }
     .title { font-size: 12pt; font-weight: bold; }
@@ -72,32 +72,55 @@
     .time-cell { white-space: nowrap; color: #4b5563; font-size: 6pt; }
     .activity-cell { font-size: 7pt; }
     .activity-title { font-weight: bold; line-height: 1.15; }
-    .status { font-size: 5.5pt; font-weight: bold; margin-top: 0.3mm; }
-    .status.ready { color: #15803d; }
-    .status.open_slots { color: #b45309; }
-    .status.pending_confirmation { color: #b45309; }
-    .status.no_scale { color: #6b7280; }
-    .status.cancelled { color: #b91c1c; }
+    .status-badge {
+      display: inline-block; border-radius: 999px;
+      padding: 0.3mm 1.2mm; font-size: 5.3pt; font-weight: bold;
+      margin-top: 0.3mm;
+    }
+    .status-badge.good, .status-badge.ready { background: #e6f2ec; color: #1d6b4d; }
+    .status-badge.warn, .status-badge.open_slots, .status-badge.pending_confirmation { background: #fbf1e1; color: #93500a; }
+    .status-badge.neutral, .status-badge.no_scale { background: #eef2f5; color: #566270; }
+    .status-badge.bad, .status-badge.cancelled { background: #fbebe9; color: #b3261e; }
+    .status-badge--mini { font-size: 4.9pt; padding: 0.1mm 0.8mm; margin-top: 0; }
     .event { color: #6d28d9; font-size: 5.5pt; font-weight: bold; }
     .roles-cell { font-size: 6pt; }
-    .role { margin-bottom: 0.7mm; }
-    .role-label { color: #6b7280; font-size: 5.3pt; font-weight: bold; letter-spacing: 0.2pt; text-transform: uppercase; }
-    .role-value { font-size: 6pt; }
+    .role { margin-bottom: 0.8mm; }
+    .role-head { line-height: 1.25; }
+    .role-label { color: #374151; font-size: 5.8pt; font-weight: bold; letter-spacing: 0.1pt; }
+    .order-badge {
+      display: inline-block; padding: 0 0.7mm;
+      border-radius: 2px; background: #e7eef6; color: #1b3e60;
+      font-size: 5.2pt; font-weight: bold; margin-right: 0.6mm;
+    }
     .dept-tag {
       display: inline-block; border: 1px solid #99d6cd;
       background: #eefaf7; color: #0f766e;
       font-size: 5pt; font-weight: bold; letter-spacing: 0.1pt;
       padding: 0.2mm 0.6mm; text-transform: uppercase;
     }
+    .team-tag {
+      display: inline-block; border: 1px solid #d1d5db;
+      background: #f9fafb; color: #374151;
+      font-size: 5pt; font-weight: bold; padding: 0.2mm 0.6mm;
+    }
+    .soft-tag {
+      display: inline-block; border-radius: 2px;
+      background: #e7eef6; color: #1b3e60;
+      font-size: 4.9pt; font-weight: bold; padding: 0.1mm 0.6mm;
+    }
     .dept-cell { font-size: 6pt; }
     .function { color: #6b7280; font-size: 5.2pt; font-weight: bold; letter-spacing: 0.1pt; text-transform: uppercase; margin-top: 0.5mm; }
-    .person { font-size: 6.2pt; line-height: 1.2; margin: 0.2mm 0; }
+    .fallback-group { color: #1f2937; font-size: 5.8pt; font-weight: bold; margin-top: 0.6mm; }
+    .person { font-size: 6.2pt; line-height: 1.25; margin: 0.2mm 0; }
     .person .pending { color: #b45309; font-size: 5.3pt; }
     .open-slot {
       display: inline-block; border: 1px dashed #9ca3af;
       color: #6b7280; font-size: 5.2pt; font-weight: bold;
       padding: 0.2mm 0.6mm; margin-top: 0.3mm;
     }
+    .unit-row { font-size: 6pt; line-height: 1.3; margin: 0.3mm 0; }
+    .unit-name { font-weight: bold; }
+    .muted-note { color: #6b7280; font-size: 5.3pt; }
     .empty-cell { color: #cbd5e1; text-align: center; }
     .muted { color: #6b7280; }
     .footer { border-top: 1px solid #d1d5db; margin-top: 1.5mm; padding-top: 1mm; }
@@ -120,7 +143,9 @@
         {% if logo_src %}
           <img class="logo" src="{{ logo_src }}" alt="Logo da igreja">
         {% else %}
-          <div class="monogram">{{ church_initials }}</div>
+          <table class="monogram-table"><tr>
+            <td class="monogram-cell">{{ church_initials }}</td>
+          </tr></table>
         {% endif %}
         <div class="church">{{ church.name }}</div>
       </td>
@@ -137,7 +162,7 @@
     </tr></table>
 
     <div class="legend">
-      <span class="ok">✓ Nome sem marca = confirmada</span><span class="sep">·</span>
+      <span class="ok">✓ Confirmada</span><span class="sep">·</span>
       <span class="wait">Aguardando confirmação</span><span class="sep">·</span>
       <span class="open">+ Vaga aberta</span><span class="sep">·</span>
       <span class="muted">Não precisa de escala</span><span class="sep">·</span>
@@ -187,36 +212,49 @@
               <td class="time-cell">{{ row.activity.time_label }}</td>
               <td class="activity-cell">
                 <div class="activity-title">{{ row.activity.title }}</div>
-                <div class="status {{ row.status.key }}">{{ row.status.label }}</div>
+                <span class="status-badge {{ row.status.key }}">{{ row.status.label }}</span>
                 {% if row.status.special %}<div class="event">★ Evento</div>{% endif %}
               </td>
               <td class="roles-cell">
                 {% for role in row.roles %}
                   <div class="role">
-                    <span class="role-label">{{ role.label }}</span>
-                    <span class="role-value">
-                      {% if role.department %}
-                        <span class="dept-tag">{{ role.department }}</span>{% if role.person %} {{ role.person }}{% endif %}
-                      {% else %}
-                        {{ role.person }}
-                      {% endif %}
-                    </span>
+                    <div class="role-head">
+                      {% if role.order %}<span class="order-badge">{{ role.order }}º</span>{% endif %}
+                      <span class="role-label">{{ role.name }}</span>
+                      {% if role.department %}<span class="dept-tag">{{ role.department }}</span>{% endif %}
+                      {% if role.team %}<span class="team-tag">{{ role.team }}</span>{% endif %}
+                    </div>
+                    {% for person in role.people %}
+                      <div class="person">• {{ person.name }}{% if person.is_visitor %} <span class="soft-tag">Visitante</span>{% endif %}</div>
+                    {% endfor %}
+                    {% if role.notes %}<div class="muted-note">{{ role.notes }}</div>{% endif %}
                   </div>
                 {% endfor %}
               </td>
               {% for cell in row.cells %}
                 <td class="dept-cell{% if forloop.first %} group-start{% endif %}">
-                  {% for position in cell.positions %}
-                    <div class="function">{{ position.function }}{% if position.team %} · {{ position.team }}{% endif %}</div>
-                    {% for person in position.people %}
-                      <div class="person">• {{ person.name }}{% if person.display_state == 'PENDING' %}<span class="pending"> · aguardando</span>{% endif %}</div>
+                  {% for group_positions in cell.position_groups %}
+                    {% if group_positions.team_name %}
+                      <div class="fallback-group">
+                        {% if group_positions.order %}<span class="order-badge">{{ group_positions.order }}º</span>{% endif %}
+                        {{ group_positions.team_name }}
+                      </div>
+                    {% endif %}
+                    {% for position in group_positions.positions %}
+                      <div class="function">{{ position.function }}</div>
+                      {% for person in position.people %}
+                        <div class="person">• {{ person.name }} <span class="status-badge status-badge--mini {{ person.tone }}">{{ person.status_label }}</span></div>
+                      {% endfor %}
+                      {% for _ in position.open_range %}<div class="open-slot">+ Vaga aberta</div>{% endfor %}
                     {% endfor %}
-                    {% for _ in position.open_range %}<div class="open-slot">+ Vaga aberta</div>{% endfor %}
                   {% endfor %}
                   {% for group in cell.group_assignments %}
-                    <div class="function">{{ group.line }}</div>
+                    <div class="unit-row">
+                      <span class="unit-name">{{ group.name }}</span>
+                      <span class="status-badge status-badge--mini {{ group.tone }}">{{ group.status_label }}</span>
+                    </div>
                   {% endfor %}
-                  {% if not cell.positions and not cell.group_assignments %}
+                  {% if not cell.position_groups and not cell.group_assignments %}
                     <div class="empty-cell">·</div>
                   {% endif %}
                 </td>
@@ -240,7 +278,7 @@
 
     {% if forloop.last and verse %}
       <div class="verse">
-        “{{ verse }}” <span class="reference">{{ verse_reference }}{% if verse_translation %} · {{ verse_translation }}{% endif %}</span>
+        “{{ verse }}”{% if verse_reference %} <span class="reference">{{ verse_reference }}</span>{% endif %}{% if verse_translation %} · {{ verse_translation }}{% endif %}
       </div>
     {% endif %}
   </div>

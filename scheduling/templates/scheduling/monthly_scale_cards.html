@@ -19,12 +19,12 @@
     .header-left { width: 55%; }
     .header-right { width: 33%; text-align: right; }
     .header-qr { width: 12%; text-align: right; }
-    .logo { width: 26mm; max-height: 24mm; }
-    .monogram {
-      display: inline-block; width: 40px; height: 40px;
-      line-height: 40px; text-align: center;
-      background: #0f766e; color: #ffffff;
-      font-weight: bold; font-size: 13pt; border-radius: 6px;
+    .logo { width: 22mm; max-height: 22mm; }
+    table.monogram-table { width: auto; border-collapse: collapse; margin: 0; }
+    table.monogram-table td.monogram-cell {
+      width: 36px; padding: 7px 5px; text-align: center; vertical-align: middle;
+      background-color: #0f766e; color: #ffffff;
+      font-weight: bold; font-size: 11pt; line-height: 1;
     }
     .church { font-size: 10.5pt; font-weight: bold; color: #0f766e; margin-top: 1mm; }
     .title { font-size: 15pt; font-weight: bold; }
@@ -56,53 +56,80 @@
     .program .date { color: #64748b; font-size: 7pt; font-weight: bold; margin-right: 2mm; }
     .program .muted { color: #6b7280; font-size: 7pt; margin-left: 2mm; }
     .card {
-      width: 100%; border-collapse: collapse;
-      border: 1px solid #dde4ea; margin: 0 0 3mm 0;
+      width: 100%;
+      border: 1px solid #dde4ea;
+      margin: 0 0 3mm 0;
+      padding-left: 3mm; padding-right: 3mm;
     }
-    .card td { vertical-align: top; }
-    .date-cell {
-      width: 18mm; border-right: 1px solid #eef2f5;
-      text-align: center; padding: 2.5mm 1mm;
+    .card div { border: none; }
+    .card .open-slot { border: 1px dashed #9ca3af; }
+    .card-head { margin-top: 2mm; margin-bottom: 0.6mm; }
+    .card-end { margin-top: 2mm; }
+    .day { font-size: 11pt; font-weight: bold; }
+    .weekday { color: #64748b; font-size: 6pt; font-weight: bold; letter-spacing: 0.4pt; margin-right: 1mm; }
+    .time { color: #4b5563; font-size: 7pt; font-weight: bold; margin-right: 1.5mm; }
+    .card-title { font-size: 11pt; font-weight: bold; line-height: 1.15; margin-right: 1.5mm; }
+    .status-line { margin-top: 0.8mm; }
+    .status-badge {
+      display: inline-block; border-radius: 999px;
+      padding: 0.5mm 1.8mm; font-size: 6.5pt; font-weight: bold;
+      white-space: nowrap;
     }
-    .day { font-size: 20pt; font-weight: bold; line-height: 1; }
-    .weekday { color: #64748b; font-size: 6pt; font-weight: bold; letter-spacing: 0.4pt; margin-top: 1mm; }
-    .time { color: #4b5563; font-size: 7pt; font-weight: bold; margin-top: 1mm; }
-    .card-body { padding: 2mm 3mm 2.5mm 3mm; }
-    .card-title { font-size: 11pt; font-weight: bold; line-height: 1.15; }
-    .status { font-size: 7pt; font-weight: bold; margin-top: 1mm; }
-    .status.ready { color: #15803d; }
-    .status.open_slots { color: #b45309; }
-    .status.pending_confirmation { color: #b45309; }
-    .status.no_scale { color: #6b7280; }
-    .status.cancelled { color: #b91c1c; }
-    .card-inner { width: 100%; border-collapse: collapse; border-top: 1px solid #eef2f5; margin-top: 1.5mm; }
-    .card-inner td { padding: 1.5mm 0 0 0; }
-    .roles-cell { width: 37%; padding-right: 3mm !important; border-right: 1px solid #eef2f5; }
-    .depts-cell { width: 63%; padding-left: 3mm !important; }
-    .block-label { color: #6b7280; font-size: 6pt; font-weight: bold; letter-spacing: 0.3pt; text-transform: uppercase; margin-bottom: 1mm; }
-    .roles { width: 100%; border-collapse: collapse; }
-    .roles td { padding: 0.5mm 0; vertical-align: top; }
-    .role-label { color: #6b7280; font-size: 6pt; font-weight: bold; letter-spacing: 0.2pt; text-transform: uppercase; width: 20mm; }
-    .role-value { font-size: 7.5pt; }
-    .muted-note { color: #6b7280; font-size: 6.5pt; }
+    .status-badge.good { background: #e6f2ec; color: #1d6b4d; }
+    .status-badge.warn { background: #fbf1e1; color: #93500a; }
+    .status-badge.neutral { background: #eef2f5; color: #566270; }
+    .status-badge.bad { background: #fbebe9; color: #b3261e; }
+    .status-badge.ready { background: #e6f2ec; color: #1d6b4d; }
+    .status-badge.open_slots { background: #fbf1e1; color: #93500a; }
+    .status-badge.pending_confirmation { background: #fbf1e1; color: #93500a; }
+    .status-badge.no_scale { background: #eef2f5; color: #566270; }
+    .status-badge.cancelled { background: #fbebe9; color: #b3261e; }
+    .event { color: #6d28d9; font-size: 6.5pt; font-weight: bold; }
+    .block-label { color: #6b7280; font-size: 6pt; font-weight: bold; letter-spacing: 0.3pt; text-transform: uppercase; margin: 1.5mm 0 0.8mm 0; }
+    .outside-block { border-bottom: 1px solid #eef2f5; padding-bottom: 1mm; margin-bottom: 1mm; }
+    .role-block { margin: 0 0 1.2mm 0; }
+    .role-head { }
+    .role-name { font-size: 7.8pt; font-weight: bold; color: #1f2937; }
+    .order-badge {
+      display: inline-block; min-width: 5mm; padding: 0.2mm 1mm;
+      border-radius: 3px; background: #e7eef6; color: #1b3e60;
+      font-size: 6.5pt; font-weight: bold; text-align: center;
+      margin-right: 1mm;
+    }
     .dept-tag {
       display: inline-block; border: 1px solid #99d6cd;
       background: #eefaf7; color: #0f766e;
       font-size: 5.8pt; font-weight: bold; letter-spacing: 0.2pt;
-      padding: 0.3mm 1mm; text-transform: uppercase;
+      padding: 0.2mm 1mm; text-transform: uppercase; margin-left: 1mm;
     }
-    .dept-columns { width: 100%; border-collapse: collapse; }
-    .dept-columns td { width: 50%; vertical-align: top; padding: 0 2mm 0 0; }
-    .dept-columns td + td { padding: 0 0 0 2mm; border-left: 1px solid #eef2f5; }
-    .dept-name { color: #0f766e; font-size: 6.5pt; font-weight: bold; letter-spacing: 0.2pt; text-transform: uppercase; margin-top: 1mm; }
-    .function { color: #6b7280; font-size: 5.8pt; font-weight: bold; letter-spacing: 0.2pt; text-transform: uppercase; margin-top: 0.8mm; }
-    .person { font-size: 7.5pt; line-height: 1.25; margin: 0.3mm 0; }
-    .person .pending { color: #b45309; font-size: 6.2pt; }
+    .team-tag {
+      display: inline-block; border: 1px solid #d1d5db;
+      background: #f9fafb; color: #374151;
+      font-size: 5.8pt; font-weight: bold; padding: 0.2mm 1mm; margin-left: 1mm;
+    }
+    .soft-tag {
+      display: inline-block; border-radius: 3px;
+      background: #e7eef6; color: #1b3e60;
+      font-size: 5.8pt; font-weight: bold; padding: 0.2mm 1mm;
+    }
+    .muted-note { color: #6b7280; font-size: 6.5pt; margin-top: 0.4mm; }
+    .moment { margin: 0 0 1.5mm 0; }
+    .moment-head { margin-bottom: 0.5mm; }
+    .moment-name { font-size: 8pt; font-weight: bold; color: #1f2937; }
+    .position { margin: 0.4mm 0 0.8mm 2mm; }
+    .function { color: #6b7280; font-size: 5.8pt; font-weight: bold; letter-spacing: 0.2pt; text-transform: uppercase; }
+    .person-row { font-size: 7.5pt; line-height: 1.35; margin: 0.2mm 0; }
+    .bullet { color: #6b7280; }
     .open-slot {
       display: inline-block; border: 1px dashed #9ca3af;
       color: #6b7280; font-size: 6pt; font-weight: bold;
       padding: 0.3mm 1mm; margin: 0.4mm 0;
     }
+    .unit-row { font-size: 7.5pt; line-height: 1.35; margin: 0.3mm 0 0.3mm 2mm; }
+    .unit-name { font-weight: bold; }
+    .fallback-dept { border-top: 1px solid #eef2f5; padding-top: 1mm; margin-top: 1mm; }
+    .dept-name { color: #0f766e; font-size: 8pt; font-weight: bold; margin-bottom: 0.5mm; }
+    .fallback-group { margin: 0.8mm 0 0.3mm 1mm; font-size: 7.5pt; }
     .empty { padding: 8mm; border: 1px dashed #9ca3af; color: #4b5563; text-align: center; }
     .footer { border-top: 1px solid #d1d5db; margin-top: 2mm; padding-top: 1.5mm; }
     .footer table { width: 100%; border-collapse: collapse; }
@@ -124,7 +151,9 @@
         {% if logo_src %}
           <img class="logo" src="{{ logo_src }}" alt="Logo da igreja">
         {% else %}
-          <div class="monogram">{{ church_initials }}</div>
+          <table class="monogram-table"><tr>
+            <td class="monogram-cell">{{ church_initials }}</td>
+          </tr></table>
         {% endif %}
         <div class="church">{{ church.name }}</div>
       </td>
@@ -141,7 +170,7 @@
     </tr></table>
 
     <div class="legend">
-      <span class="ok">✓ Nome sem marca = confirmada</span><span class="sep">·</span>
+      <span class="ok">✓ Confirmada</span><span class="sep">·</span>
       <span class="wait">Aguardando confirmação</span><span class="sep">·</span>
       <span class="open">+ Vaga aberta</span><span class="sep">·</span>
       <span class="special">★ Evento</span>
@@ -162,63 +191,94 @@
     {% endfor %}
 
     {% for card in page.cards %}
-      <table class="card"><tr>
-        <td class="date-cell">
-          <div class="day">{{ card.activity.date|slice:"8:10" }}</div>
-          <div class="weekday">{{ card.activity.date_label|slice:":3" }}</div>
-          <div class="time">{{ card.activity.time_label }}</div>
-        </td>
-        <td class="card-body">
-          <div class="card-title">{{ card.activity.title }}</div>
-          <div class="status {{ card.status.key }}">{{ card.status.label }}{% if card.status.special %} · Evento{% endif %}</div>
+      <div class="card">
+        <div class="card-head">
+          <span class="day">{{ card.activity.date|slice:"8:10" }}</span>
+          <span class="weekday">{{ card.activity.date_label|slice:":3" }}</span>
+          <span class="time">{{ card.activity.time_label }}</span>
+          <span class="card-title">{{ card.activity.title }}</span>
+          <span class="status-badge {{ card.status.key }}">{{ card.status.label }}</span>
+          {% if card.status.special %}<span class="event">★ Evento</span>{% endif %}
+        </div>
 
-          <table class="card-inner"><tr>
-            <td class="roles-cell">
-              <div class="block-label">Funções de culto</div>
-              {% if card.roles %}
-                <table class="roles">
-                  {% for role in card.roles %}
-                    <tr>
-                      <td class="role-label">{{ role.label }}</td>
-                      <td class="role-value">
-                        {% if role.department %}
-                          <span class="dept-tag">{{ role.department }}</span>{% if role.person %} {{ role.person }}{% endif %}
-                        {% else %}
-                          {{ role.person }}
-                        {% endif %}
-                      </td>
-                    </tr>
-                  {% endfor %}
-                </table>
-              {% else %}
-                <div class="muted-note">Sem funções de culto definidas.</div>
-              {% endif %}
-            </td>
-            <td class="depts-cell">
-              <div class="block-label">Equipes por departamento</div>
-              <table class="dept-columns"><tr>
-                {% for column in card.columns %}
-                  <td class="dept-column">
-                    {% for department in column %}
-                      <div class="dept-name">{{ department.name }}</div>
-                      {% for position in department.positions %}
-                        <div class="function">{{ position.function }}{% if position.team %} · {{ position.team }}{% endif %}</div>
-                        {% for person in position.people %}
-                          <div class="person">• {{ person.name }}{% if person.display_state == 'PENDING' %}<span class="pending"> · aguardando confirmação</span>{% endif %}</div>
-                        {% endfor %}
-                        {% for _ in position.open_range %}<div class="open-slot">+ Vaga aberta</div>{% endfor %}
-                      {% endfor %}
-                      {% for group in department.group_assignments %}
-                        <div class="function">{{ group.line }}</div>
-                      {% endfor %}
+        {% if card.leadership_roles %}
+          <div class="outside-block">
+            <div class="block-label">Fora da ordem</div>
+            {% for role in card.leadership_roles %}
+              {% include "scheduling/_export_role.html" with role=role %}
+            {% endfor %}
+          </div>
+        {% endif %}
+
+        {% if card.moments %}
+          <div class="block-label">Momentos do culto</div>
+          {% for moment in card.moments %}
+            {% if moment.kind == 'SERVICE_ROLE' %}
+              <div class="moment">
+                {% include "scheduling/_export_role.html" with role=moment.role %}
+              </div>
+            {% else %}
+              <div class="moment">
+                <div class="moment-head">
+                  {% if moment.order %}<span class="order-badge">{{ moment.order }}º</span>{% endif %}
+                  <span class="moment-name">{{ moment.name }}</span>
+                  {% if moment.department.name %}<span class="dept-tag">{{ moment.department.name }}</span>{% endif %}
+                </div>
+                {% for position in moment.positions %}
+                  <div class="position">
+                    <div class="function">{{ position.function }}</div>
+                    {% for person in position.people %}
+                      <div class="person-row"><span class="bullet">•</span> {{ person.name }} <span class="status-badge {{ person.tone }}">{{ person.status_label }}</span></div>
                     {% endfor %}
-                  </td>
+                    {% for _ in position.open_range %}<div class="open-slot">+ Vaga aberta</div>{% endfor %}
+                  </div>
                 {% endfor %}
-              </tr></table>
-            </td>
-          </tr></table>
-        </td>
-      </tr></table>
+                {% for group in moment.group_assignments %}
+                  <div class="unit-row">
+                    <span class="unit-name">{{ group.name }}</span>
+                    <span class="status-badge {{ group.tone }}">{{ group.status_label }}</span>
+                  </div>
+                {% endfor %}
+              </div>
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+
+        {% for department in card.fallback_departments %}
+          <div class="fallback-dept">
+            <div class="dept-name">
+              {{ department.name }}
+              {% for assignment in department.department_assignments %}
+                <span class="status-badge {{ assignment.tone }}">{{ assignment.status_label }}</span>
+              {% endfor %}
+            </div>
+            {% for group_positions in department.position_groups %}
+              {% if group_positions.team_name %}
+                <div class="fallback-group">
+                  {% if group_positions.order %}<span class="order-badge">{{ group_positions.order }}º</span>{% endif %}
+                  <span class="unit-name">{{ group_positions.team_name }}</span>
+                </div>
+              {% endif %}
+              {% for position in group_positions.positions %}
+                <div class="position">
+                  <div class="function">{{ position.function }}</div>
+                  {% for person in position.people %}
+                    <div class="person-row"><span class="bullet">•</span> {{ person.name }} <span class="status-badge {{ person.tone }}">{{ person.status_label }}</span></div>
+                  {% endfor %}
+                  {% for _ in position.open_range %}<div class="open-slot">+ Vaga aberta</div>{% endfor %}
+                </div>
+              {% endfor %}
+            {% endfor %}
+            {% for group in department.group_assignments %}
+              <div class="unit-row">
+                <span class="unit-name">{{ group.name }}</span>
+                <span class="status-badge {{ group.tone }}">{{ group.status_label }}</span>
+              </div>
+            {% endfor %}
+          </div>
+        {% endfor %}
+        <div class="card-end"></div>
+      </div>
     {% endfor %}
 
     {% if not page.program and not page.cards %}
@@ -238,7 +298,7 @@
 
     {% if forloop.last and verse %}
       <div class="verse">
-        “{{ verse }}” <span class="reference">{{ verse_reference }}{% if verse_translation %} · {{ verse_translation }}{% endif %}</span>
+        “{{ verse }}”{% if verse_reference %} <span class="reference">{{ verse_reference }}</span>{% endif %}{% if verse_translation %} · {{ verse_translation }}{% endif %}
       </div>
     {% endif %}
   </div>

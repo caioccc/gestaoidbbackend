@@ -1,0 +1,12 @@
+<div class="role-block">
+  <div class="role-head">
+    {% if role.order %}<span class="order-badge">{{ role.order }}º</span>{% endif %}
+    <span class="role-name">{{ role.name }}</span>
+    {% if role.department %}<span class="dept-tag">{{ role.department }}</span>{% endif %}
+    {% if role.team %}<span class="team-tag">{{ role.team }}</span>{% endif %}
+  </div>
+  {% for person in role.people %}
+    <div class="person-row"><span class="bullet">•</span> {{ person.name }}{% if person.is_visitor %} <span class="soft-tag">Visitante</span>{% endif %}</div>
+  {% endfor %}
+  {% if role.notes %}<div class="muted-note">{{ role.notes }}</div>{% endif %}
+</div>

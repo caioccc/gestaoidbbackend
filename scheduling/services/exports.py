@@ -12,8 +12,10 @@ para auditoria e detecção de material desatualizado.
 """
 import base64
 import mimetypes
+from collections import defaultdict
 from datetime import date, datetime
 from io import BytesIO
+from pathlib import Path
 
 import segno
 from django.conf import settings as django_settings
@@ -89,10 +91,55 @@ def make_qr_data_uri(url):
     return segno.make(url, error='m').png_data_uri(scale=5, border=2)
 
 
-def logo_url_for(church, request=None):
-    """URL absoluta da logo da igreja, sem inventar imagem quando não há."""
+def _local_logo_path(church):
+    name = getattr(church.logo, 'name', '') or ''
+    if not name:
+        return None
+    try:
+        path = Path(django_settings.MEDIA_ROOT) / name
+    except Exception:  # noqa: BLE001 - configuração ausente
+        return None
+    return path if path.is_file() else None
+
+
+def _logo_bytes(church):
+    """Lê a logo pelo storage e, se falhar, pelo arquivo local disponível."""
     if not church.logo:
         return None
+    try:
+        church.logo.open('rb')
+        try:
+            return church.logo.read()
+        finally:
+            church.logo.close()
+    except Exception:  # noqa: BLE001 - storage remoto/arquivo ausente
+        local_path = _local_logo_path(church)
+        if local_path is None:
+            return None
+        try:
+            return local_path.read_bytes()
+        except Exception:  # noqa: BLE001 - arquivo ilegível
+            return None
+
+
+def logo_url_for(church, request=None):
+    """URL absoluta da logo da igreja, sem inventar imagem quando não há.
+
+    Em desenvolvimento, se o arquivo local existe (ex.: mídia de demonstração
+    que não subiu ao Cloudinary), usa o `/media/` servido pelo Django; em
+    produção mantém a URL do storage.
+    """
+    if not church.logo:
+        return None
+    local_path = _local_logo_path(church)
+    if django_settings.DEBUG and local_path is not None:
+        url = django_settings.MEDIA_URL.rstrip('/')
+        if not url.startswith('/'):
+            url = '/' + url
+        url = f'{url}/{church.logo.name}'
+        if request is not None:
+            return request.build_absolute_uri(url)
+        return url
     try:
         url = church.logo.url
     except Exception:  # noqa: BLE001 - armazenamento indisponível
@@ -108,13 +155,8 @@ def logo_url_for(church, request=None):
 
 def _logo_data_uri(church):
     """Logo embutida no PDF, evitando rede; vazio quando não há arquivo."""
-    if not church.logo:
-        return ''
-    try:
-        church.logo.open('rb')
-        payload = church.logo.read()
-        church.logo.close()
-    except Exception:  # noqa: BLE001 - storage remoto/arquivo ausente
+    payload = _logo_bytes(church)
+    if not payload:
         return ''
     mime = mimetypes.guess_type(church.logo.name)[0] or 'image/png'
     return f'data:{mime};base64,{base64.b64encode(payload).decode("ascii")}'
@@ -198,7 +240,345 @@ def department_assignment_line(assignment):
     )
 
 
+def _normalize_role_name(name):
+    return (name or '').strip().lower()
+
+
+def _is_leadership_role(role):
+    return _normalize_role_name(role.get('name')) in (
+        'dirigente', 'dirigente do culto',
+    )
+
+
+def _without_group_units_for_positions(positions, assignments):
+    if not positions or not assignments:
+        return list(assignments)
+    team_ids = {
+        position.get('team_id')
+        for position in positions
+        if position.get('team_id') is not None
+    }
+    team_names = {
+        (position.get('team') or '').strip()
+        for position in positions
+        if (position.get('team') or '').strip()
+    }
+    filtered = []
+    for assignment in assignments:
+        team_id = assignment.get('team_id')
+        if team_id is not None and team_id in team_ids:
+            continue
+        name = (assignment.get('team_name') or '').strip()
+        if name and name in team_names:
+            continue
+        filtered.append(assignment)
+    return filtered
+
+
+def build_worship_sequence(departments, service_roles, order_items):
+    """Sequência única de momentos do culto (grupos e funções intercalados).
+
+    Replica a mesma regra do detalhe/cartão: liderança fora da ordem,
+    momentos na ordem persistida e departamentos de apoio restantes.
+    """
+    blocks_by_key = {}
+    all_blocks = []
+    blocks_by_department = defaultdict(list)
+    unplaced_positions = defaultdict(list)
+    unplaced_groups = defaultdict(list)
+
+    def add_block(key, team_id, name, department):
+        block = {
+            'key': key,
+            'team_id': team_id,
+            'name': name,
+            'department': department,
+            'positions': [],
+            'group_assignments': [],
+        }
+        blocks_by_key[key] = block
+        all_blocks.append(block)
+        blocks_by_department[department['id']].append(block)
+        return block
+
+    for department in departments:
+        for position in department.get('positions', []):
+            team_id = position.get('team_id')
+            team_name = (position.get('team') or '').strip()
+            if team_id is None and not team_name:
+                unplaced_positions[department['id']].append(position)
+                continue
+            key = (
+                f'id:{team_id}' if team_id is not None
+                else f"name:{department['id']}:{team_name}"
+            )
+            block = blocks_by_key.get(key)
+            if block is None:
+                block = add_block(
+                    key, team_id, team_name, department,
+                )
+            elif not block['name'] and team_name:
+                block['name'] = team_name
+            block['positions'].append(position)
+
+        for assignment in department.get('group_assignments', []):
+            team_id = assignment.get('team_id')
+            team_name = (assignment.get('team_name') or '').strip()
+            if team_id is None and not team_name:
+                unplaced_groups[department['id']].append(assignment)
+                continue
+            block = None
+            if team_id is not None:
+                block = blocks_by_key.get(f'id:{team_id}')
+            if block is None and team_name:
+                block = blocks_by_key.get(
+                    f"name:{department['id']}:{team_name}",
+                )
+            if block is None:
+                key = (
+                    f'id:{team_id}' if team_id is not None
+                    else f"name:{department['id']}:{team_name}"
+                )
+                block = add_block(key, team_id, team_name, department)
+            elif team_id is not None and block['team_id'] is None:
+                block['team_id'] = team_id
+                block['key'] = f'id:{team_id}'
+                blocks_by_key[block['key']] = block
+                if not block['name'] and team_name:
+                    block['name'] = team_name
+            block['group_assignments'].append(assignment)
+
+    roles_by_id = {
+        role['id']: role for role in service_roles
+    }
+    moments = []
+    used_block_keys = set()
+    used_role_ids = set()
+
+    def block_moment(block, order, name=None):
+        department = block['department']
+        return {
+            'kind': 'TEAM',
+            'key': (
+                f"TEAM:{block['team_id'] or block['name']}:"
+                f"{department['id']}"
+            ),
+            'order': order,
+            'team_id': block['team_id'],
+            'name': name if name else block['name'],
+            'department': {
+                'id': department['id'],
+                'name': department['name'],
+                'color': department.get('color', ''),
+            },
+            'positions': block['positions'],
+            'group_assignments': _without_group_units_for_positions(
+                block['positions'], block['group_assignments'],
+            ),
+        }
+
+    def role_moment(role, order):
+        return {
+            'kind': 'SERVICE_ROLE',
+            'key': f"SERVICE_ROLE:{role['id']}",
+            'order': order,
+            'role': role,
+        }
+
+    if not order_items:
+        for block in all_blocks:
+            used_block_keys.add(block['key'])
+            moments.append(block_moment(block, None))
+        for role in service_roles:
+            if role.get('in_worship_order', True) is not False:
+                used_role_ids.add(role['id'])
+                moments.append(
+                    role_moment(role, role.get('presentation_order')),
+                )
+    else:
+        for item in order_items:
+            if item.get('kind') == 'TEAM':
+                block = None
+                if item.get('team') is not None:
+                    block = blocks_by_key.get(f"id:{item['team']}")
+                if block is None:
+                    block = next(
+                        (
+                            candidate for candidate in all_blocks
+                            if candidate['name'] == item.get('name')
+                        ),
+                        None,
+                    )
+                if block is None or block['key'] in used_block_keys:
+                    continue
+                used_block_keys.add(block['key'])
+                name = block['name'] or item.get('name') or ''
+                moments.append(block_moment(
+                    block, item.get('order'), name,
+                ))
+            elif (
+                item.get('kind') == 'SERVICE_ROLE'
+                and item.get('service_role') is not None
+            ):
+                role = roles_by_id.get(item['service_role'])
+                if role is None or role['id'] in used_role_ids:
+                    continue
+                used_role_ids.add(role['id'])
+                moments.append(role_moment(role, item.get('order')))
+
+    out_of_order = [
+        role for role in service_roles
+        if role.get('in_worship_order', True) is False
+    ]
+    leadership_roles = [
+        role for role in out_of_order if _is_leadership_role(role)
+    ]
+    other_out_of_order_roles = [
+        role for role in out_of_order if not _is_leadership_role(role)
+    ]
+
+    fallback_departments = []
+    for department in departments:
+        department_blocks = blocks_by_department.get(department['id'], [])
+        ordered_blocks = [
+            block for block in department_blocks
+            if block['key'] in used_block_keys
+        ]
+        leftover_blocks = [
+            block for block in department_blocks
+            if block['key'] not in used_block_keys
+        ]
+        positions = [
+            position
+            for block in leftover_blocks
+            for position in block['positions']
+        ] + list(unplaced_positions.get(department['id'], []))
+        group_assignments = [
+            assignment
+            for block in leftover_blocks
+            for assignment in block['group_assignments']
+        ] + list(unplaced_groups.get(department['id'], []))
+        department_assignments = department.get(
+            'department_assignments', [],
+        )
+        if (
+            ordered_blocks
+            and not positions
+            and not group_assignments
+            and not department_assignments
+        ):
+            continue
+        fallback_departments.append({
+            'department': {
+                'id': department['id'],
+                'name': department['name'],
+                'color': department.get('color', ''),
+            },
+            'positions': positions,
+            'group_assignments': group_assignments,
+            'department_assignments': department_assignments,
+        })
+
+    return {
+        'leadership_roles': leadership_roles,
+        'other_out_of_order_roles': other_out_of_order_roles,
+        'moments': moments,
+        'fallback_departments': fallback_departments,
+    }
+
+
 def _export_activity(row):
+    departments = [
+        {
+            'id': department['id'],
+            'name': department['name'],
+            'color': department.get('color', ''),
+            'status': department.get('status', ''),
+            'status_label': department.get('status_label', ''),
+            'positions': [
+                {
+                    'id': position.get('id'),
+                    'function': position['function'],
+                    'team': position['team'],
+                    'team_id': position.get('team_id'),
+                    'state': position['state'],
+                    'state_label': position['state_label'],
+                    'presentation_order': position.get(
+                        'presentation_order',
+                    ),
+                    'line': position_line(position),
+                    'people': _active_people(position),
+                    'open_count': max(
+                        position['required'] - position['filled'], 0,
+                    ),
+                }
+                for position in department['positions']
+            ],
+            'group_assignments': [
+                {
+                    'id': assignment.get('id'),
+                    'team': assignment['team_name'],
+                    'team_id': assignment.get('team'),
+                    'team_name': assignment['team_name'],
+                    'status': assignment['status'],
+                    'state': assignment['state'],
+                    'state_label': assignment['state_label'],
+                    'presentation_order': assignment.get(
+                        'presentation_order',
+                    ),
+                    'line': group_assignment_line(assignment),
+                }
+                for assignment in department.get(
+                    'group_assignments', [],
+                )
+            ],
+            'department_assignments': [
+                {
+                    'id': assignment.get('id'),
+                    'department': assignment['department'],
+                    'department_name': assignment['department_name'],
+                    'status': assignment['status'],
+                    'state': assignment['state'],
+                    'state_label': assignment['state_label'],
+                    'line': department_assignment_line(assignment),
+                }
+                for assignment in department.get(
+                    'department_assignments', [],
+                )
+            ],
+            'group_order': department.get('group_order', []),
+        }
+        for department in row['departments']
+    ]
+    service_roles = [
+        {
+            'id': role['id'],
+            'name': role['name'],
+            'person': role['person'],
+            'has_responsible': role.get('has_responsible', bool(role['person'])),
+            'is_visitor': role.get('is_visitor', False),
+            'in_worship_order': role.get('in_worship_order', True),
+            'member_photo_url': role.get('member_photo_url'),
+            'assigned_member_photo_url': role.get(
+                'assigned_member_photo_url',
+            ),
+            'department_color': role.get('department_color', ''),
+            'target_type': role['target_type'],
+            'department_name': role['department_name'],
+            'team_id': role.get('team_id'),
+            'team_name': role.get('team') or role.get('team_name', ''),
+            'department_id': role.get('department_id'),
+            'assigned_member_name': role['assigned_member_name'],
+            'assigned_manual_name': role.get(
+                'assigned_manual_name', '',
+            ),
+            'people': role.get('people', []),
+            'notes': role.get('notes', ''),
+            'presentation_order': role.get('presentation_order'),
+        }
+        for role in row['service_roles']
+    ]
+    order_items = row.get('order_items', [])
     return {
         'id': row['id'],
         'date': row['date'],
@@ -210,87 +590,13 @@ def _export_activity(row):
         'has_occurred': row.get('has_occurred', False),
         'status': row['status'],
         'status_label': row['status_label'],
-        'order_items': row.get('order_items', []),
+        'order_items': order_items,
         'pending_acknowledgment': row.get('pending_acknowledgment'),
-        'departments': [
-            {
-                'id': department['id'],
-                'name': department['name'],
-                'positions': [
-                    {
-                        'function': position['function'],
-                        'team': position['team'],
-                        'state': position['state'],
-                        'state_label': position['state_label'],
-                        'presentation_order': position.get(
-                            'presentation_order',
-                        ),
-                        'line': position_line(position),
-                        'people': _active_people(position),
-                        'open_count': max(
-                            position['required'] - position['filled'], 0,
-                        ),
-                    }
-                    for position in department['positions']
-                ],
-                'group_assignments': [
-                    {
-                        'team': assignment['team_name'],
-                        'team_name': assignment['team_name'],
-                        'status': assignment['status'],
-                        'state': assignment['state'],
-                        'state_label': assignment['state_label'],
-                        'presentation_order': assignment.get(
-                            'presentation_order',
-                        ),
-                        'line': group_assignment_line(assignment),
-                    }
-                    for assignment in department.get(
-                        'group_assignments', [],
-                    )
-                ],
-                'department_assignments': [
-                    {
-                        'department': assignment['department'],
-                        'department_name': assignment['department_name'],
-                        'status': assignment['status'],
-                        'state': assignment['state'],
-                        'state_label': assignment['state_label'],
-                        'line': department_assignment_line(assignment),
-                    }
-                    for assignment in department.get(
-                        'department_assignments', [],
-                    )
-                ],
-                'group_order': department.get('group_order', []),
-            }
-            for department in row['departments']
-        ],
-        'service_roles': [
-            {
-                'id': role['id'],
-                'name': role['name'],
-                'person': role['person'],
-                'has_responsible': role.get('has_responsible', bool(role['person'])),
-                'is_visitor': role.get('is_visitor', False),
-                'in_worship_order': role.get('in_worship_order', True),
-                'member_photo_url': role.get('member_photo_url'),
-                'assigned_member_photo_url': role.get(
-                    'assigned_member_photo_url',
-                ),
-                'department_color': role.get('department_color', ''),
-                'target_type': role['target_type'],
-                'department_name': role['department_name'],
-                'assigned_member_name': role['assigned_member_name'],
-                'assigned_manual_name': role.get(
-                    'assigned_manual_name', '',
-                ),
-                'people': role.get('people', []),
-                'notes': role.get('notes', ''),
-                'presentation_order': role.get('presentation_order'),
-            }
-            for role in row['service_roles']
-        ],
+        'departments': departments,
+        'service_roles': service_roles,
+        'worship': build_worship_sequence(
+            departments, service_roles, order_items,
+        ),
     }
 
 
@@ -440,6 +746,35 @@ def build_preview_payload(data):
     }
 
 
+def _role_text_label(role):
+    label = (role.get('person') or '').strip()
+    names = _role_people_names(role)
+    if role.get('target_type') == 'TEAM' and names:
+        joined = ', '.join(names)
+        label = f'{label} ({joined})' if label else joined
+    elif not label and names:
+        label = ', '.join(names)
+    return label
+
+
+def _role_text_line(role, prefix=''):
+    label = _role_text_label(role)
+    if label:
+        return f'{prefix}{role["name"]}: {label}'
+    return f'{prefix}{role["name"]}'
+
+
+def _worship_for(activity):
+    worship = activity.get('worship')
+    if worship:
+        return worship
+    return build_worship_sequence(
+        activity.get('departments', []),
+        activity.get('service_roles', []),
+        activity.get('order_items', []),
+    )
+
+
 def build_text(data):
     """Texto curto e respeitoso para WhatsApp, com link e versão."""
     scope_label = (
@@ -453,37 +788,65 @@ def build_text(data):
         '',
     ]
     for activity in data['activities']:
-        title = f'{activity["date_label"]}, {activity["time_label"]} — {activity["title"]}'
+        title = (
+            f'{activity["date_label"]}, {activity["time_label"]} — '
+            f'{activity["title"]}'
+        )
         lines.append(f'*{title}*')
         if not activity['requires_scale']:
             lines.append('Não precisa de escala.')
         else:
-            for department in activity['departments']:
+            worship = _worship_for(activity)
+            for role in worship.get('leadership_roles', []):
+                lines.append(_role_text_line(role))
+            for moment in worship.get('moments', []):
+                order = moment.get('order')
+                prefix = f'{order}º ' if order is not None else ''
+                if moment['kind'] == 'SERVICE_ROLE':
+                    lines.append(_role_text_line(
+                        moment['role'], prefix=prefix,
+                    ))
+                    continue
+                department = moment.get('department') or {}
+                department_name = department.get('name', '')
                 parts = [
                     position['line']
-                    for position in department['positions']
+                    for position in moment.get('positions', [])
                 ] + [
                     assignment['line']
-                    for assignment in department.get(
+                    for assignment in moment.get(
+                        'group_assignments', [],
+                    )
+                ]
+                if parts:
+                    name = moment.get('name', '')
+                    heading = (
+                        f'{prefix}{name} ({department_name}): '
+                        if department_name else f'{prefix}{name}: '
+                    )
+                    lines.append(heading + '; '.join(parts))
+            for entry in worship.get('fallback_departments', []):
+                department = entry.get('department') or {}
+                parts = [
+                    position['line']
+                    for position in entry.get('positions', [])
+                ] + [
+                    assignment['line']
+                    for assignment in entry.get(
                         'group_assignments', [],
                     )
                 ] + [
                     assignment['line']
-                    for assignment in department.get(
+                    for assignment in entry.get(
                         'department_assignments', [],
                     )
                 ]
                 if parts:
-                    lines.append(f'{department["name"]}: ' + '; '.join(parts))
-        for role in activity['service_roles']:
-            label = role['person']
-            if role.get('target_type') == 'TEAM':
-                names = _role_people_names(role)
-                if names:
-                    joined = ', '.join(names)
-                    label = f'{label} ({joined})' if label else joined
-            if label:
-                lines.append(f'{role["name"]}: {label}')
+                    lines.append(
+                        f'{department.get("name", "")}: ' + '; '.join(parts),
+                    )
+            for role in worship.get('other_out_of_order_roles', []):
+                lines.append(_role_text_line(role))
         lines.append('')
 
     if data['verse']:
@@ -546,111 +909,275 @@ def _role_people_names(role):
     return names
 
 
-def _role_target(role):
-    target_type = role.get('target_type')
-    names = _role_people_names(role)
-    joined = ', '.join(names)
+def _role_export_people(role):
+    target_type = role.get('target_type') or 'MANUAL'
+    people = []
+    for person in role.get('people') or []:
+        name = (
+            person.get('name')
+            or person.get('member_name')
+            or person.get('manual_name')
+            or ''
+        ).strip()
+        if name:
+            people.append({
+                'name': name,
+                'is_visitor': bool(person.get('is_visitor')),
+            })
+    if people:
+        return people
+    if target_type in ('MEMBER', 'MANUAL'):
+        name = (
+            role.get('person') or role.get('manual_name') or ''
+        ).strip()
+        if name:
+            return [{
+                'name': name,
+                'is_visitor': bool(role.get('is_visitor')),
+            }]
+    elif target_type == 'DEPARTMENT':
+        name = (
+            role.get('assigned_member_name')
+            or role.get('assigned_manual_name')
+            or ''
+        ).strip()
+        if name:
+            return [{
+                'name': name,
+                'is_visitor': bool(
+                    role.get('assigned_manual_name')
+                    and not role.get('assigned_member_name')
+                ),
+            }]
+    return []
+
+
+def _role_target_label(role):
+    target_type = role.get('target_type') or 'MANUAL'
     if target_type == 'DEPARTMENT':
-        return {
-            'type': 'department',
-            'department': role.get('department_name') or '',
-            'person': joined or (
-                role.get('assigned_member_name')
-                or role.get('assigned_manual_name')
-                or ''
-            ),
-        }
+        return (role.get('department_name') or '').strip()
     if target_type == 'TEAM':
-        person = role.get('person') or ''
-        base = f'Equipe {person}' if person else ''
-        if joined:
-            base = f'{base} ({joined})' if base else joined
-        return {
-            'type': 'team',
-            'department': '',
-            'person': base,
-        }
+        return (
+            role.get('team_name') or role.get('person') or ''
+        ).strip()
+    return ''
+
+
+def _pdf_role_context(role, order=None):
+    target_type = role.get('target_type') or 'MANUAL'
     return {
-        'type': 'person',
-        'department': '',
-        'person': joined or role.get('person') or '',
+        'label': role.get('name') or '',
+        'name': role.get('name') or '',
+        'order': (
+            order if order is not None
+            else role.get('presentation_order')
+        ),
+        'target_type': target_type,
+        'department': (
+            _role_target_label(role)
+            if target_type == 'DEPARTMENT' else ''
+        ),
+        'team': (
+            _role_target_label(role)
+            if target_type == 'TEAM' else ''
+        ),
+        'people': _role_export_people(role),
+        'notes': (role.get('notes') or '').strip(),
+        'is_visitor': bool(role.get('is_visitor')),
     }
 
 
-def _role_rows(activity):
-    roles = {
-        role['name']: role for role in activity.get('service_roles', [])
+PERSON_STATE_PDF = {
+    'CONFIRMED': ('good', 'Confirmada'),
+    'PENDING': ('warn', 'Aguardando confirmação'),
+    'ASSIGNED': ('neutral', 'Escalado'),
+}
+
+
+def _pdf_person_context(person):
+    state = person.get('display_state') or person.get('status') or ''
+    tone, label = PERSON_STATE_PDF.get(
+        state,
+        ('neutral', person.get('status_label') or state),
+    )
+    return {
+        'name': person.get('name') or '',
+        'tone': tone,
+        'status_label': label,
     }
-    rows = []
-    for name, label in ROLE_EXPORT_LABELS:
-        role = roles.get(name)
-        if role is None:
+
+
+def _pdf_position_context(position):
+    open_count = position.get('open_count')
+    if open_count is None:
+        open_count = 0
+    return {
+        'function': position.get('function') or '',
+        'team': position.get('team') or '',
+        'people': [
+            _pdf_person_context(person)
+            for person in position.get('people', [])
+        ],
+        'open_count': int(open_count or 0),
+        'open_range': range(int(open_count or 0)),
+    }
+
+
+def _unit_pdf_status(status, state, state_label):
+    if status == 'ABSENCE_NOTICED':
+        return 'warn', 'Ausência avisada'
+    if state == 'CONFIRMED':
+        return 'good', 'Confirmado'
+    if state == 'PENDING':
+        return 'warn', 'Aguardando confirmação'
+    if state == 'ASSIGNED':
+        return 'neutral', 'Escalado'
+    label = (state_label or 'Vaga aberta').strip()
+    if label:
+        label = label[0].upper() + label[1:]
+    return 'neutral', label or 'Vaga aberta'
+
+
+def _pdf_group_unit(assignment):
+    tone, label = _unit_pdf_status(
+        assignment.get('status'),
+        assignment.get('state'),
+        assignment.get('state_label'),
+    )
+    return {
+        'name': assignment.get('team_name') or '',
+        'order': assignment.get('presentation_order'),
+        'tone': tone,
+        'status_label': label,
+        'state': assignment.get('state') or '',
+    }
+
+
+def _pdf_department_unit(assignment):
+    tone, label = _unit_pdf_status(
+        assignment.get('status'),
+        assignment.get('state'),
+        assignment.get('state_label'),
+    )
+    return {
+        'name': assignment.get('department_name') or '',
+        'tone': tone,
+        'status_label': label,
+    }
+
+
+def _position_groups(positions):
+    groups = []
+    index = {}
+    for position in positions:
+        team_name = (position.get('team') or '').strip()
+        key = team_name or '__sem_grupo__'
+        if key not in index:
+            index[key] = len(groups)
+            groups.append({
+                'team_name': team_name,
+                'order': None,
+                'positions': [],
+            })
+        group = groups[index[key]]
+        if (
+            group['order'] is None
+            and position.get('presentation_order') is not None
+        ):
+            group['order'] = position.get('presentation_order')
+        group['positions'].append(_pdf_position_context(position))
+    return groups
+
+
+def _worship_pdf_context(activity):
+    worship = _worship_for(activity)
+    leadership_roles = [
+        _pdf_role_context(role)
+        for role in worship.get('leadership_roles', [])
+    ]
+    other_out_of_order_roles = [
+        _pdf_role_context(role)
+        for role in worship.get('other_out_of_order_roles', [])
+    ]
+    moments = []
+    for moment in worship.get('moments', []):
+        if moment.get('kind') == 'SERVICE_ROLE':
+            moments.append({
+                'kind': 'SERVICE_ROLE',
+                'order': moment.get('order'),
+                'role': _pdf_role_context(
+                    moment['role'], order=moment.get('order'),
+                ),
+            })
             continue
-        rows.append({'label': label, **_role_target(role)})
-    return rows
-
-
-def _position_context(position):
-    return {
-        'function': position['function'],
-        'team': position['team'],
-        'people': position['people'],
-        'open_range': range(position.get('open_count', 0)),
-    }
-
-
-def _group_assignment_context(assignment):
-    return {
-        'team_name': assignment['team_name'],
-        'state_label': assignment['state_label'],
-        'line': assignment['line'],
-        'presentation_order': assignment.get('presentation_order'),
-    }
-
-
-def _department_assignment_context(assignment):
-    return {
-        'department_name': assignment['department_name'],
-        'state_label': assignment['state_label'],
-        'line': assignment['line'],
-    }
-
-
-def _department_blocks(activity):
-    blocks = []
-    for department in activity.get('departments', []):
-        blocks.append({
-            'name': department['name'],
+        department = moment.get('department') or {}
+        moments.append({
+            'kind': 'TEAM',
+            'order': moment.get('order'),
+            'name': moment.get('name') or '',
+            'department': {
+                'id': department.get('id'),
+                'name': department.get('name') or '',
+                'color': department.get('color') or '',
+            },
             'positions': [
-                _position_context(position)
-                for position in department['positions']
+                _pdf_position_context(position)
+                for position in moment.get('positions', [])
             ],
             'group_assignments': [
-                _group_assignment_context(assignment)
-                for assignment in department.get('group_assignments', [])
+                _pdf_group_unit(assignment)
+                for assignment in moment.get('group_assignments', [])
+            ],
+        })
+    fallback_departments = []
+    for entry in worship.get('fallback_departments', []):
+        department = entry.get('department') or {}
+        fallback_departments.append({
+            'name': department.get('name') or '',
+            'color': department.get('color') or '',
+            'position_groups': _position_groups(
+                entry.get('positions', []),
+            ),
+            'group_assignments': [
+                _pdf_group_unit(assignment)
+                for assignment in entry.get('group_assignments', [])
             ],
             'department_assignments': [
-                _department_assignment_context(assignment)
-                for assignment in department.get(
+                _pdf_department_unit(assignment)
+                for assignment in entry.get(
                     'department_assignments', [],
                 )
             ],
         })
-    return blocks
+    return {
+        'leadership_roles': leadership_roles,
+        'other_out_of_order_roles': other_out_of_order_roles,
+        'moments': moments,
+        'fallback_departments': fallback_departments,
+    }
 
 
-def _split_blocks(blocks):
-    half = (len(blocks) + 1) // 2
-    return [blocks[:half], blocks[half:]]
+def _ordered_pdf_roles(activity):
+    worship = _worship_for(activity)
+    roles = []
+    for role in (
+        worship.get('leadership_roles', [])
+        + worship.get('other_out_of_order_roles', [])
+    ):
+        roles.append(_pdf_role_context(role))
+    for moment in worship.get('moments', []):
+        if moment.get('kind') == 'SERVICE_ROLE':
+            roles.append(_pdf_role_context(
+                moment['role'], order=moment.get('order'),
+            ))
+    return roles
 
 
 def _card_context(activity):
-    blocks = _department_blocks(activity)
     return {
         'activity': activity,
         'status': _export_status(activity),
-        'roles': _role_rows(activity),
-        'columns': _split_blocks(blocks),
+        **_worship_pdf_context(activity),
     }
 
 
@@ -731,16 +1258,13 @@ def _matrix_row(activity, departments):
         department = department_map.get(name)
         cells.append({
             'name': name,
-            'positions': (
-                [
-                    _position_context(position)
-                    for position in department['positions']
-                ]
+            'position_groups': (
+                _position_groups(department['positions'])
                 if department is not None else []
             ),
             'group_assignments': (
                 [
-                    _group_assignment_context(assignment)
+                    _pdf_group_unit(assignment)
                     for assignment in department.get('group_assignments', [])
                 ]
                 if department is not None else []
@@ -750,7 +1274,7 @@ def _matrix_row(activity, departments):
         'type': 'activity',
         'activity': activity,
         'status': _export_status(activity),
-        'roles': _role_rows(activity),
+        'roles': _ordered_pdf_roles(activity),
         'cells': cells,
     }
 

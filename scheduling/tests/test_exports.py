@@ -17,6 +17,7 @@ from accounts.factories import make_member, make_user_with_membership
 from accounts.models import AuditEvent, ChurchMembership
 
 from scheduling.models import (
+    ActivityOrderItem,
     ActivityPosition,
     ActivityServiceRole,
     ExportSnapshot,
@@ -228,6 +229,53 @@ class ExportApiTests(TestCase):
         reader = PdfReader(BytesIO(response.content))
         return '\n'.join(page.extract_text() or '' for page in reader.pages), reader
 
+    def _configure_worship_order(self):
+        camera_team = self.team
+        ofertorio_team = make_team(
+            self.media, name='Equipe Ofertório Fictícia',
+        )
+        apoio_team = make_team(self.media, name='Equipe Apoio Fictícia')
+        self.photography_position.team = camera_team
+        self.photography_position.save(update_fields=['team'])
+        manual_position = ActivityPosition.objects.get(
+            activity=self.media_activity, function__name='Apoio',
+        )
+        manual_position.team = apoio_team
+        manual_position.save(update_fields=['team'])
+        ofertorio = ActivityServiceRole.objects.get(
+            activity=self.media_activity, name='Ofertório',
+        )
+        ofertorio.team = ofertorio_team
+        ofertorio.save(update_fields=['team'])
+        for role_name in ('Dirigente', 'Dirigente do culto'):
+            role = ActivityServiceRole.objects.get(
+                activity=self.media_activity, name=role_name,
+            )
+            role.in_worship_order = False
+            role.save(update_fields=['in_worship_order'])
+        ActivityOrderItem.objects.create(
+            scale=self.media_scale,
+            kind=ActivityOrderItem.Kind.TEAM,
+            team=camera_team,
+            label=camera_team.name,
+            sort_order=0,
+        )
+        ActivityOrderItem.objects.create(
+            scale=self.media_scale,
+            kind=ActivityOrderItem.Kind.SERVICE_ROLE,
+            service_role=ofertorio,
+            label=ofertorio.name,
+            sort_order=1,
+        )
+        ActivityOrderItem.objects.create(
+            scale=self.media_scale,
+            kind=ActivityOrderItem.Kind.TEAM,
+            team=apoio_team,
+            label=apoio_team.name,
+            sort_order=2,
+        )
+        return camera_team, ofertorio_team, apoio_team
+
     # ------------------------------------------------------------------ #
     # Prévia
     # ------------------------------------------------------------------ #
@@ -379,12 +427,109 @@ class ExportApiTests(TestCase):
         plain = ' '.join(normalize(text).split())
         self.assertIn('Fotografia', plain)
         self.assertIn('Pessoa Ficticia Confirmada', plain)
-        self.assertIn('Nome sem marca = confirmada', plain)
+        self.assertIn('Confirmada', plain)
+        self.assertIn('Aguardando confirmacao', plain)
         self.assertIn('Apoio', plain)
         self.assertIn('Pessoa Manual Ficticia', plain)
-        self.assertIn('aguardando confirmacao', plain)
+        self.assertIn('Aguardando confirmacao', plain)
         self.assertNotRegex(plain, r'(?<![\d/])1/1(?![\d/])')
         self.assertNotIn(' vagas', plain)
+
+    def test_preview_exposes_unified_worship_moments_and_render_fields(self):
+        camera_team, _ofertorio_team, apoio_team = (
+            self._configure_worship_order()
+        )
+
+        response = self._get(self.secretaria, PREVIEW_URL)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        activity = next(
+            row for row in response.data['activities']
+            if row['title'] == 'Culto da Noite Fictício'
+        )
+        worship = activity['worship']
+        self.assertEqual(
+            [moment['kind'] for moment in worship['moments']],
+            ['TEAM', 'SERVICE_ROLE', 'TEAM', 'SERVICE_ROLE'],
+        )
+        self.assertEqual(
+            [moment['order'] for moment in worship['moments']],
+            [1, 2, 3, 4],
+        )
+        self.assertEqual(
+            worship['moments'][0]['name'], camera_team.name,
+        )
+        self.assertEqual(
+            worship['moments'][0]['department']['name'], 'Mídia',
+        )
+        self.assertIn('color', worship['moments'][0]['department'])
+        self.assertEqual(
+            worship['moments'][1]['role']['name'], 'Ofertório',
+        )
+        self.assertEqual(
+            worship['moments'][2]['name'], apoio_team.name,
+        )
+        self.assertEqual(
+            {role['name'] for role in worship['leadership_roles']},
+            {'Dirigente', 'Dirigente do culto'},
+        )
+        self.assertEqual(worship['other_out_of_order_roles'], [])
+        self.assertEqual(worship['fallback_departments'], [])
+        department = activity['departments'][0]
+        self.assertIn('color', department)
+        positions = {row['function']: row for row in department['positions']}
+        self.assertEqual(
+            positions['Fotografia']['team_id'], camera_team.id,
+        )
+        self.assertIn('id', positions['Fotografia'])
+        self.assertIn('open_count', positions['Fotografia'])
+
+    def test_cards_pdf_and_text_follow_unified_moments_without_fixed_roles(self):
+        self._configure_worship_order()
+
+        text = self._get(self.secretaria, TEXT_URL).data['text']
+        camera_pos = text.index('Equipe Câmera Fictícia')
+        ofertorio_pos = text.index('Ofertório')
+        apoio_pos = text.index('Equipe Apoio Fictícia')
+        self.assertLess(camera_pos, ofertorio_pos)
+        self.assertLess(ofertorio_pos, apoio_pos)
+        self.assertIn(
+            'Dirigente do culto: Departamento · Missões '
+            '(Pessoa Fictícia Confirmada)',
+            text,
+        )
+
+        cards_response = self._get(self.secretaria, PDF_URL)
+        self.assertEqual(cards_response.status_code, status.HTTP_200_OK)
+        cards_text, _reader = self._pdf_text(cards_response)
+        plain = ' '.join(normalize(cards_text).split())
+        self.assertIn('Momentos do culto', plain)
+        self.assertIn('Fora da ordem', plain)
+        self.assertNotIn('Funcoes de culto', plain)
+        camera_pos = plain.index(normalize('Equipe Câmera Fictícia'))
+        ofertorio_pos = plain.index('Ofertorio')
+        apoio_pos = plain.index(normalize('Equipe Apoio Fictícia'))
+        self.assertLess(camera_pos, ofertorio_pos)
+        self.assertLess(ofertorio_pos, apoio_pos)
+        self.assertIn('2o Ofertorio Equipe Ofertorio Ficticia', plain)
+        self.assertIn('Confirmada', plain)
+        self.assertIn('Aguardando confirmacao', plain)
+
+        matrix_response = self._get(
+            self.secretaria,
+            PDF_URL,
+            params={'month': '2026-12', 'pdf_format': 'matrix'},
+        )
+        self.assertEqual(matrix_response.status_code, status.HTTP_200_OK)
+        matrix_text, _reader = self._pdf_text(matrix_response)
+        matrix_plain = ' '.join(normalize(matrix_text).split())
+        self.assertIn('Funcoes de culto', matrix_plain)
+        self.assertIn('Ofertorio', matrix_plain)
+        self.assertIn('Dirigente', matrix_plain)
+        self.assertIn(
+            normalize('Equipe Ofertório Fictícia'), matrix_plain,
+        )
+        self.assertIn('Pessoa Ficticia Confirmada', matrix_plain)
 
     def test_pdf_accepts_cards_and_matrix_formats(self):
         cards = self._get(

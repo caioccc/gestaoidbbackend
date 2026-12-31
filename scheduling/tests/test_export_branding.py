@@ -7,8 +7,11 @@ nenhum telefone pessoal, CPF ou motivo aparece no material.
 import unicodedata
 from datetime import date, time
 from io import BytesIO
+from pathlib import Path
+from unittest import mock
 
 from django.conf import settings as django_settings
+from django.test import override_settings
 from django.core.files.base import ContentFile
 from django.test import TestCase
 from PIL import Image
@@ -273,3 +276,44 @@ class ExportBrandingTests(TestCase):
         self.assertEqual(response.data['official_url'], OFFICIAL_URL)
         self.assertTrue(response.data['qr_url'].startswith('data:image/png;base64,'))
         self.assertGreater(len(response.data['qr_url']), 100)
+
+    def test_pdf_embeds_logo_when_storage_read_fails_but_local_file_exists(self):
+        from scheduling.services import exports as export_service
+
+        with mock.patch(
+            'django.db.models.fields.files.FieldFile.open',
+            side_effect=OSError('storage indisponível'),
+        ):
+            data_uri = export_service._logo_data_uri(self.church)
+
+        self.assertTrue(data_uri.startswith('data:image/png;base64,'))
+        self.assertTrue(
+            (Path(django_settings.MEDIA_ROOT) / self.church.logo.name)
+            .is_file(),
+        )
+
+    @override_settings(DEBUG=True)
+    def test_logo_url_falls_back_to_local_media_when_storage_url_fails(self):
+        from django.core.files.storage import FileSystemStorage
+
+        with mock.patch.object(
+            FileSystemStorage, 'url', side_effect=OSError('cloud indisponível'),
+        ):
+            response = self._get(PREVIEW_URL)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertIsNotNone(response.data['logo_url'])
+        self.assertIn('/media/', response.data['logo_url'])
+        self.assertTrue(response.data['logo_url'].startswith('http://testserver/'))
+
+    def test_pdf_without_logo_keeps_church_initials_text(self):
+        self.church.logo.delete(save=False)
+        self.church.logo = None
+        self.church.save(update_fields=['logo'])
+
+        response = self._get(PDF_URL)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        text = self._pdf_text(response)
+        self.assertIn('IIU', text)
+

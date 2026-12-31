@@ -490,8 +490,10 @@ class ExportPositionPersonSerializer(serializers.Serializer):
 
 
 class ExportPositionSerializer(serializers.Serializer):
+    id = serializers.IntegerField(required=False)
     function = serializers.CharField()
     team = serializers.CharField(allow_blank=True)
+    team_id = serializers.IntegerField(allow_null=True, required=False)
     state = serializers.CharField()
     state_label = serializers.CharField()
     presentation_order = serializers.IntegerField(
@@ -499,10 +501,15 @@ class ExportPositionSerializer(serializers.Serializer):
     )
     line = serializers.CharField()
     people = ExportPositionPersonSerializer(many=True)
+    open_count = serializers.IntegerField(
+        min_value=0, required=False, default=0,
+    )
 
 
 class ExportGroupAssignmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField(required=False)
     team = serializers.CharField(allow_blank=True)
+    team_id = serializers.IntegerField(allow_null=True, required=False)
     team_name = serializers.CharField()
     status = serializers.CharField()
     state = serializers.CharField()
@@ -514,6 +521,7 @@ class ExportGroupAssignmentSerializer(serializers.Serializer):
 
 
 class ExportDepartmentAssignmentSerializer(serializers.Serializer):
+    id = serializers.IntegerField(required=False)
     department = serializers.CharField(allow_blank=True)
     department_name = serializers.CharField()
     status = serializers.CharField()
@@ -525,6 +533,15 @@ class ExportDepartmentAssignmentSerializer(serializers.Serializer):
 class ExportDepartmentSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
+    color = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
+    status = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
+    status_label = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     positions = ExportPositionSerializer(many=True)
     group_assignments = ExportGroupAssignmentSerializer(
         many=True, required=False, default=list,
@@ -555,6 +572,15 @@ class ExportServiceRoleSerializer(serializers.Serializer):
     )
     target_type = serializers.CharField(allow_blank=True)
     department_name = serializers.CharField(allow_blank=True)
+    team_id = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
+    team_name = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
+    department_id = serializers.IntegerField(
+        allow_null=True, required=False,
+    )
     assigned_member_name = serializers.CharField(allow_blank=True)
     assigned_manual_name = serializers.CharField(
         allow_blank=True, required=False, default='',
@@ -566,6 +592,75 @@ class ExportServiceRoleSerializer(serializers.Serializer):
     presentation_order = serializers.IntegerField(
         allow_null=True, required=False,
     )
+
+
+class ExportDepartmentRefSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    name = serializers.CharField()
+    color = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
+
+
+class ExportWorshipMomentSerializer(serializers.Serializer):
+    kind = serializers.ChoiceField(choices=['TEAM', 'SERVICE_ROLE'])
+    key = serializers.CharField()
+    order = serializers.IntegerField(allow_null=True, required=False)
+    team_id = serializers.IntegerField(allow_null=True, required=False)
+    name = serializers.CharField(allow_blank=True, required=False)
+    department = ExportDepartmentRefSerializer(required=False)
+    positions = ExportPositionSerializer(
+        many=True, required=False, default=list,
+    )
+    group_assignments = ExportGroupAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
+    role = ExportServiceRoleSerializer(required=False)
+
+    def to_representation(self, instance):
+        if instance.get('kind') == 'SERVICE_ROLE':
+            return {
+                'kind': 'SERVICE_ROLE',
+                'key': instance['key'],
+                'order': instance.get('order'),
+                'role': ExportServiceRoleSerializer(
+                    instance['role'],
+                ).data,
+            }
+        return {
+            'kind': 'TEAM',
+            'key': instance['key'],
+            'order': instance.get('order'),
+            'team_id': instance.get('team_id'),
+            'name': instance.get('name', ''),
+            'department': ExportDepartmentRefSerializer(
+                instance['department'],
+            ).data,
+            'positions': ExportPositionSerializer(
+                instance.get('positions', []), many=True,
+            ).data,
+            'group_assignments': ExportGroupAssignmentSerializer(
+                instance.get('group_assignments', []), many=True,
+            ).data,
+        }
+
+
+class ExportFallbackDepartmentSerializer(serializers.Serializer):
+    department = ExportDepartmentRefSerializer()
+    positions = ExportPositionSerializer(many=True)
+    group_assignments = ExportGroupAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
+    department_assignments = ExportDepartmentAssignmentSerializer(
+        many=True, required=False, default=list,
+    )
+
+
+class ExportWorshipSerializer(serializers.Serializer):
+    leadership_roles = ExportServiceRoleSerializer(many=True)
+    other_out_of_order_roles = ExportServiceRoleSerializer(many=True)
+    moments = ExportWorshipMomentSerializer(many=True)
+    fallback_departments = ExportFallbackDepartmentSerializer(many=True)
 
 
 class ExportActivitySerializer(serializers.Serializer):
@@ -581,6 +676,7 @@ class ExportActivitySerializer(serializers.Serializer):
     status_label = serializers.CharField()
     departments = ExportDepartmentSerializer(many=True)
     service_roles = ExportServiceRoleSerializer(many=True)
+    worship = ExportWorshipSerializer()
     order_items = OrderItemSerializer(many=True, required=False)
     pending_acknowledgment = PendingAcknowledgmentSerializer(
         required=False, allow_null=True, default=None,
