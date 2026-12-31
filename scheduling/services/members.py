@@ -70,6 +70,19 @@ def _has_account(member):
     return member.user_id is not None
 
 
+def _member_photo_url(member):
+    """URL relativa da foto do membro (ou None); iniciais ficam no frontend."""
+    if member is None or not getattr(member, 'photo', None):
+        return None
+    try:
+        url = member.photo.url
+    except Exception:  # noqa: BLE001 - storage indisponível
+        return None
+    if url.startswith(('http://', 'https://', 'data:')):
+        return url
+    return url if url.startswith('/') else '/' + url
+
+
 def _suggested_function(department, member):
     """Sugestão simples: área de atuação com o mesmo nome de uma função."""
     function_ids = {
@@ -110,6 +123,7 @@ def preview_import(department, ministry_area_ids=None, include_inactive=False):
             'area': _member_area(member),
             'already_linked': linked,
             'suggested_function': _suggested_function(department, member),
+            'photo_url': _member_photo_url(member),
         }
 
     suggested = [
@@ -358,6 +372,7 @@ def search_candidates(department, search=''):
                 'status': member.status,
                 'area': _member_area(member),
                 'already_linked': False,
+                'photo_url': _member_photo_url(member),
             }
             for member in members
         ]

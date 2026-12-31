@@ -622,6 +622,8 @@ class DepartmentApiTests(TestCase):
         linked_member.ministry_areas.add(media_area)
 
         available = make_member(self.church, name='Pessoa Disponível')
+        available.photo.name = 'membros/disponivel-ficticia.png'
+        available.save(update_fields=['photo'])
         available.ministry_areas.add(media_area)
 
         inactive = make_member(
@@ -661,6 +663,13 @@ class DepartmentApiTests(TestCase):
         self.assertEqual(
             response.data['collaborators'][0]['id'],
             linked_collaborator.id,
+        )
+        directory_rows = {
+            item['name']: item for item in response.data['directory']
+        }
+        self.assertIn(
+            'disponivel-ficticia.png',
+            directory_rows['Pessoa Disponível']['photo_url'],
         )
 
 

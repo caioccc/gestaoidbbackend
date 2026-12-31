@@ -108,6 +108,34 @@ class MemberImportTests(TestCase):
             ).exists(),
         )
 
+    def test_preview_inclui_photo_url_das_pessoas(self):
+        with_photo = self._active_member('Pessoa Com Foto')
+        with_photo.photo.name = 'membros/foto-importacao-ficticia.png'
+        with_photo.save(update_fields=['photo'])
+        without_photo = self._active_member('Pessoa Sem Foto')
+
+        self.client.force_authenticate(self.leader)
+        response = self.client.post(
+            self._url('preview/'),
+            {'ministry_areas': [self.area.id]},
+            format='json',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        rows = {row['member_id']: row for row in response.data['rows']}
+        self.assertIn(
+            'foto-importacao-ficticia.png',
+            rows[with_photo.id]['photo_url'],
+        )
+        self.assertIsNone(rows[without_photo.id]['photo_url'])
+        suggested = {
+            item['member_id']: item for item in response.data['suggested']
+        }
+        self.assertIn(
+            'foto-importacao-ficticia.png',
+            suggested[with_photo.id]['photo_url'],
+        )
+        self.assertIsNone(suggested[without_photo.id]['photo_url'])
+
     def test_preview_exclui_inativos_visitantes_e_outra_igreja(self):
         inactive = make_member(
             self.church, name='Pessoa Inativa',

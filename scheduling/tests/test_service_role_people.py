@@ -465,4 +465,17 @@ class DepartmentLeadersMemberIdTests(TestCase):
             'id': self.leader_user.id,
             'name': 'Liderança Missões Fictícia',
             'member_id': self.leader_member.id,
+            'photo_url': None,
         }])
+
+    def test_departamento_expoe_photo_url_da_lideranca(self):
+        self.leader_member.photo.name = 'membros/lideranca-ficticia.png'
+        self.leader_member.save(update_fields=['photo'])
+        response = self.client.get(
+            f'/api/scheduling/departments/{self.department.id}/',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        leader = response.data['leaders'][0]
+        self.assertEqual(leader['member_id'], self.leader_member.id)
+        self.assertIn('lideranca-ficticia.png', leader['photo_url'])
+        self.assertTrue(leader['photo_url'].startswith('http://testserver/'))

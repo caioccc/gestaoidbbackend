@@ -1097,16 +1097,25 @@ class DepartmentSummarySerializer(serializers.ModelSerializer):
             and role.user.name
         ]
         user_ids = [role.user_id for role in roles]
-        member_ids = dict(
-            Member.objects.filter(
+        members_by_user = {
+            member.user_id: member
+            for member in Member.objects.filter(
                 church=obj.church, user_id__in=user_ids,
-            ).values_list('user_id', 'id')
-        ) if user_ids else {}
+            ).only('id', 'user_id', 'photo')
+        } if user_ids else {}
+        request = self.context.get('request')
         return [
             {
                 'id': role.user_id,
                 'name': role.user.name,
-                'member_id': member_ids.get(role.user_id),
+                'member_id': (
+                    members_by_user[role.user_id].id
+                    if role.user_id in members_by_user
+                    else None
+                ),
+                'photo_url': service_role_service.member_photo_url(
+                    members_by_user.get(role.user_id), request,
+                ),
             }
             for role in roles
         ]
