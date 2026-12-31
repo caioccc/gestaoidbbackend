@@ -17,6 +17,6 @@ else
 fi
 
 "$PYTHON" -m coverage erase
-"$PYTHON" -m coverage run --source=accounts,core,finance,library,music,events,boletim \
+"$PYTHON" -m coverage run --source=accounts,core,finance,library,music,events,boletim,scheduling \
   manage.py test "$@"
 "$PYTHON" -m coverage report --fail-under=80

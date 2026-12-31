@@ -6,6 +6,7 @@ source =
     music
     events
     boletim
+    scheduling
 branch = False
 omit =
     */migrations/*

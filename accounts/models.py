@@ -3142,6 +3142,28 @@ class AuditEvent(models.Model):
         CARD_LINK_BLOCKED = 'CARD_LINK_BLOCKED', 'Link de carteirinha bloqueado'
         CARD_LINK_REVOKED = 'CARD_LINK_REVOKED', 'Link de carteirinha revogado'
         CARD_LINK_EXPIRED = 'CARD_LINK_EXPIRED', 'Link de carteirinha expirado'
+        # Escalas de serviços (feature 005): sem motivo/PII nos metadados.
+        SCHEDULE_CREATED = 'SCHEDULE_CREATED', 'Escala criada'
+        SCHEDULE_UPDATED = 'SCHEDULE_UPDATED', 'Escala atualizada'
+        SCHEDULE_PUBLISHED = 'SCHEDULE_PUBLISHED', 'Escala publicada'
+        SCHEDULE_CONFIRMED = 'SCHEDULE_CONFIRMED', 'Presença confirmada'
+        SCHEDULE_CONFIRMED_ON_BEHALF = (
+            'SCHEDULE_CONFIRMED_ON_BEHALF',
+            'Presença confirmada pelo líder',
+        )
+        ABSENCE_NOTICED = 'ABSENCE_NOTICED', 'Ausência avisada'
+        SCHEDULE_PENDING_ACKNOWLEDGED = (
+            'SCHEDULE_PENDING_ACKNOWLEDGED',
+            'Ciência de pendências registrada',
+        )
+        SCHEDULE_PENDING_ACKNOWLEDGMENT_INVALIDATED = (
+            'SCHEDULE_PENDING_ACKNOWLEDGMENT_INVALIDATED',
+            'Ciência de pendências invalidada',
+        )
+        SCHEDULE_EXPORTED = 'SCHEDULE_EXPORTED', 'Escala exportada'
+        SCHEDULE_SCOPE_CHANGED = 'SCHEDULE_SCOPE_CHANGED', 'Escopo alterado'
+        SCHEDULE_REASON_VIEWED = 'SCHEDULE_REASON_VIEWED', 'Motivo consultado'
+        SCHEDULE_ACCESS_DENIED = 'SCHEDULE_ACCESS_DENIED', 'Acesso a escala negado'
 
     class Result(models.TextChoices):
         SUCCESS = 'SUCCESS', 'Sucesso'
@@ -3153,6 +3175,15 @@ class AuditEvent(models.Model):
         MEMBERSHIP = 'MEMBERSHIP', 'Vínculo'
         CHURCH = 'CHURCH', 'Igreja'
         CARD_LINK = 'CARD_LINK', 'Link de carteirinha'
+        SCHEDULE = 'SCHEDULE', 'Escala'
+        ACTIVITY = 'ACTIVITY', 'Atividade'
+        DEPARTMENT = 'DEPARTMENT', 'Departamento'
+        PARTICIPATION = 'PARTICIPATION', 'Participação'
+        GROUP_ASSIGNMENT = 'GROUP_ASSIGNMENT', 'Grupo escalado'
+        DEPARTMENT_ASSIGNMENT = 'DEPARTMENT_ASSIGNMENT', 'Departamento escalado'
+        ABSENCE = 'ABSENCE', 'Ausência'
+        SCOPE = 'SCOPE', 'Escopo'
+        EXPORT = 'EXPORT', 'Exportação'
         NONE = 'NONE', 'Nenhum'
 
     created_at = models.DateTimeField(
@@ -3185,13 +3216,13 @@ class AuditEvent(models.Model):
         'ID da igreja (snapshot)', null=True, blank=True,
     )
     action = models.CharField(
-        'Ação', max_length=40, choices=Action.choices,
+        'Ação', max_length=64, choices=Action.choices,
     )
     result = models.CharField(
         'Resultado', max_length=10, choices=Result.choices,
     )
     entity_type = models.CharField(
-        'Tipo do alvo', max_length=20, choices=EntityType.choices,
+        'Tipo do alvo', max_length=32, choices=EntityType.choices,
         blank=True, default=EntityType.NONE,
     )
     entity_id = models.PositiveBigIntegerField(

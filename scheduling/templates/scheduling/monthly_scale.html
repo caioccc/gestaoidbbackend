@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Escala de Serviços — {{ month_label }}</title>
+  <style>
+    @page { size: A4; margin: 12mm 10mm 14mm 10mm; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: Helvetica, Arial, sans-serif;
+      color: #1f2937;
+      font-size: 9pt;
+      line-height: 1.35;
+    }
+    .brand-table { width: 190mm; border-bottom: 2px solid #0f766e; padding-bottom: 3mm; }
+    .brand-left { width: 108mm; vertical-align: middle; }
+    .brand-right { width: 82mm; text-align: right; vertical-align: middle; }
+    .logo { width: 34mm; }
+    .monogram {
+      display: inline-block; width: 48px; height: 48px;
+      line-height: 48px; text-align: center;
+      background: #0f766e; color: #ffffff;
+      font-weight: bold; font-size: 15pt; border-radius: 8px;
+    }
+    .church { font-size: 12pt; font-weight: bold; color: #0f766e; margin-top: 1mm; }
+    .title { font-size: 16pt; font-weight: bold; }
+    .subtitle { color: #4b5563; font-size: 10pt; }
+    .meta { color: #374151; font-size: 8pt; margin-top: 1mm; }
+    .official { color: #0f766e; font-size: 7.5pt; }
+    table.report { width: 190mm; border-collapse: collapse; }
+    table.report thead { display: table-header-group; }
+    table.report th { padding: 0 0 2mm 0; text-align: left; }
+    table.report thead { display: table-header-group; }
+    table.report th { padding: 0 0 2mm 0; text-align: left; }
+    table.report td {
+      padding: 1.5mm 3mm;
+      border-bottom: 1px solid #e5e7eb;
+      vertical-align: top;
+    }
+    .activity-head-cell {
+      background: #f0fdfa;
+      border-top: 2px solid #0f766e;
+      padding: 2.5mm 3mm;
+      page-break-after: avoid;
+    }
+    .activity-meta { width: 100%; border-collapse: collapse; }
+    .activity-meta td { padding: 0; border: 0; }
+    .activity-date { color: #4b5563; font-size: 8pt; }
+    .activity-status { text-align: right; font-size: 8pt; font-weight: bold; }
+    .status-ready { color: #166534; }
+    .status-open_slots { color: #c2410c; }
+    .status-pending_confirmation { color: #a16207; }
+    .status-no_scale { color: #4b5563; }
+    .status-cancelled { color: #b91c1c; }
+    .activity-title { font-size: 11pt; font-weight: bold; margin-top: 1mm; }
+    .dept-cell {
+      background: #f8fafc;
+      font-weight: bold;
+      font-size: 9.5pt;
+      padding-left: 5mm;
+    }
+    .position-cell {
+      font-weight: bold;
+      font-size: 8.5pt;
+      padding-left: 8mm;
+    }
+    .person-cell { padding-left: 11mm; font-size: 8pt; }
+    .roles-label-cell {
+      background: #f8fafc;
+      font-weight: bold;
+      font-size: 7.5pt;
+      color: #6b7280;
+      text-transform: uppercase;
+      padding-left: 5mm;
+    }
+    .role-cell { padding-left: 8mm; font-size: 8.5pt; }
+    .muted-cell { color: #6b7280; font-size: 8pt; padding-left: 5mm; }
+    .legend { margin-top: 3mm; font-size: 7.5pt; color: #374151; }
+    .legend span { white-space: nowrap; }
+    .legend .legend-sep { color: #9ca3af; margin: 0 2mm; }
+    .verse {
+      margin: 4mm 0 2mm 0; padding: 3mm 4mm;
+      border-left: 3px solid #0f766e; background: #f0fdfa;
+      font-style: italic; font-size: 9pt;
+    }
+    .verse .reference { font-style: normal; font-weight: bold; }
+    .footer { width: 190mm; margin-top: 3mm; border-top: 1px solid #d1d5db; padding-top: 2mm; }
+    .footer td { vertical-align: top; font-size: 8pt; color: #4b5563; border: 0; padding: 0 2mm 0 0; }
+    .footer .qr { text-align: right; width: 90px; }
+    .footer .qr img { width: 62px; height: 62px; }
+    .footer .qr-label { font-size: 7pt; color: #4b5563; }
+    .empty { padding: 10mm; border: 1px dashed #9ca3af; color: #4b5563; text-align: center; }
+    .official-url { word-break: break-all; }
+  </style>
+</head>
+<body>
+  <table class="report">
+    <thead>
+      <tr>
+        <th>
+          <table class="brand-table"><tr>
+            <td class="brand-left">
+              {% if logo_src %}
+                <img class="logo" src="{{ logo_src }}" alt="Logo da igreja">
+              {% else %}
+                <div class="monogram">{{ church_initials }}</div>
+              {% endif %}
+              <div class="church">{{ church.name }}</div>
+            </td>
+            <td class="brand-right">
+              <div class="title">Escala de Serviços</div>
+              <div class="subtitle">{{ month_label }}</div>
+              <div class="meta">Versão {{ version }} · Atualizado em {{ updated_at_label }}</div>
+              <div class="official official-url">Versão oficial: {{ official_url }}</div>
+            </td>
+          </tr></table>
+        </th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for activity in activities %}
+        <tr>
+          <td class="activity-head-cell">
+            <table class="activity-meta"><tr>
+              <td class="activity-date">
+                {% if 'date' in visible_columns %}{{ activity.date_label }}{% endif %}
+                {% if 'time' in visible_columns and activity.time_label %} · {{ activity.time_label }}{% endif %}
+              </td>
+              <td class="activity-status">
+                {% if 'status' in visible_columns %}
+                  <span class="status-{{ activity.status|lower }}">{{ activity.status_label }}</span>
+                {% endif %}
+              </td>
+            </tr></table>
+            <div class="activity-title">{{ activity.title }}</div>
+          </td>
+        </tr>
+
+        {% if not activity.requires_scale %}
+          <tr><td class="muted-cell">Não precisa de escala</td></tr>
+        {% else %}
+          {% if 'departments' in visible_columns and activity.departments %}
+            {% for department in activity.departments %}
+              <tr>
+                <td class="dept-cell">{{ department.name }}</td>
+              </tr>
+              {% for position in department.positions %}
+                <tr>
+                  <td class="position-cell">
+                    {{ position.function }}{% if position.team %} · {{ position.team }}{% endif %}
+                  </td>
+                </tr>
+                {% for person in position.people %}
+                  <tr>
+                    <td class="person-cell">{{ person.name }} — {{ person.status_label }}</td>
+                  </tr>
+                {% empty %}
+                  <tr><td class="muted-cell">Vaga aberta</td></tr>
+                {% endfor %}
+                {% if position.state == 'OPEN' and position.people %}
+                  <tr><td class="muted-cell">Vaga em aberto</td></tr>
+                {% endif %}
+              {% endfor %}
+              {% if not department.positions %}
+                <tr><td class="muted-cell">sem funções definidas</td></tr>
+              {% endif %}
+            {% endfor %}
+          {% endif %}
+
+          {% if 'service_roles' in visible_columns and activity.service_roles %}
+            <tr>
+              <td class="roles-label-cell">Funções de culto</td>
+            </tr>
+            {% for role in activity.service_roles %}
+              <tr>
+                <td class="role-cell">
+                  <strong>{{ role.name }}</strong> — {{ role.person }}
+                </td>
+              </tr>
+            {% endfor %}
+          {% endif %}
+        {% endif %}
+      {% empty %}
+        <tr>
+          <td><div class="empty">Nenhuma atividade cadastrada neste mês.</div></td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="legend">
+    <span class="status-ready">Tudo pronto</span>
+    <span class="legend-sep">·</span>
+    <span class="status-open_slots">Faltam pessoas</span>
+    <span class="legend-sep">·</span>
+    <span class="status-pending_confirmation">Aguardando confirmação</span>
+    <span class="legend-sep">·</span>
+    <span class="status-no_scale">Não precisa de escala</span>
+  </div>
+
+  {% if verse %}
+    <div class="verse">
+      “{{ verse }}” <span class="reference">{{ verse_reference }}{% if verse_translation %} · {{ verse_translation }}{% endif %}</span>
+    </div>
+  {% endif %}
+
+  <table class="footer"><tr>
+    <td>
+      {% if footer_message %}<div>{{ footer_message }}</div>{% endif %}
+      {% if contact_text %}<div>{{ contact_text }}</div>{% endif %}
+      <div class="official-url">Versão oficial: {{ official_url }}</div>
+    </td>
+    <td class="qr">
+      <img src="{{ qr_url }}" alt="QR da escala oficial">
+      <div class="qr-label">Aponte para a escala</div>
+    </td>
+  </tr></table>
+</body>
+</html>
