@@ -31,7 +31,9 @@ jobs:
         run: |
           python manage.py check
           python manage.py makemigrations --check --dry-run
+      - name: Testes de performance (sem cobertura)
+        run: python manage.py test --tag=performance
       - name: Testes com cobertura
         run: |
-          coverage run --source=accounts,core,finance,music,events,boletim,scheduling manage.py test
+          coverage run --source=accounts,core,finance,music,events,boletim,scheduling manage.py test --exclude-tag=performance
           coverage report --fail-under=80

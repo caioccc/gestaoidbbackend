@@ -3,7 +3,7 @@ from datetime import date, time
 from time import perf_counter
 
 from django.db import connection
-from django.test import TestCase
+from django.test import TestCase, tag
 from django.test.utils import CaptureQueriesContext
 
 from scheduling.models import (
@@ -27,6 +27,7 @@ ACTIVITY_COUNT = 60
 DEPARTMENT_COUNT = 8
 
 
+@tag('performance')
 class MonthPerformanceTests(TestCase):
     @classmethod
     def setUpTestData(cls):
