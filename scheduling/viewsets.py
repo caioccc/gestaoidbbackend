@@ -3088,6 +3088,37 @@ class _ScopeRoleViewSet(viewsets.ModelViewSet):
             request=request,
         )
 
+    def _raw_user_id(self, request):
+        data = getattr(request, 'data', None)
+        if not isinstance(data, dict):
+            return None
+        raw = data.get('user')
+        if isinstance(raw, bool):
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _deny_self_request(self, request):
+        if self._raw_user_id(request) == request.user.pk:
+            self._record_denied(request, self._church)
+            raise ScopeDenied()
+
+    def create(self, request, *args, **kwargs):
+        self._deny_self_request(request)
+        return super().create(request, *args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        self._deny_self_request(request)
+        instance = self.get_object()
+        if instance.user_id == request.user.pk:
+            self._record_denied(
+                request, self._church, entity_id=instance.pk,
+            )
+            raise ScopeDenied()
+        return super().update(request, *args, **kwargs)
+
     def perform_create(self, serializer):
         target_user = serializer.validated_data.get('user')
         if target_user is not None and target_user.pk == self.request.user.pk:
@@ -3150,9 +3181,15 @@ class SectorRoleViewSet(_ScopeRoleViewSet):
 
 
 class ScopeUsersView(APIView):
-    """Pessoas ativas da igreja ativa para conceder escopos (sem PII)."""
+    """Busca pessoas ativas da igreja ativa para conceder escopos (US6).
+
+    Busca por nome ao digitar (`?search=`), sem enumerar com busca vazia,
+    limite de 20 resultados, resposta mínima (`id`, `name`, `photo_url`).
+    O termo nunca é registrado em auditoria ou logs.
+    """
 
     permission_classes = [IsAuthenticated]
+    MAX_RESULTS = 20
 
     def get(self, request):
         church = get_active_church(request)
@@ -3167,16 +3204,33 @@ class ScopeUsersView(APIView):
                 request=request,
             )
             raise ScopeDenied()
-        users = (
+        search = (request.query_params.get('search') or '').strip()
+        if not search:
+            return Response([])
+        users = list(
             User.objects.filter(
-                Q(church_memberships__church=church) | Q(church=church),
+                Q(church_memberships__church=church)
+                | Q(member_profile__church=church),
                 is_active=True,
+                name__icontains=search,
             )
             .distinct()
-            .order_by('name', 'id')
+            .order_by('name', 'id')[:self.MAX_RESULTS]
         )
+        members_by_user = {
+            member.user_id: member
+            for member in Member.objects.filter(
+                church=church, user_id__in=[user.id for user in users],
+            ).only('id', 'user_id', 'photo')
+        }
         return Response([
-            {'id': user.id, 'name': user.name or 'Usuário sem nome'}
+            {
+                'id': user.id,
+                'name': user.name or 'Usuário sem nome',
+                'photo_url': member_photo_url(
+                    members_by_user.get(user.id), request,
+                ),
+            }
             for user in users
         ])
 

@@ -1778,14 +1778,14 @@ class SettingsSerializer(serializers.Serializer):
 
 
 def _validate_scope_user(user, church):
-    """Pessoa ativa da igreja ativa (vínculo ou igreja principal)."""
+    """Pessoa ativa e cadastrada na igreja ativa (vínculo ou membro)."""
     if user is None:
         raise serializers.ValidationError(
             'Pessoa inválida para a igreja ativa.',
         )
     belongs = (
-        user.church_id == church.id
-        or user.church_memberships.filter(church=church).exists()
+        user.church_memberships.filter(church=church).exists()
+        or Member.objects.filter(user=user, church=church).exists()
     )
     if not user.is_active or not belongs:
         raise serializers.ValidationError(
@@ -1793,23 +1793,36 @@ def _validate_scope_user(user, church):
         )
 
 
+def _scope_user_photo_url(user_id, church_id, request):
+    member = Member.objects.filter(
+        user_id=user_id, church_id=church_id,
+    ).only('id', 'user_id', 'photo').first()
+    return service_role_service.member_photo_url(member, request)
+
+
 class DepartmentRoleSerializer(serializers.ModelSerializer):
     department_name = serializers.CharField(
         source='department.name', read_only=True,
     )
     user_name = serializers.CharField(source='user.name', read_only=True)
+    user_photo_url = serializers.SerializerMethodField()
     role_label = serializers.CharField(source='get_role_display', read_only=True)
 
     class Meta:
         model = DepartmentRole
         fields = [
             'id', 'department', 'department_name', 'user', 'user_name',
-            'role', 'role_label', 'is_active',
+            'user_photo_url', 'role', 'role_label', 'is_active',
         ]
         read_only_fields = ['id']
         # A duplicidade é validada abaixo com mensagem humana, sem o jargão
         # do validador automático de unicidade do DRF.
         validators = []
+
+    def get_user_photo_url(self, obj):
+        return _scope_user_photo_url(
+            obj.user_id, obj.department.church_id, self.context.get('request'),
+        )
 
     def validate_department(self, value):
         church = get_active_church(self.context['request'])
@@ -1850,17 +1863,23 @@ class DepartmentRoleSerializer(serializers.ModelSerializer):
 class SectorRoleSerializer(serializers.ModelSerializer):
     sector_name = serializers.CharField(source='sector.name', read_only=True)
     user_name = serializers.CharField(source='user.name', read_only=True)
+    user_photo_url = serializers.SerializerMethodField()
     role_label = serializers.CharField(source='get_role_display', read_only=True)
 
     class Meta:
         model = SectorRole
         fields = [
             'id', 'sector', 'sector_name', 'user', 'user_name',
-            'role', 'role_label', 'is_active',
+            'user_photo_url', 'role', 'role_label', 'is_active',
         ]
         read_only_fields = ['id']
         # Ver DepartmentRoleSerializer: mensagem humana para duplicidade.
         validators = []
+
+    def get_user_photo_url(self, obj):
+        return _scope_user_photo_url(
+            obj.user_id, obj.sector.church_id, self.context.get('request'),
+        )
 
     def validate_sector(self, value):
         church = get_active_church(self.context['request'])
