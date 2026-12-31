@@ -36,6 +36,8 @@ from scheduling.tests.factories import (
     make_department,
     make_department_user,
     make_function,
+    make_member,
+    make_participation,
     make_scheduling_church,
     make_team,
 )
@@ -693,6 +695,62 @@ class GroupUnitStatusAndExportTests(TestCase):
         group = activity['departments'][0]['group_assignments'][0]
         self.assertEqual(group['state'], 'ASSIGNED')
         self.assertEqual(group['state_label'], 'escalado')
+
+    def test_grupo_unidade_suprimido_quando_mesmo_grupo_tem_vagas_nomeadas(self):
+        function = make_function(
+            self.worship, name='Vocal', team=self.siloe,
+        )
+        position = ActivityPosition.objects.create(
+            activity=self.activity,
+            department=self.worship,
+            function=function,
+            team=self.siloe,
+            team_name='Siloé',
+            required_count=1,
+            sort_order=0,
+        )
+        member = make_member(self.church, name='Pessoa Fictícia Siloé')
+        collaborator = make_collaborator(
+            self.worship, member=member, team=self.siloe,
+        )
+        make_participation(
+            self.scale,
+            self.section,
+            position,
+            collaborator,
+            status='CONFIRMED',
+            source='LEADER',
+        )
+
+        activity = self._overview_activity()
+        self.assertEqual(activity['status'], 'READY')
+        self.assertEqual(activity['attention'], [])
+        department = activity['departments'][0]
+        self.assertEqual(department['group_assignments'], [])
+        self.assertEqual(len(department['positions']), 1)
+        self.assertEqual(department['positions'][0]['state'], 'CONFIRMED')
+        self.assertEqual(department['status'], 'READY')
+
+        self.client.force_authenticate(self.dept_leader)
+        preview = self.client.get(
+            '/api/scheduling/exports/monthly/preview/',
+            {'month': '2026-12', 'department': self.worship.id},
+        )
+        self.assertEqual(preview.status_code, status.HTTP_200_OK)
+        activities = result_items(preview.data['activities'])
+        exported = next(
+            item for item in activities if item['id'] == self.activity.id
+        )
+        self.assertEqual(
+            exported['departments'][0]['group_assignments'], [],
+        )
+
+        text = self.client.get(
+            '/api/scheduling/exports/monthly/text/',
+            {'month': '2026-12', 'department': self.worship.id},
+        )
+        self.assertEqual(text.status_code, status.HTTP_200_OK)
+        self.assertNotIn('Grupo Siloé', text.data['text'])
 
     def test_exportacao_mostra_grupo_sem_nomes_nem_contadores(self):
         self.assignment.status = GroupAssignment.Status.CONFIRMED

@@ -486,10 +486,11 @@ class AbsenceResolutionApiTests(TestCase):
             )
 
     def test_grupo_unidade_sem_aproximacao_de_convite_nao_expoe_cobertura(self):
+        # Time sem vaga nomeada na seção: águia não colide com a vaga do Siloé.
         assignment = GroupAssignment.objects.create(
             scale=self.scale,
             scale_section=self.worship_section,
-            team=self.siloe,
+            team=self.aguias,
         )
         self.client.force_authenticate(self.worship_leader)
         detail = self.client.get(

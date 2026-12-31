@@ -617,8 +617,30 @@ def _department_row(
             ],
         })
 
+    # Grupo-unidade do mesmo grupo que já tem vagas nomeadas é suprimido
+    # (aparece uma única vez, pelas vagas) e não pode gerar pendência oculta.
+    position_team_ids = {
+        position.team_id for position in positions if position.team_id
+    }
+    position_team_names = {
+        (position.team_name or '').strip()
+        for position in positions
+        if (position.team_name or '').strip()
+    }
+    visible_group_assignments = [
+        assignment for assignment in group_assignments
+        if not (
+            assignment.team_id is not None
+            and assignment.team_id in position_team_ids
+        )
+        and not (
+            (assignment.team_name or '').strip()
+            and (assignment.team_name or '').strip() in position_team_names
+        )
+    ]
+
     group_assignment_rows = []
-    for assignment in group_assignments:
+    for assignment in visible_group_assignments:
         # Cada grupo-unidade conta como uma unidade interna para o status
         # derivado; a interface e o export não exibem contadores.
         required += 1
