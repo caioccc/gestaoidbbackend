@@ -129,6 +129,17 @@ class ActivityApiTests(TestCase):
              'pending_confirmation': 0},
         )
 
+    def test_create_without_requires_scale_defaults_to_false(self):
+        payload = self._payload()
+        payload.pop('requires_scale')
+
+        response = self._post(self.secretaria, payload)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        activity = Activity.objects.get(pk=response.data['id'])
+        self.assertFalse(activity.requires_scale)
+        self.assertEqual(response.data['status'], 'NO_SCALE')
+
     def test_duplicate_activity_warns_without_blocking_creation(self):
         first = self._post(self.secretaria, self._payload())
         second = self._post(self.secretaria, self._payload())

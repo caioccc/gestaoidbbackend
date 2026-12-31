@@ -332,17 +332,24 @@ class Command(BaseCommand):
 
     def _seed_activities(self, church, month):
         calendar_specs = (
-            ('Culto da Manhã', 7, time(9, 0), CalendarEvent.Category.CULTO),
-            ('Culto da Noite', 14, time(18, 30), CalendarEvent.Category.CULTO),
+            (
+                'Culto da Manhã', 7, time(9, 0),
+                CalendarEvent.Category.CULTO, True,
+            ),
+            (
+                'Culto da Noite', 14, time(18, 30),
+                CalendarEvent.Category.CULTO, False,
+            ),
             (
                 'Conferência Fictícia',
                 21,
                 time(19, 0),
                 CalendarEvent.Category.EVENT,
+                False,
             ),
         )
         activities = []
-        for title, day, start_time, category in calendar_specs:
+        for title, day, start_time, category, requires_scale in calendar_specs:
             event, _ = CalendarEvent.objects.get_or_create(
                 church=church,
                 title=title,
@@ -365,6 +372,7 @@ class Command(BaseCommand):
                     'start_time': start_time,
                     'end_time': event.end_time,
                     'location': 'Templo Fictício',
+                    'requires_scale': requires_scale,
                 },
             )
             activities.append(activity)

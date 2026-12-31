@@ -758,6 +758,7 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
     """Cria/edita atividades. A igreja e a origem são definidas pelo servidor."""
 
     date = serializers.DateField(source='occurrence_date')
+    requires_scale = serializers.BooleanField(required=False, default=False)
     departments = serializers.PrimaryKeyRelatedField(
         queryset=Department.objects.filter(deleted_at__isnull=True),
         many=True,

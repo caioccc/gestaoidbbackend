@@ -123,6 +123,7 @@ def make_activity(
     **extra,
 ):
     extra.setdefault('source', Activity.Source.AVULSA)
+    extra.setdefault('requires_scale', True)
     extra.setdefault('start_time', time(18, 30))
     extra.setdefault('end_time', time(20, 30))
     return Activity.objects.create(
