@@ -10,6 +10,7 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from accounts.factories import (
+    make_member,
     make_user,
     make_user_with_membership,
 )
@@ -164,7 +165,8 @@ class ScopesApiTests(TestCase):
                 set(response.data.keys()),
                 {
                     'id', 'department', 'department_name', 'user',
-                    'user_name', 'role', 'role_label', 'is_active',
+                    'user_name', 'user_photo_url', 'role', 'role_label',
+                    'is_active',
                 },
             )
             self.assertEqual(response.data['department'], self.media.id)
@@ -214,7 +216,7 @@ class ScopesApiTests(TestCase):
             set(response.data.keys()),
             {
                 'id', 'sector', 'sector_name', 'user', 'user_name',
-                'role', 'role_label', 'is_active',
+                'user_photo_url', 'role', 'role_label', 'is_active',
             },
         )
         self.assertEqual(response.data['sector_name'], 'Comunicação')
@@ -412,6 +414,45 @@ class ScopesApiTests(TestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(DepartmentRole.objects.filter(user=self.target).count(), 0)
 
+    def test_non_registered_church_user_cannot_receive_scope(self):
+        unregistered = make_user(
+            'só.igreja@exemplo.invalid',
+            name='Pessoa Só da Igreja',
+            church=self.church,
+        )
+        response = self._post(
+            self.admin,
+            DEPARTMENT_ROLES_URL,
+            {
+                'department': self.media.id,
+                'user': unregistered.id,
+                'role': 'LEADER',
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('Pessoa inválida para a igreja ativa.', str(response.data))
+
+        member_only_user = make_user(
+            'membro.sem.vinculo@exemplo.invalid',
+            name='Pessoa Membro Cadastrado',
+            church=self.church,
+        )
+        make_member(
+            self.church, name='Pessoa Membro Cadastrado', user=member_only_user,
+        )
+        allowed = self._post(
+            self.admin,
+            DEPARTMENT_ROLES_URL,
+            {
+                'department': self.media.id,
+                'user': member_only_user.id,
+                'role': 'LEADER',
+            },
+        )
+        self.assertEqual(
+            allowed.status_code, status.HTTP_201_CREATED, allowed.data,
+        )
+
     def test_list_is_scoped_to_active_church(self):
         DepartmentRole.objects.create(
             department=self.media, user=self.target, role='LEADER',
@@ -446,23 +487,50 @@ class ScopesApiTests(TestCase):
         self.assertEqual(filtered.status_code, status.HTTP_200_OK)
         self.assertEqual(filtered.data, [])
 
-    def test_scope_users_lists_active_church_users_without_pii(self):
+    def test_scope_users_search_finds_active_church_users_without_pii(self):
         inactive = make_user(
             'inativo.escopo@exemplo.invalid',
-            name='Conta Inativa',
+            name='Pessoa Inativa',
             church=self.church,
             is_active=False,
         )
-        response = self._get(self.secretaria, SCOPE_USERS_URL)
+        unregistered = make_user(
+            'sem.vinculo.escopo@exemplo.invalid',
+            name='Pessoa Sem Vínculo',
+            church=self.church,
+        )
+        self.assertEqual(unregistered.church, self.church)
+        response = self._get(
+            self.secretaria, SCOPE_USERS_URL, {'search': 'Pessoa'},
+        )
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         names = {row['name'] for row in response.data}
         self.assertIn('Pessoa com Escopo', names)
         self.assertNotIn('Pessoa de Outra Igreja', names)
         self.assertNotIn(inactive.name, names)
+        self.assertNotIn('Liderança Escopos', names)
+        self.assertNotIn('Pessoa Sem Vínculo', names)
         for row in response.data:
-            self.assertEqual(set(row.keys()), {'id', 'name'})
+            self.assertEqual(set(row.keys()), {'id', 'name', 'photo_url'})
             self.assertNotIn('@', str(row))
+        target_row = next(
+            row for row in response.data
+            if row['id'] == self.target.id
+        )
+        self.assertIsNone(target_row['photo_url'])
 
-        denied = self._get(self.leader, SCOPE_USERS_URL)
+        no_results = self._get(
+            self.secretaria, SCOPE_USERS_URL, {'search': 'Inexistente xyz'},
+        )
+        self.assertEqual(no_results.status_code, status.HTTP_200_OK)
+        self.assertEqual(no_results.data, [])
+
+        empty_search = self._get(self.secretaria, SCOPE_USERS_URL)
+        self.assertEqual(empty_search.status_code, status.HTTP_200_OK)
+        self.assertEqual(empty_search.data, [])
+
+        denied = self._get(
+            self.leader, SCOPE_USERS_URL, {'search': 'Pessoa'},
+        )
         self.assertEqual(denied.status_code, status.HTTP_403_FORBIDDEN)
