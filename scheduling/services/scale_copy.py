@@ -49,6 +49,13 @@ from scheduling.services.scales import (
     ACTIVE_PARTICIPATION_STATUSES,
     build_scale_payload,
 )
+from scheduling.services.service_roles import (
+    replace_role_people,
+    role_people_entries,
+    role_person_names,
+    service_role_has_responsible,
+    service_role_target_type,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -629,8 +636,8 @@ def _evaluate_source(
     service_role_skips = []
     if can_manage_roles:
         for role in source_activity.service_roles.select_related(
-            'member', 'team', 'department',
-        ).order_by('sort_order', 'id'):
+            'member', 'team', 'department', 'assigned_member',
+        ).prefetch_related('people__member').order_by('sort_order', 'id'):
             row = _service_role_row(role, dest['roles'])
             if not row['available']:
                 service_role_skips.append(_skip_entry(
@@ -658,30 +665,25 @@ def _evaluate_source(
 
 
 def _service_role_row(role, existing_names):
-    member = role.member
-    team = role.team
-    department = role.department
+    target_type = service_role_target_type(role)
     unavailable_detail = ''
-    if team is not None or role.team_name:
-        target_type = 'TEAM'
+    if target_type == 'TEAM':
+        team = role.team
         target_label = team.name if team is not None else role.team_name
-    elif department is not None:
-        target_type = 'DEPARTMENT'
-        target_label = department.name
-        if department.deleted_at is not None:
+    elif target_type == 'DEPARTMENT':
+        department = role.department
+        target_label = department.name if department is not None else ''
+        if department is None or department.deleted_at is not None:
             unavailable_detail = (
                 'o departamento da função de culto não existe mais'
             )
-    elif member is not None:
-        target_type = 'MEMBER'
-        target_label = member.name
-    elif role.manual_name:
-        target_type = 'MANUAL'
-        target_label = role.manual_name
     else:
-        target_type = 'MANUAL'
-        target_label = ''
-        unavailable_detail = 'a função de culto não tem alvo nem responsável'
+        names = role_person_names(role)
+        target_label = ', '.join(names)
+        if not service_role_has_responsible(role):
+            unavailable_detail = (
+                'a função de culto não tem alvo nem responsável'
+            )
     people_only = target_type in ('MEMBER', 'MANUAL')
     available = not unavailable_detail
     return {
@@ -1001,33 +1003,38 @@ def _selection_keys(validated):
 
 def _role_action(target_activity, row, include_people):
     role = row['role']
+    has_structure = bool(
+        role.team_id or role.team_name or role.department_id
+    )
+    entries = role_people_entries(role) if include_people else []
     fields = {
         'activity': target_activity,
         'name': role.name,
         'sort_order': role.sort_order,
         'notes': role.notes,
         'in_worship_order': role.in_worship_order,
+        'team': role.team,
+        'team_name': role.team_name,
+        'department': role.department,
+        'member': None,
+        'manual_name': '',
+        'assigned_member': None,
+        'assigned_manual_name': '',
+        '_people': entries,
     }
-    if include_people:
-        fields.update({
-            'member': role.member,
-            'team': role.team,
-            'team_name': role.team_name,
-            'department': role.department,
-            'assigned_member': role.assigned_member,
-            'assigned_manual_name': role.assigned_manual_name,
-            'manual_name': role.manual_name,
-        })
-    else:
-        fields.update({
-            'member': None,
-            'team': role.team,
-            'team_name': role.team_name,
-            'department': role.department,
-            'assigned_member': None,
-            'assigned_manual_name': '',
-            'manual_name': '',
-        })
+    first = entries[0] if entries else None
+    if first is not None:
+        member = first.get('member')
+        manual_name = (first.get('manual_name') or '').strip()
+        if has_structure:
+            if member is not None:
+                fields['assigned_member'] = member
+            else:
+                fields['assigned_manual_name'] = manual_name
+        elif member is not None:
+            fields['member'] = member
+        else:
+            fields['manual_name'] = manual_name
     return fields
 
 
@@ -1354,9 +1361,10 @@ def copy_scale(
                 )
                 applied['department_assignments'] += 1
         for row in role_actions:
-            ActivityServiceRole.objects.create(
-                **_role_action(target_activity, row, include_people),
-            )
+            fields = _role_action(target_activity, row, include_people)
+            people = fields.pop('_people', [])
+            created_role = ActivityServiceRole.objects.create(**fields)
+            replace_role_people(created_role, people)
             applied['service_roles'] += 1
         applied['order_copied'] = _persist_order(
             source_activity,

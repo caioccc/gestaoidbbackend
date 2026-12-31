@@ -285,6 +285,7 @@ def _export_activity(row):
                 'assigned_manual_name': role.get(
                     'assigned_manual_name', '',
                 ),
+                'people': role.get('people', []),
                 'notes': role.get('notes', ''),
                 'presentation_order': role.get('presentation_order'),
             }
@@ -475,8 +476,14 @@ def build_text(data):
                 if parts:
                     lines.append(f'{department["name"]}: ' + '; '.join(parts))
         for role in activity['service_roles']:
-            if role['person']:
-                lines.append(f'{role["name"]}: {role["person"]}')
+            label = role['person']
+            if role.get('target_type') == 'TEAM':
+                names = _role_people_names(role)
+                if names:
+                    joined = ', '.join(names)
+                    label = f'{label} ({joined})' if label else joined
+            if label:
+                lines.append(f'{role["name"]}: {label}')
         lines.append('')
 
     if data['verse']:
@@ -525,13 +532,29 @@ def _export_status(activity):
     }
 
 
+def _role_people_names(role):
+    names = []
+    for person in role.get('people') or []:
+        name = (
+            person.get('name')
+            or person.get('member_name')
+            or person.get('manual_name')
+            or ''
+        ).strip()
+        if name:
+            names.append(name)
+    return names
+
+
 def _role_target(role):
     target_type = role.get('target_type')
+    names = _role_people_names(role)
+    joined = ', '.join(names)
     if target_type == 'DEPARTMENT':
         return {
             'type': 'department',
             'department': role.get('department_name') or '',
-            'person': (
+            'person': joined or (
                 role.get('assigned_member_name')
                 or role.get('assigned_manual_name')
                 or ''
@@ -539,15 +562,18 @@ def _role_target(role):
         }
     if target_type == 'TEAM':
         person = role.get('person') or ''
+        base = f'Equipe {person}' if person else ''
+        if joined:
+            base = f'{base} ({joined})' if base else joined
         return {
             'type': 'team',
             'department': '',
-            'person': f'Equipe {person}' if person else '',
+            'person': base,
         }
     return {
         'type': 'person',
         'department': '',
-        'person': role.get('person') or '',
+        'person': joined or role.get('person') or '',
     }
 
 

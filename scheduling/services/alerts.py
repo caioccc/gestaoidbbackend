@@ -37,6 +37,14 @@ from scheduling.services.order import (
     order_maps,
     order_service_roles,
 )
+from scheduling.services.service_roles import (
+    member_photo_url,
+    service_role_has_responsible,
+    service_role_is_visitor,
+    service_role_label,
+    service_role_people_payload,
+    service_role_target_type,
+)
 
 STATUS_LABELS = {
     'READY': 'Escala completa',
@@ -189,107 +197,6 @@ def person_label(collaborator):
     if collaborator.member_id:
         return collaborator.member.name
     return collaborator.manual_name
-
-
-def service_role_label(service_role):
-    """Pessoa, equipe ou departamento que exerce uma função de culto.
-
-    No modo departamento, a pessoa assignada para estar à frente é opcional e
-    aparece entre parênteses para não esconder que a unidade é o departamento.
-    """
-    if service_role.department_id:
-        label = f'Departamento · {service_role.department.name}'
-        responsible_name = ''
-        if service_role.assigned_member_id:
-            responsible_name = service_role.assigned_member.name
-        elif (service_role.assigned_manual_name or '').strip():
-            responsible_name = service_role.assigned_manual_name.strip()
-        if responsible_name:
-            label += f' ({responsible_name})'
-        return label
-    if service_role.member_id:
-        return service_role.member.name
-    if service_role.team_id:
-        return service_role.team.name
-    if service_role.team_name:
-        return service_role.team_name
-    return service_role.manual_name
-
-
-def service_role_target_type(service_role):
-    if service_role.member_id:
-        return 'MEMBER'
-    if service_role.team_id or service_role.team_name:
-        return 'TEAM'
-    if service_role.department_id:
-        return 'DEPARTMENT'
-    return 'MANUAL'
-
-
-def service_role_is_visitor(service_role):
-    """Pessoa da função de culto marcada como visitante.
-
-    Vale para membro no estágio Visitante, para nome manual (pessoa sem
-    cadastro no diretório, como um preletor visitante) e para o responsável
-    assignado quando ele está no estágio Visitante.
-    """
-    from accounts.models import Member
-
-    if service_role.member_id and service_role.member is not None:
-        return (
-            service_role.member.lifecycle_stage
-            == Member.LifecycleStage.VISITOR
-        )
-    if service_role.assigned_member_id and service_role.assigned_member:
-        return (
-            service_role.assigned_member.lifecycle_stage
-            == Member.LifecycleStage.VISITOR
-        )
-    if (service_role.assigned_manual_name or '').strip():
-        return True
-    return bool(
-        (service_role.manual_name or '').strip()
-        and not service_role.member_id
-        and not service_role.team_id
-        and not service_role.team_name
-        and not service_role.department_id
-    )
-
-
-def service_role_has_responsible(service_role):
-    """Função de culto com pessoa, grupo, departamento ou nome responsável.
-
-    Grupo e departamento são responsáveis válidos (escala por unidade); a
-    função só fica pendente quando nenhum alvo foi definido.
-    """
-    return bool(
-        service_role.member_id
-        or service_role.team_id
-        or service_role.team_name
-        or service_role.department_id
-        or (service_role.manual_name or '').strip()
-    )
-
-
-def member_photo_url(member, request=None):
-    """Foto de membro (ou None); iniciais ficam no frontend.
-
-    A URL é absolutizada quando há request para funcionar também no
-    armazenamento local de dev.
-    """
-    if member is None or not getattr(member, 'photo', None):
-        return None
-    try:
-        url = member.photo.url
-    except Exception:  # noqa: BLE001 - storage indisponível
-        return None
-    if url.startswith(('http://', 'https://', 'data:')):
-        return url
-    if not url.startswith('/'):
-        url = '/' + url
-    if request is not None:
-        return request.build_absolute_uri(url)
-    return url
 
 
 def photo_url_for(collaborator, request=None):
@@ -767,7 +674,7 @@ def _load_context(activities):
         activity_id__in=activity_ids,
     ).select_related(
         'member', 'team', 'department', 'assigned_member',
-    ).order_by('sort_order', 'id')
+    ).prefetch_related('people__member').order_by('sort_order', 'id')
     group_assignments = GroupAssignment.objects.filter(
         scale_id__in=scale_ids,
     ).select_related(
@@ -1027,6 +934,7 @@ def _build_row(activity, context, department_ids=None, request=None):
             'team_id': role.team_id,
             'department_id': role.department_id,
             'assigned_member_id': role.assigned_member_id,
+            'people': service_role_people_payload(role, request),
             'notes': role.notes,
         }
         for role in ordered_service_roles
@@ -1270,6 +1178,7 @@ def _overview_activity(row):
                 'department_id': role.get('department_id'),
                 'assigned_member_id': role.get('assigned_member_id'),
                 'manual_name': role.get('manual_name', ''),
+                'people': role.get('people', []),
                 'notes': role.get('notes', ''),
             }
             for role in row['service_roles']
@@ -1480,6 +1389,7 @@ def build_activity_detail(activity, department_ids=None, request=None):
                 'department_id': role.get('department_id'),
                 'assigned_member_id': role.get('assigned_member_id'),
                 'manual_name': role.get('manual_name', ''),
+                'people': role.get('people', []),
                 'notes': role.get('notes', ''),
             }
             for role in row['service_roles']

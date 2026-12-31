@@ -823,6 +823,58 @@ class ActivityServiceRole(models.Model):
         return f'{self.name} — {self.activity.title}'
 
 
+class ActivityServiceRolePerson(models.Model):
+    """Pessoa de uma função de culto (uma ou várias por função).
+
+    Para funções com alvo pessoa, são as pessoas que exercem a função. Para
+    funções com alvo grupo/departamento, são as pessoas responsáveis
+    opcionais. Os campos legados de pessoa em `ActivityServiceRole` guardam a
+    primeira pessoa para compatibilidade.
+    """
+
+    role = models.ForeignKey(
+        ActivityServiceRole,
+        on_delete=models.CASCADE,
+        related_name='people',
+        verbose_name='Função de culto',
+    )
+    member = models.ForeignKey(
+        'accounts.Member',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='scheduling_service_role_people',
+        verbose_name='Membro',
+    )
+    manual_name = models.CharField(
+        'Nome manual', max_length=150, blank=True, default='',
+        help_text='Para pessoa sem cadastro no diretório.',
+    )
+    sort_order = models.PositiveIntegerField('Ordem', default=0)
+    created_at = models.DateTimeField('Criado em', auto_now_add=True)
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Pessoa da Função de Culto'
+        verbose_name_plural = 'Pessoas da Função de Culto'
+        ordering = ['sort_order', 'id']
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(member__isnull=False) | ~Q(manual_name=''),
+                name='sched_service_role_person_requires_target',
+            ),
+            models.UniqueConstraint(
+                fields=['role', 'member'],
+                condition=Q(member__isnull=False),
+                name='sched_unique_service_role_person',
+            ),
+        ]
+
+    def __str__(self):
+        name = self.member.name if self.member_id else self.manual_name
+        return f'{self.role.name} — {name}'
+
+
 class Scale(models.Model):
     """Escala de uma atividade (1:1)."""
 

@@ -47,6 +47,7 @@ from scheduling.permissions import (
 )
 from scheduling.services import audit
 from scheduling.services import pending as pending_service
+from scheduling.services import service_roles as service_role_service
 from scheduling.services.alerts import (
     build_activity_detail,
     photo_url_for,
@@ -166,7 +167,7 @@ def build_scale_payload(
     service_roles = list(
         activity.service_roles.select_related(
             'member', 'team', 'department', 'assigned_member',
-        ).order_by('sort_order', 'id'),
+        ).prefetch_related('people__member').order_by('sort_order', 'id'),
     )
     order_items = compute_moment_order(
         scale,
@@ -312,7 +313,9 @@ def build_scale_payload(
         'notes': scale.notes,
         'sections': section_rows,
         'service_roles': [
-            _service_role_row(role, role_order_map.get(role.id))
+            _service_role_row(
+                role, role_order_map.get(role.id), request=request,
+            )
             for role in ordered_roles
         ],
         'order_items': order_items,
@@ -355,7 +358,7 @@ def _collaborator_name(collaborator):
     return collaborator.manual_name
 
 
-def _service_role_row(role, presentation_order=None):
+def _service_role_row(role, presentation_order=None, request=None):
     return {
         'id': role.id,
         'name': role.name,
@@ -378,6 +381,9 @@ def _service_role_row(role, presentation_order=None):
         ),
         'assigned_manual_name': role.assigned_manual_name,
         'manual_name': role.manual_name,
+        'people': service_role_service.service_role_people_payload(
+            role, request,
+        ),
         'notes': role.notes,
     }
 
@@ -515,7 +521,11 @@ def save_scale(
         raise ScopeDenied()
 
     _validate_structure(departments_payload, scope, activity=activity)
-    _validate_service_roles(activity.church, data.get('service_roles') or [])
+    validated_roles = _validate_service_roles(
+        activity.church, data.get('service_roles') or [],
+    )
+    if 'service_roles' in data:
+        data['service_roles'] = validated_roles
 
     collaborators = _collect_collaborators(departments_payload)
     _check_time_conflicts(activity, collaborators)
@@ -844,80 +854,9 @@ def _validate_structure(departments_payload, scope=None, activity=None):
 
 
 def _validate_service_roles(church, service_roles):
-    seen_names = set()
-    for role in service_roles:
-        name = (role.get('name') or '').strip()
-        if not name:
-            raise ValidationError({
-                'service_roles': 'Informe o nome da função de culto.',
-            })
-        if name in seen_names:
-            raise ValidationError({
-                'service_roles': (
-                    f'A função de culto "{name}" aparece mais de uma vez.'
-                ),
-            })
-        seen_names.add(name)
-
-        targets = [
-            target for target in (
-                role.get('member'),
-                role.get('team'),
-                role.get('department'),
-                role.get('manual_name'),
-            ) if target
-        ]
-        if len(targets) != 1:
-            raise ValidationError({
-                'service_roles': (
-                    'Cada função de culto deve ter uma pessoa, equipe, '
-                    'departamento ou nome manual — nunca mais de um.'
-                ),
-            })
-        member = role.get('member')
-        if member is not None and member.church_id != church.id:
-            raise ValidationError({
-                'service_roles': 'A pessoa não pertence à igreja ativa.',
-            })
-        team = role.get('team')
-        if team is not None and team.department.church_id != church.id:
-            raise ValidationError({
-                'service_roles': 'A equipe não pertence à igreja ativa.',
-            })
-        department = role.get('department')
-        if department is not None and department.church_id != church.id:
-            raise ValidationError({
-                'service_roles': 'O departamento não pertence à igreja ativa.',
-            })
-        assigned_member = role.get('assigned_member')
-        assigned_manual_name = (role.get('assigned_manual_name') or '').strip()
-        if assigned_member is not None:
-            if department is None:
-                raise ValidationError({
-                    'service_roles': (
-                        'A pessoa à frente só pode ser indicada quando a '
-                        'função é exercida por um departamento.'
-                    ),
-                })
-            if assigned_member.church_id != church.id:
-                raise ValidationError({
-                    'service_roles': 'A pessoa à frente não pertence à igreja.',
-                })
-        if assigned_manual_name:
-            if department is None:
-                raise ValidationError({
-                    'service_roles': (
-                        'O nome da pessoa à frente só pode ser indicado '
-                        'quando a função é exercida por um departamento.'
-                    ),
-                })
-            if assigned_member is not None:
-                raise ValidationError({
-                    'service_roles': (
-                        'Informe a pessoa à frente pelo cadastro ou pelo '
-                        'nome, não os dois.'
-                    ),
-                })
+    return service_role_service.validate_service_roles(
+        church, service_roles,
+    )
 
 
 def _collect_collaborators(departments_payload):
@@ -1376,41 +1315,7 @@ def _remove_sections_outside_payload(scale, scope, processed_sections):
 
 
 def _sync_service_roles(activity, service_roles):
-    existing = {
-        role.id: role for role in activity.service_roles.all()
-    }
-    keep_ids = set()
-    for order, role in enumerate(service_roles):
-        role_id = role.get('id')
-        target = existing.get(role_id) if role_id else None
-        values = {
-            'name': role['name'].strip(),
-            'sort_order': role.get('sort_order', order),
-            'member': role.get('member'),
-            'team': role.get('team'),
-            'department': role.get('department'),
-            'assigned_member': role.get('assigned_member'),
-            'assigned_manual_name': (
-                role.get('assigned_manual_name') or ''
-            ).strip(),
-            'manual_name': (role.get('manual_name') or '').strip(),
-            'notes': role.get('notes', ''),
-            'in_worship_order': role.get(
-                'in_worship_order',
-                target.in_worship_order if target is not None else True,
-            ),
-        }
-        if target is not None:
-            for field, value in values.items():
-                setattr(target, field, value)
-            target.save()
-            keep_ids.add(target.id)
-        else:
-            created = ActivityServiceRole.objects.create(
-                activity=activity, **values,
-            )
-            keep_ids.add(created.id)
-    activity.service_roles.exclude(id__in=keep_ids).delete()
+    service_role_service.sync_service_roles(activity, service_roles)
 
 
 # --------------------------------------------------------------------------- #

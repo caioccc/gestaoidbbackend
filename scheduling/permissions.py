@@ -679,6 +679,8 @@ def can_reorder_activity_groups(user, activity):
     for role in roles:
         if role.member_id and role.member.user_id == user.id:
             return True
+        if role.people.filter(member__user_id=user.id).exists():
+            return True
         if role.department_id and can_manage_schedule(user, role.department):
             return True
         if role.team_id and can_manage_team(user, role.team):

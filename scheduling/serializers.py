@@ -27,6 +27,7 @@ from scheduling.models import (
     Team,
     TeamRole,
 )
+from scheduling.services import service_roles as service_role_service
 
 
 def get_active_church(request):
@@ -190,6 +191,18 @@ class OrderItemSerializer(serializers.Serializer):
     order = serializers.IntegerField(min_value=1)
 
 
+class ServiceRolePersonSerializer(serializers.Serializer):
+    id = serializers.IntegerField(allow_null=True, required=False)
+    member = serializers.IntegerField(allow_null=True, required=False)
+    member_name = serializers.CharField(allow_blank=True, required=False)
+    manual_name = serializers.CharField(allow_blank=True, required=False)
+    name = serializers.CharField(allow_blank=True, required=False)
+    is_visitor = serializers.BooleanField(required=False, default=False)
+    member_photo_url = serializers.CharField(
+        allow_null=True, required=False,
+    )
+
+
 class OverviewServiceRoleSerializer(serializers.Serializer):
     id = serializers.IntegerField()
     name = serializers.CharField()
@@ -213,6 +226,9 @@ class OverviewServiceRoleSerializer(serializers.Serializer):
         allow_blank=True, required=False, default='',
     )
     notes = serializers.CharField(allow_blank=True, required=False)
+    people = ServiceRolePersonSerializer(
+        many=True, required=False, default=list,
+    )
     presentation_order = serializers.IntegerField(
         allow_null=True, required=False,
     )
@@ -389,6 +405,9 @@ class ActivityServiceRoleSerializer(serializers.Serializer):
     )
     manual_name = serializers.CharField(allow_blank=True, required=False)
     notes = serializers.CharField(allow_blank=True, required=False)
+    people = ServiceRolePersonSerializer(
+        many=True, required=False, default=list,
+    )
     presentation_order = serializers.IntegerField(
         allow_null=True, required=False,
     )
@@ -536,6 +555,9 @@ class ExportServiceRoleSerializer(serializers.Serializer):
         allow_blank=True, required=False, default='',
     )
     notes = serializers.CharField(allow_blank=True, required=False, default='')
+    people = ServiceRolePersonSerializer(
+        many=True, required=False, default=list,
+    )
     presentation_order = serializers.IntegerField(
         allow_null=True, required=False,
     )
@@ -588,6 +610,15 @@ class ExportPreviewSerializer(serializers.Serializer):
 # --------------------------------------------------------------------------- #
 # Escrita de atividade avulsa
 # --------------------------------------------------------------------------- #
+class ServiceRolePersonWriteSerializer(serializers.Serializer):
+    member = serializers.PrimaryKeyRelatedField(
+        queryset=Member.objects.all(), required=False, allow_null=True,
+    )
+    manual_name = serializers.CharField(
+        required=False, allow_blank=True, default='', max_length=150,
+    )
+
+
 class ScaleServiceRoleWriteSerializer(serializers.Serializer):
     id = serializers.IntegerField(required=False)
     name = serializers.CharField(max_length=100)
@@ -612,6 +643,9 @@ class ScaleServiceRoleWriteSerializer(serializers.Serializer):
     )
     manual_name = serializers.CharField(
         required=False, allow_blank=True, default='',
+    )
+    people = ServiceRolePersonWriteSerializer(
+        many=True, required=False,
     )
     notes = serializers.CharField(
         required=False, allow_blank=True, default='',
@@ -699,140 +733,13 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
 
     @staticmethod
     def _validate_service_roles(church, service_roles):
-        seen_names = set()
-        validated = []
-        for role in service_roles:
-            name = (role.get('name') or '').strip()
-            if not name:
-                raise serializers.ValidationError({
-                    'service_roles': 'Informe o nome da função de culto.',
-                })
-            if name in seen_names:
-                raise serializers.ValidationError({
-                    'service_roles': (
-                        f'A função de culto "{name}" aparece mais de uma vez.'
-                    ),
-                })
-            seen_names.add(name)
-            team = role.get('team')
-            team_name = (role.get('team_name') or '').strip()
-            if team is not None:
-                team_name = ''
-            targets = [
-                target for target in (
-                    role.get('member'),
-                    team,
-                    team_name,
-                    role.get('department'),
-                    role.get('manual_name'),
-                ) if target
-            ]
-            if len(targets) != 1:
-                raise serializers.ValidationError({
-                    'service_roles': (
-                        'Cada função de culto deve ter uma pessoa, equipe, '
-                        'departamento ou nome manual — nunca mais de um.'
-                    ),
-                })
-            member = role.get('member')
-            if member is not None and member.church_id != church.id:
-                raise serializers.ValidationError({
-                    'service_roles': 'A pessoa não pertence à igreja ativa.',
-                })
-            if team is not None and team.department.church_id != church.id:
-                raise serializers.ValidationError({
-                    'service_roles': 'A equipe não pertence à igreja ativa.',
-                })
-            department = role.get('department')
-            if (
-                department is not None
-                and department.church_id != church.id
-            ):
-                raise serializers.ValidationError({
-                    'service_roles': (
-                        'O departamento não pertence à igreja ativa.'
-                    ),
-                })
-            assigned_member = role.get('assigned_member')
-            assigned_manual_name = (
-                role.get('assigned_manual_name') or ''
-            ).strip()
-            if assigned_member is not None:
-                if department is None:
-                    raise serializers.ValidationError({
-                        'service_roles': (
-                            'A pessoa à frente só pode ser indicada quando '
-                            'a função é exercida por um departamento.'
-                        ),
-                    })
-                if assigned_member.church_id != church.id:
-                    raise serializers.ValidationError({
-                        'service_roles': (
-                            'A pessoa à frente não pertence à igreja ativa.'
-                        ),
-                    })
-            if assigned_manual_name:
-                if department is None:
-                    raise serializers.ValidationError({
-                        'service_roles': (
-                            'O nome da pessoa à frente só pode ser indicado '
-                            'quando a função é exercida por um departamento.'
-                        ),
-                    })
-                if assigned_member is not None:
-                    raise serializers.ValidationError({
-                        'service_roles': (
-                            'Informe a pessoa à frente pelo cadastro ou pelo '
-                            'nome, não os dois.'
-                        ),
-                    })
-            item = dict(role)
-            item['name'] = name
-            item['team_name'] = team_name
-            item['assigned_manual_name'] = assigned_manual_name
-            item['manual_name'] = (role.get('manual_name') or '').strip()
-            item['notes'] = role.get('notes', '')
-            validated.append(item)
-        return validated
+        return service_role_service.validate_service_roles(
+            church, service_roles,
+        )
 
     @staticmethod
     def _sync_service_roles(activity, service_roles):
-        existing = {
-            role.id: role for role in activity.service_roles.all()
-        }
-        keep_ids = set()
-        for order, role in enumerate(service_roles):
-            role_id = role.get('id')
-            target = existing.get(role_id) if role_id else None
-            values = {
-                'name': role['name'],
-                'sort_order': role.get('sort_order', order),
-                'member': role.get('member'),
-                'team': role.get('team'),
-                'team_name': role.get('team_name', ''),
-                'department': role.get('department'),
-                'assigned_member': role.get('assigned_member'),
-                'assigned_manual_name': role.get(
-                    'assigned_manual_name', '',
-                ),
-                'manual_name': role.get('manual_name', ''),
-                'notes': role.get('notes', ''),
-                'in_worship_order': role.get(
-                    'in_worship_order',
-                    target.in_worship_order if target is not None else True,
-                ),
-            }
-            if target is not None:
-                for field, value in values.items():
-                    setattr(target, field, value)
-                target.save()
-                keep_ids.add(target.id)
-            else:
-                created = ActivityServiceRole.objects.create(
-                    activity=activity, **values,
-                )
-                keep_ids.add(created.id)
-        activity.service_roles.exclude(id__in=keep_ids).delete()
+        service_role_service.sync_service_roles(activity, service_roles)
 
     def create(self, validated_data):
         departments = validated_data.pop('departments', [])
@@ -1503,6 +1410,9 @@ class ScaleServiceRoleSerializer(serializers.Serializer):
     )
     manual_name = serializers.CharField(allow_blank=True)
     notes = serializers.CharField(allow_blank=True)
+    people = ServiceRolePersonSerializer(
+        many=True, required=False, default=list,
+    )
     presentation_order = serializers.IntegerField(
         allow_null=True, required=False,
     )
