@@ -259,6 +259,7 @@ class SchedulingScopeTests(TestCase):
             occurrence_date=date(2026, 12, 13),
             source=Activity.Source.AVULSA,
             title=f'Atividade {department.name}',
+            requires_scale=True,
         )
         scale = Scale.objects.create(activity=activity)
         section = ScaleSection.objects.create(scale=scale, department=department)

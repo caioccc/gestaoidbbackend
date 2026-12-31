@@ -6,6 +6,7 @@ from django.test import TestCase
 from finance.models import CalendarEvent
 
 from scheduling.models import Activity
+from scheduling.services.alerts import build_overview
 from scheduling.services.calendar import sync_month
 from scheduling.tests.factories import make_scheduling_church
 
@@ -122,6 +123,18 @@ class CalendarSyncTests(TestCase):
         self.assertEqual(activity.start_time, time(19, 0))
         self.assertEqual(activity.end_time, time(21, 0))
         self.assertEqual(activity.description, 'Descrição fictícia atualizada')
+
+    def test_calendar_activity_defaults_to_not_requiring_scale(self):
+        make_calendar_event(self.church, title='Aviso Fictício')
+
+        sync_month(self.church, MONTH_START)
+
+        activity = Activity.objects.get(church=self.church)
+        self.assertFalse(activity.requires_scale)
+        overview = build_overview(self.church, MONTH_START, sync=False)
+        row = overview['activities'][0]
+        self.assertEqual(row['status'], 'NO_SCALE')
+        self.assertEqual(row['attention'], [])
 
     def test_sync_preserves_local_choices(self):
         event = make_calendar_event(self.church)

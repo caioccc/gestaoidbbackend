@@ -305,6 +305,16 @@ class ActivityModelTests(TestCase):
         self.assertTrue(activity.requires_scale)
         self.assertEqual(activity.status, Activity.Status.ACTIVE)
 
+    def test_requires_scale_defaults_to_false(self):
+        activity = Activity.objects.create(
+            church=self.church,
+            occurrence_date=FICTIONAL_DATE,
+            source=Activity.Source.AVULSA,
+            title='Aviso Fictício',
+        )
+
+        self.assertFalse(activity.requires_scale)
+
     def test_calendar_occurrence_is_unique(self):
         Activity.objects.create(
             church=self.church,

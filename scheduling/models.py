@@ -580,7 +580,7 @@ class Activity(models.Model):
     end_time = models.TimeField('Horário de fim', null=True, blank=True)
     location = models.CharField('Local', max_length=200, blank=True, default='')
     description = models.TextField('Descrição', blank=True, default='')
-    requires_scale = models.BooleanField('Precisa de escala', default=True)
+    requires_scale = models.BooleanField('Precisa de escala', default=False)
     status = models.CharField(
         'Situação', max_length=10, choices=Status.choices, default=Status.ACTIVE,
     )

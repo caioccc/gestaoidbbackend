@@ -70,6 +70,12 @@ class SeedSchedulingDemoCommandTests(TestCase):
             first_activity.positions.values('department').distinct().count(),
             4,
         )
+        self.assertTrue(first_activity.requires_scale)
+        self.assertFalse(
+            Activity.objects.get(
+                church=self.church, title='Culto da Noite',
+            ).requires_scale,
+        )
         media_positions = list(
             first_activity.positions.filter(
                 department__name='Mídia',
