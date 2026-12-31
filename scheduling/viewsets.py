@@ -5,7 +5,7 @@ ampla; a liderança de departamento lê e edita apenas no seu escopo; ADMIN
 passa. Toda negação é auditada. Nenhum payload de leitura inclui telefone,
 e-mail, CPF ou motivo de ausência.
 """
-from datetime import date
+from datetime import date, time
 
 from django.db import transaction
 from django.db.models import Q
@@ -984,6 +984,60 @@ class ActivityViewSet(viewsets.GenericViewSet):
             )
             raise
         return Response(payload)
+
+    @action(detail=True, methods=['get'], url_path='scale/use-candidates')
+    def scale_use_candidates(self, request, pk=None):
+        """Atividades futuras gerenciáveis para reusar esta escala (Card 3.1).
+
+        Reutiliza a permissão de escala da atividade destino: futuras (não
+        realizadas e estritamente posteriores à origem), que exigem escala,
+        não canceladas, da mesma igreja e que o usuário pode montar. Resposta
+        mínima, sem PII.
+        """
+        origin = self.get_object()
+        require_activity_read(request.user, origin, request)
+        church = self.get_church()
+        candidates = []
+        origin_key = (
+            origin.occurrence_date,
+            origin.start_time or time.min,
+            origin.pk,
+        )
+        queryset = (
+            Activity.objects.filter(church=church, requires_scale=True)
+            .exclude(status=Activity.Status.CANCELLED)
+            .exclude(pk=origin.pk)
+            .order_by('occurrence_date', 'start_time', 'id')
+        )
+        for activity in queryset:
+            candidate_key = (
+                activity.occurrence_date,
+                activity.start_time or time.min,
+                activity.pk,
+            )
+            if candidate_key <= origin_key:
+                continue
+            if activity_has_occurred(activity):
+                continue
+            if not can_manage_scale(request.user, activity):
+                continue
+            candidates.append({
+                'id': activity.id,
+                'title': activity.title,
+                'date': activity.occurrence_date.isoformat(),
+                'start_time': (
+                    activity.start_time.strftime('%H:%M')
+                    if activity.start_time else None
+                ),
+                'end_time': (
+                    activity.end_time.strftime('%H:%M')
+                    if activity.end_time else None
+                ),
+                'status': activity.status,
+            })
+            if len(candidates) >= 30:
+                break
+        return Response(candidates)
 
 
 class _ExportBaseView(APIView):
