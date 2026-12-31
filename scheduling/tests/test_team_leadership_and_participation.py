@@ -264,7 +264,6 @@ class TeamLeadershipScopeTests(TestCase):
                     ],
                 },
             ],
-            'service_roles': [],
             'notes': '',
         }
         self.client.force_authenticate(self.team_leader)
@@ -314,7 +313,6 @@ class TeamLeadershipScopeTests(TestCase):
                     ],
                 },
             ],
-            'service_roles': [],
         }
         denied = self.client.put(
             f'/api/scheduling/activities/{activity.id}/scale/',
@@ -337,7 +335,6 @@ class TeamLeadershipScopeTests(TestCase):
                     ],
                 },
             ],
-            'service_roles': [],
         }
         denied_people = self.client.put(
             f'/api/scheduling/activities/{activity.id}/scale/',
@@ -1009,7 +1006,7 @@ class ActivityServiceRolesTests(TestCase):
             response.data['service_roles'][0]['name'], 'Preletor',
         )
 
-    def test_departamento_nao_configura_funcoes_de_culto_do_evento(self):
+    def test_departamento_do_escopo_configura_funcoes_de_culto_do_evento(self):
         self.client.force_authenticate(self.dept_leader)
         response = self.client.patch(
             f'/api/scheduling/activities/{self.activity.id}/',
@@ -1020,9 +1017,9 @@ class ActivityServiceRolesTests(TestCase):
             },
             format='json',
         )
-        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
         from scheduling.models import ActivityServiceRole
-        self.assertFalse(
+        self.assertTrue(
             ActivityServiceRole.objects.filter(
                 activity=self.activity,
             ).exists(),
@@ -1059,4 +1056,4 @@ class ActivityServiceRolesTests(TestCase):
             f'/api/scheduling/activities/{self.activity.id}/',
         )
         self.assertEqual(leader_detail.status_code, status.HTTP_200_OK)
-        self.assertFalse(leader_detail.data['can_manage_service_roles'])
+        self.assertTrue(leader_detail.data['can_manage_service_roles'])

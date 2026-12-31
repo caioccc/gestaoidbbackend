@@ -263,8 +263,9 @@ class ScaleCopyPreviewTests(ScaleCopyBase):
         self.assertTrue(data['has_previous'])
         self.assertEqual(data['source']['id'], self.source.id)
         self.assertEqual(data['previous']['id'], self.source.id)
-        self.assertFalse(data['can_manage_service_roles'])
-        self.assertEqual(data['service_roles'], [])
+        self.assertTrue(data['can_manage_service_roles'])
+        self.assertEqual(len(data['service_roles']), 1)
+        self.assertEqual(data['service_roles'][0]['name'], 'Dirigente')
         self.assertTrue(data['has_copyable'])
         department = data['departments'][0]
         self.assertEqual(department['id'], self.media.id)
@@ -1192,6 +1193,37 @@ class ScaleCopyFromMergeTests(ScaleCopyBase):
         self.assertEqual(roles['Ofertório'].department_id, self.media.id)
 
     def test_copiar_funcoes_de_culto_sem_permissao_nao_copia(self):
+        sound_position = self._position(
+            self.fn_sound, team=self.team_sound,
+        )
+        self._participation(
+            sound_position,
+            self._manual_collaborator(name='Pessoa do Som'),
+        )
+        ActivityServiceRole.objects.create(
+            activity=self.source,
+            name='Ofertório',
+            department=self.media,
+        )
+        group_leader = make_user(
+            'lider.grupo.som.funcoes.copia@exemplo.invalid',
+            name='Liderança do Som Fictícia',
+            church=self.church,
+        )
+        add_membership(
+            group_leader, self.church, ChurchMembership.Role.MEMBRO,
+        )
+        TeamRole.objects.create(team=self.team_sound, user=group_leader)
+        self._auth(group_leader)
+
+        response = self.client.post(copy_url(self.target.id, self.source.id))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(
+            ActivityServiceRole.objects.filter(activity=self.target).exists(),
+        )
+
+    def test_copiar_funcoes_de_culto_com_lideranca_de_departamento(self):
         self._source_photo_position()
         ActivityServiceRole.objects.create(
             activity=self.source,
@@ -1203,8 +1235,10 @@ class ScaleCopyFromMergeTests(ScaleCopyBase):
         response = self.client.post(copy_url(self.target.id, self.source.id))
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertFalse(
-            ActivityServiceRole.objects.filter(activity=self.target).exists(),
+        self.assertTrue(
+            ActivityServiceRole.objects.filter(
+                activity=self.target, name='Ofertório',
+            ).exists(),
         )
 
     def test_copiar_ordem_dos_momentos_quando_possivel(self):
