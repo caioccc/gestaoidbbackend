@@ -1089,13 +1089,26 @@ class DepartmentSummarySerializer(serializers.ModelSerializer):
         ]
 
     def get_leaders(self, obj):
-        return [
-            {'id': role.user_id, 'name': role.user.name}
-            for role in obj.roles.all()
+        roles = [
+            role for role in obj.roles.all()
             if role.is_active
             and role.role == 'LEADER'
             and role.user_id
             and role.user.name
+        ]
+        user_ids = [role.user_id for role in roles]
+        member_ids = dict(
+            Member.objects.filter(
+                church=obj.church, user_id__in=user_ids,
+            ).values_list('user_id', 'id')
+        ) if user_ids else {}
+        return [
+            {
+                'id': role.user_id,
+                'name': role.user.name,
+                'member_id': member_ids.get(role.user_id),
+            }
+            for role in roles
         ]
 
     def get_teams_count(self, obj):

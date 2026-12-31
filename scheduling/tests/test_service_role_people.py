@@ -5,12 +5,17 @@ from django.test import TestCase
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from accounts.factories import make_member, make_user_with_membership
+from accounts.factories import (
+    make_member,
+    make_user,
+    make_user_with_membership,
+)
 from accounts.models import ChurchMembership, Member
 
 from scheduling.models import (
     ActivityServiceRole,
     ActivityServiceRolePerson,
+    DepartmentRole,
     Scale,
 )
 from scheduling.permissions import can_reorder_activity_groups
@@ -421,3 +426,43 @@ class ServiceRolePeopleTests(TestCase):
         self.assertTrue(
             can_reorder_activity_groups(second_user, self.activity),
         )
+
+
+
+class DepartmentLeadersMemberIdTests(TestCase):
+    def setUp(self):
+        self.church = make_scheduling_church('Igreja Lideranças Fictícia')
+        self.department = make_department(self.church, name='Missões')
+        self.secretaria = make_user_with_membership(
+            'secretaria.liderancas@exemplo.invalid',
+            self.church,
+            ChurchMembership.Role.SECRETARIA,
+        )
+        self.leader_user = make_user(
+            'lider.missoes@exemplo.invalid',
+            name='Liderança Missões Fictícia',
+            church=self.church,
+        )
+        self.leader_member = make_member(
+            self.church,
+            name='Liderança Missões Fictícia',
+            user=self.leader_user,
+        )
+        DepartmentRole.objects.create(
+            department=self.department,
+            user=self.leader_user,
+            role=DepartmentRole.Role.LEADER,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(self.secretaria)
+
+    def test_departamento_expoe_member_id_das_liderancas(self):
+        response = self.client.get(
+            f'/api/scheduling/departments/{self.department.id}/',
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['leaders'], [{
+            'id': self.leader_user.id,
+            'name': 'Liderança Missões Fictícia',
+            'member_id': self.leader_member.id,
+        }])
