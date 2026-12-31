@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    @page { size: A4 landscape; margin: 1.4cm; }
+    body { font-family: Helvetica, Arial, sans-serif; color: #1f2933; font-size: 10pt; }
+    h1 { font-size: 16pt; margin: 0 0 2px; }
+    .subtitle { color: #52606d; font-size: 9pt; margin-bottom: 14px; }
+    .church { font-weight: bold; font-size: 11pt; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+    th { background: #0f766e; color: #fff; padding: 6px 8px; text-align: left; font-size: 9pt; }
+    td { padding: 6px 8px; border-bottom: 1px solid #d9e2ec; font-size: 9pt; }
+    tr:nth-child(even) td { background: #f5f7fa; }
+    .footer { margin-top: 16px; font-size: 8pt; color: #7b8794; }
+  </style>
+</head>
+<body>
+  <div class="church">{{ church.name }}</div>
+  <h1>Relatório do CFO — {% if turma %}{{ turma.name }}{% else %}Visão geral{% endif %}</h1>
+  <div class="subtitle">Curso de Formação de Obreiros · Gerado em {{ generated_date }}</div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Turma</th>
+        <th>Polo</th>
+        <th>Curso</th>
+        <th>Status</th>
+        <th>Alunos</th>
+        <th>Aulas</th>
+        <th>Frequência média</th>
+        <th>Certificados</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td>{{ row.name }}</td>
+        <td>{{ row.polo }}</td>
+        <td>{{ row.curso }}</td>
+        <td>{{ row.status }}</td>
+        <td>{{ row.students }}</td>
+        <td>{{ row.lessons }}</td>
+        <td>{{ row.attendance }}%</td>
+        <td>{{ row.certificates }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="8">Nenhuma turma encontrada.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="footer">Documento gerado automaticamente pelo sistema Gestão IDB.</div>
+</body>
+</html>

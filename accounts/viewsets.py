@@ -18,16 +18,19 @@ from django.db.models import (
     DateField,
     DateTimeField,
     Exists,
+    ExpressionWrapper,
     F,
+    FloatField,
     IntegerField,
     Max,
     OuterRef,
     Prefetch,
     Q,
+    Subquery,
     Value,
     When,
 )
-from django.db.models.functions import Replace
+from django.db.models.functions import Coalesce, Replace
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -133,12 +136,12 @@ from .serializers import (
     PendingChurchSerializer,
     PendingCongregationSerializer,
     PublicChurchLinksSerializer,
-    PublicMemberFormPrefillSerializer,
     PublicMemberFormSerializer,
     PublicQrValidationSerializer,
     PublicSubmissionSerializer,
     RegisterSerializer,
     StorageLocationSerializer,
+    UpdateChurchUserSerializer,
     UserSerializer,
     WorshipServiceSerializer,
     GrowthGroupSerializer,
@@ -721,6 +724,48 @@ def _record_user_management_event(
     request._request.audit_event_recorded = True
 
 
+def _update_user_member_link(user, church, member):
+    user = UserModel.objects.select_for_update().get(pk=user.pk)
+    current_member = Member.objects.select_for_update().filter(user=user).first()
+    if current_member is not None and current_member.church_id != church.id:
+        raise ValidationError({
+            'member': [
+                'A conta está vinculada a um membro de outra igreja.',
+            ],
+        })
+    if member is not None:
+        member = Member.objects.select_for_update().filter(pk=member.pk).first()
+        if member is None:
+            raise ValidationError({
+                'member': ['O membro selecionado não está mais disponível.'],
+            })
+        if (
+            member.church_id != church.id
+            or member.is_sentinel
+            or user.church_id != church.id
+        ):
+            raise ValidationError({
+                'member': ['Selecione um membro cadastrado nesta igreja.'],
+            })
+        if member.user_id and member.user_id != user.id:
+            raise ValidationError({
+                'member': ['Este membro já está vinculado a outra conta.'],
+            })
+
+    if member is None:
+        if current_member is not None:
+            current_member.user = None
+            current_member.save(update_fields=['user'])
+        return
+
+    if current_member is not None and current_member.id != member.id:
+        current_member.user = None
+        current_member.save(update_fields=['user'])
+    if member.user_id != user.id:
+        member.user = user
+        member.save(update_fields=['user'])
+
+
 class ChurchUsersView(APIView):
     """Usuários da igreja da rota.
 
@@ -746,7 +791,7 @@ class ChurchUsersView(APIView):
         church = self._church(request)
         memberships = (
             ChurchMembership.objects.filter(church=church)
-            .select_related('user')
+            .select_related('user', 'user__member_profile')
             .order_by('user__name')
         )
         serializer = ChurchMembershipSerializer(
@@ -757,13 +802,17 @@ class ChurchUsersView(APIView):
     @transaction.atomic
     def post(self, request, church_pk):
         church = self._church(request)
-        serializer = AddChurchUserSerializer(data=request.data)
+        serializer = AddChurchUserSerializer(
+            data=request.data,
+            context={'church': church},
+        )
         serializer.is_valid(raise_exception=True)
 
         email = serializer.validated_data['email'].lower()
         role = serializer.validated_data['role']
         name = serializer.validated_data.get('name', '')
         password = serializer.validated_data['password']
+        member = serializer.validated_data.get('member')
 
         if not services.can_assign_role(request.user, church, role):
             _record_user_management_event(
@@ -788,6 +837,23 @@ class ChurchUsersView(APIView):
                 metadata={'reason_code': 'protected_target'},
             )
             raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+
+        linked_member = getattr(user, 'member_profile', None) if user else None
+        member_before_id = linked_member.id if linked_member else None
+        member_provided = 'member' in serializer.validated_data
+        member_to_link = member if member_provided else linked_member
+        roles_requiring_member = {
+            ChurchMembership.Role.PROFESSOR_EBD,
+        }
+        if role in roles_requiring_member and member_to_link is None:
+            labels = {
+                ChurchMembership.Role.PROFESSOR_EBD: 'Professor(a) de EBD',
+            }
+            raise ValidationError({
+                'member': [
+                    f'Associe um membro para atribuir o papel {labels.get(role, role)}.',
+                ],
+            })
 
         password_reset = user is not None
         if user is None:
@@ -816,6 +882,26 @@ class ChurchUsersView(APIView):
             user.is_active = True
             user.save(update_fields=['church', 'is_active'])
 
+        if (
+            member_provided
+            or role == ChurchMembership.Role.PROFESSOR_EBD
+        ):
+            _update_user_member_link(user, church, member_to_link)
+
+        member_after_id = member_to_link.id if member_to_link else None
+        if member_before_id != member_after_id:
+            _record_user_management_event(
+                request, church,
+                AuditEvent.Action.USER_MEMBER_LINK_CHANGED,
+                AuditEvent.Result.SUCCESS,
+                membership=membership,
+                status_code=status.HTTP_201_CREATED,
+                metadata={
+                    'member_before': member_before_id,
+                    'member_after': member_after_id,
+                },
+            )
+
         _record_user_management_event(
             request, church,
             AuditEvent.Action.USER_CREATED,
@@ -825,6 +911,11 @@ class ChurchUsersView(APIView):
             role_after=membership.role,
             requested_role=role,
             status_code=status.HTTP_201_CREATED,
+            metadata=(
+                {'member_id': member_to_link.id}
+                if member_to_link is not None
+                else None
+            ),
         )
         if password_reset:
             _record_user_management_event(
@@ -843,7 +934,7 @@ class ChurchUsersView(APIView):
 
 
 class ChurchUserDetailView(APIView):
-    """Edita o papel ou remove o vínculo de um usuário (regras por ator/alvo)."""
+    """Edita o papel ou membro associado, ou remove o vínculo de usuário."""
 
     permission_classes = [IsChurchRole('PASTOR')]
 
@@ -858,25 +949,42 @@ class ChurchUserDetailView(APIView):
 
     def patch(self, request, church_pk, membership_pk):
         membership = self._target(request, church_pk, membership_pk)
-        role = request.data.get('role')
-        if role not in ChurchMembership.Role.values:
+        requested_role = request.data.get('role', '')
+        if (
+            'role' in request.data
+            and requested_role not in ChurchMembership.Role.values
+        ):
             return Response(
-                {'detail': 'Papel inválido.'}, status=status.HTTP_400_BAD_REQUEST,
+                {'detail': 'Papel inválido.'},
+                status=status.HTTP_400_BAD_REQUEST,
             )
-
+        if not isinstance(requested_role, str):
+            requested_role = ''
         if not services.can_manage_membership(request.user, membership):
             _record_user_management_event(
                 request, membership.church,
                 AuditEvent.Action.USER_MANAGEMENT_DENIED,
                 AuditEvent.Result.DENIED,
                 membership=membership,
-                requested_role=role,
+                requested_role=requested_role,
                 status_code=status.HTTP_403_FORBIDDEN,
                 metadata={'reason_code': 'protected_membership'},
             )
             raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
 
-        if not services.can_assign_role(request.user, membership.church, role):
+        serializer = UpdateChurchUserSerializer(
+            data=request.data,
+            context={
+                'church': membership.church,
+                'membership': membership,
+            },
+        )
+        serializer.is_valid(raise_exception=True)
+        updates = serializer.validated_data
+        role = updates.get('role', membership.role)
+        if 'role' in updates and not services.can_assign_role(
+            request.user, membership.church, role,
+        ):
             _record_user_management_event(
                 request, membership.church,
                 AuditEvent.Action.USER_MANAGEMENT_DENIED,
@@ -889,18 +997,51 @@ class ChurchUserDetailView(APIView):
             raise PermissionDenied('Você não pode atribuir este papel.')
 
         role_before = membership.role
-        membership.role = role
-        membership.save(update_fields=['role'])
-        _record_user_management_event(
-            request, membership.church,
-            AuditEvent.Action.USER_ROLE_CHANGED,
-            AuditEvent.Result.SUCCESS,
-            membership=membership,
-            role_before=role_before,
-            role_after=role,
-            requested_role=role,
-            status_code=status.HTTP_200_OK,
-        )
+        current_member = getattr(membership.user, 'member_profile', None)
+        current_member_id = current_member.id if current_member else None
+        member = updates.get('member', current_member)
+        member_id = member.id if member else None
+        with transaction.atomic():
+            if (
+                'member' in updates
+                or role == ChurchMembership.Role.PROFESSOR_EBD
+            ):
+                _update_user_member_link(
+                    membership.user, membership.church, member,
+                )
+            if role != role_before:
+                membership.role = role
+                membership.save(update_fields=['role'])
+
+        if role != role_before:
+            _record_user_management_event(
+                request, membership.church,
+                AuditEvent.Action.USER_ROLE_CHANGED,
+                AuditEvent.Result.SUCCESS,
+                membership=membership,
+                role_before=role_before,
+                role_after=role,
+                requested_role=role,
+                status_code=status.HTTP_200_OK,
+            )
+        if member_id != current_member_id:
+            _record_user_management_event(
+                request, membership.church,
+                AuditEvent.Action.USER_MEMBER_LINK_CHANGED,
+                AuditEvent.Result.SUCCESS,
+                membership=membership,
+                role_before=role_before,
+                role_after=role,
+                requested_role=role,
+                status_code=status.HTTP_200_OK,
+                metadata={
+                    'member_before': current_member_id,
+                    'member_after': member_id,
+                },
+            )
+        membership = ChurchMembership.objects.select_related(
+            'user', 'user__member_profile',
+        ).get(pk=membership.pk)
         serializer = ChurchMembershipSerializer(
             membership, context={'request': request},
         )
@@ -940,6 +1081,58 @@ class ChurchUserDetailView(APIView):
             status_code=status.HTTP_204_NO_CONTENT,
         )
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class MembershipPermissionsView(APIView):
+    permission_classes = [IsChurchRole('PASTOR')]
+
+    def _target(self, request, church_pk, membership_pk):
+        church = get_object_or_404(Church, pk=church_pk)
+        if not can_manage_church(request.user, church):
+            raise PermissionDenied('Voce nao pode gerenciar usuarios desta igreja.')
+        if not services.can_manage_church_users(request.user, church):
+            raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+        membership = get_object_or_404(
+            ChurchMembership.objects.select_related('user', 'user__member_profile'),
+            pk=membership_pk, church=church,
+        )
+        if not services.can_manage_membership(request.user, membership):
+            raise PermissionDenied(USER_MANAGEMENT_DENIED_MESSAGE)
+        return church, membership
+
+    def get(self, request, church_pk, membership_pk):
+        _church, membership = self._target(request, church_pk, membership_pk)
+        items = services.get_membership_permissions(membership, actor=request.user)
+        return Response({
+            'membership_id': membership.id,
+            'user_id': membership.user_id,
+            'user_name': membership.user.name,
+            'user_email': membership.user.email,
+            'role': membership.role,
+            'role_display': membership.get_role_display(),
+            'permissions': items,
+        })
+
+    @transaction.atomic
+    def patch(self, request, church_pk, membership_pk):
+        _church, membership = self._target(request, church_pk, membership_pk)
+        from .serializers import MembershipPermissionsUpdateSerializer
+        serializer = MembershipPermissionsUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        items = services.set_membership_permissions(
+            membership,
+            serializer.validated_data['overrides'],
+            actor=request.user,
+        )
+        return Response({
+            'membership_id': membership.id,
+            'user_id': membership.user_id,
+            'user_name': membership.user.name,
+            'user_email': membership.user.email,
+            'role': membership.role,
+            'role_display': membership.get_role_display(),
+            'permissions': items,
+        })
 
 
 def apply_member_filters(qs, params, request=None):
@@ -999,6 +1192,24 @@ def apply_member_filters(qs, params, request=None):
     church_entry = params.get('church_entry')
     if church_entry in Member.ChurchEntry.values:
         qs = qs.filter(church_entry=church_entry)
+
+    gender = params.get('gender')
+    if gender in Member.Gender.values:
+        qs = qs.filter(gender=gender)
+
+    ministerial_role = params.get('ministerial_role')
+    if ministerial_role in Member.MinisterialRole.values:
+        qs = qs.filter(ministerial_role=ministerial_role)
+
+    administrative_role = params.get('administrative_role')
+    if administrative_role in Member.AdministrativeRole.values:
+        qs = qs.filter(administrative_role=administrative_role)
+
+    is_leader = params.get('is_leader')
+    if is_leader in ('true', '1', 'True'):
+        qs = qs.filter(is_leader=True)
+    elif is_leader in ('false', '0', 'False'):
+        qs = qs.filter(is_leader=False)
 
     photo = params.get('photo')
     if photo == 'with':
@@ -1169,7 +1380,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = MemberSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'LIDER')]
     pagination_class = None
 
     def get_permissions(self):
@@ -1183,14 +1394,14 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         é liberado nelas de forma pontual nos respectivos decorators.
         """
         if self.action == 'alerts':
-            return [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')()]
+            return [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')()]
         if self.action in ('create', 'update', 'partial_update', 'destroy'):
             return [IsChurchRole(
-                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'MEMBRO',
+                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER', 'MEMBRO', 'LIDER_GC',
             )()]
         if self.request and self.request.method in SAFE_METHODS:
             return [IsChurchRole(
-                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'MEMBRO',
+                'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'LIDER', 'MEMBRO', 'LIDER_GC',
             )()]
         return super().get_permissions()
 
@@ -1219,6 +1430,9 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         )
         qs = _annotate_blocked_card_link(qs)
         if not can_view_all_members(user, church):
+            role = user.get_role_for(church)
+            if role == 'LIDER_GC':
+                return qs
             own = resolve_own_member(user)
             if own is None:
                 return Member.objects.none()
@@ -1276,6 +1490,10 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
         )
         qs = _annotate_blocked_card_link(qs)
         if not can_view_all_members(user, church):
+            role = user.get_role_for(church)
+            if role == 'LIDER_GC':
+                # Líder de GC precisa listar membros cadastrados para adicioná-los ao seu GC.
+                return apply_member_filters(qs, self.request.query_params, self.request)
             # Membro comum: somente os visitantes sob sua responsabilidade.
             own = resolve_own_member(user)
             if own is None:
@@ -1294,17 +1512,10 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
                     self.request.query_params.get('unassigned', '')
                 ).strip() in ('1', 'true', 'True')
                 if unassigned:
-                    # Filtro explícito "sem responsável": o membro também
-                    # consegue acompanhar visitantes ainda não assumidos por
-                    # ninguém (somente as etapas de acolhimento do funil).
                     qs = qs.filter(unassigned_intake)
                 else:
                     qs = qs.filter(discipler_id=own.id)
             else:
-                # Detalhe/actions (PATCH, DELETE, stage, WhatsApp): o acesso
-                # por pk não carrega a query string do filtro `unassigned`, e
-                # o funil já lista esses visitantes ao MEMBRO — o escopo
-                # portanto cobre o próprio recorte + os sem responsável.
                 qs = qs.filter(Q(discipler_id=own.id) | unassigned_intake)
         return apply_member_filters(qs, self.request.query_params, self.request)
 
@@ -1382,7 +1593,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
     @action(
         detail=False, methods=['get'], url_path='disciplers',
         permission_classes=[IsChurchRole(
-            'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'MEMBRO',
+            'PASTOR', 'SECRETARIA', 'TESOUREIRO', 'INTERCESSAO', 'LIDER', 'MEMBRO',
         )],
     )
     def disciplers(self, request):
@@ -1414,7 +1625,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
 
     @action(
         detail=True, methods=['post'], url_path='prepare-whatsapp',
-        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'MEMBRO')],
+        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER', 'MEMBRO')],
     )
     def prepare_whatsapp(self, request, pk=None):
         """Prepara uma mensagem semiautomática de WhatsApp para o membro.
@@ -1483,7 +1694,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
 
     @action(
         detail=True, methods=['patch'], url_path='stage',
-        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'MEMBRO')],
+        permission_classes=[IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER', 'MEMBRO')],
     )
     def stage(self, request, pk=None):
         """Move o membro entre os estágios do funil pastoral."""
@@ -1515,7 +1726,7 @@ class MemberSelfViewSet(viewsets.ModelViewSet):
 class MemberImportInspectView(APIView):
     """Inspeciona a planilha do rol e sugere o mapeamento de colunas."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         file = request.FILES.get('file')
@@ -1535,7 +1746,7 @@ class MemberImportInspectView(APIView):
 class MemberImportView(APIView):
     """Importa o rol de membros (dry_run=1 apenas simula, sem gravar)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         file = request.FILES.get('file')
@@ -1570,14 +1781,14 @@ class MessageTemplateViewSet(viewsets.ModelViewSet):
     """CRUD dos modelos de mensagem da igreja ativa (Secretaria/Pastor)."""
 
     serializer_class = MessageTemplateSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_permissions(self):
         # MEMBRO sem cargo consulta os modelos ativos para usar o fluxo de
         # WhatsApp do funil; a gestão (criar/editar/apagar) segue da equipe.
         if self.request and self.request.method in SAFE_METHODS:
-            return [IsChurchRole('PASTOR', 'SECRETARIA', 'MEMBRO')()]
+            return [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER', 'MEMBRO')()]
         return super().get_permissions()
 
     def get_serializer_context(self):
@@ -1598,7 +1809,7 @@ class MinistryAreaViewSet(viewsets.ModelViewSet):
     """CRUD das áreas de atuação da igreja ativa (Secretaria/Pastor/Admin)."""
 
     serializer_class = MinistryAreaSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -1620,7 +1831,7 @@ class StorageLocationViewSet(OptionalPaginationMixin, viewsets.ModelViewSet):
     """CRUD dos locais de armazenamento da igreja ativa."""
 
     serializer_class = StorageLocationSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -1647,7 +1858,7 @@ class MaterialItemViewSet(OptionalPaginationMixin, viewsets.ModelViewSet):
     """
 
     serializer_class = MaterialItemSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -1705,7 +1916,7 @@ class LoanViewSet(OptionalPaginationMixin, viewsets.ModelViewSet):
     """
 
     serializer_class = LoanSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -1988,6 +2199,8 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
             m.member_id: m
             for m in GrowthGroupMembership.objects.filter(group=group, member__isnull=False)
         }
+        role = request.user.get_role_for(request.user.church) if request.user.church else None
+        can_remove = is_admin(request.user) or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC')
         with transaction.atomic():
             for member_id, member in desired.items():
                 membership = existing.get(member_id)
@@ -2000,9 +2213,10 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
                     )
                 elif not membership.is_active:
                     membership.join()
-            for member_id, membership in existing.items():
-                if member_id not in desired and membership.is_active:
-                    membership.leave()
+            if can_remove:
+                for member_id, membership in existing.items():
+                    if member_id not in desired and membership.is_active:
+                        membership.leave()
         qs = GrowthGroupMembership.objects.filter(
             group=group,
             status=GrowthGroupMembership.Status.ACTIVE,
@@ -2053,6 +2267,10 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
             pk=membership_id, group=group, member__isnull=True,
         )
         if request.method.lower() == 'delete':
+            role = request.user.get_role_for(request.user.church) if request.user.church else None
+            can_remove = is_admin(request.user) or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC', 'LIDER_GC')
+            if not can_remove:
+                raise PermissionDenied('Você não tem permissão para remover participantes do GC.')
             membership.leave()
             return Response(status=status.HTTP_204_NO_CONTENT)
         serializer = GrowthGroupGuestSerializer(data=request.data)
@@ -2075,6 +2293,10 @@ class GrowthGroupViewSet(viewsets.ModelViewSet):
     def leave_member(self, request, pk=None, member_id=None):
         """Remove (marca saida) um membro cadastrado do GC."""
         group = self.get_object()
+        role = request.user.get_role_for(request.user.church) if request.user.church else None
+        can_remove = is_admin(request.user) or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC', 'LIDER_GC')
+        if not can_remove:
+            raise PermissionDenied('Você não tem permissão para remover participantes do GC.')
         membership = get_object_or_404(
             GrowthGroupMembership.objects.select_related('member', 'group'),
             group=group, member_id=member_id,
@@ -2263,7 +2485,7 @@ class ChurchPublicLinkViewSet(viewsets.ModelViewSet):
     """CRUD de links públicos da igreja ativa (PASTOR / SECRETARIA)."""
 
     serializer_class = ChurchPublicLinkSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     DEFAULT_LINKS = (
@@ -2456,7 +2678,10 @@ class ChurchMembersViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         return apply_member_filters(
-            Member.objects.filter(church=self._church()).order_by('name'),
+            Member.objects.filter(
+                church=self._church(),
+                is_sentinel=False,
+            ).order_by('name'),
             self.request.query_params,
             self.request,
         )
@@ -2503,7 +2728,7 @@ def _card_link_staff_link(request, pk):
 class MemberCardLinkOptionsView(APIView):
     """Opções de compartilhamento da carteirinha (somente staff autorizado)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def get(self, request, pk, church_pk=None):
         member = _card_link_staff_member(request, pk, church_pk)
@@ -2513,7 +2738,7 @@ class MemberCardLinkOptionsView(APIView):
 class MemberCardLinkCreateView(APIView):
     """Gera o link e a mensagem de WhatsApp; devolve o token apenas aqui."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def post(self, request, pk, church_pk=None):
         member = _card_link_staff_member(request, pk, church_pk)
@@ -2558,7 +2783,7 @@ class MemberCardLinkCreateView(APIView):
 class CardLinkMarkSentView(APIView):
     """Marca o envio manual (idempotente); não afirma entrega pelo WhatsApp."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def post(self, request, pk):
         link = _card_link_staff_link(request, pk)
@@ -2580,7 +2805,7 @@ class CardLinkMarkSentView(APIView):
 class CardLinkRevokeView(APIView):
     """Revoga o link e a sessão; a próxima abertura mostra a página genérica."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def post(self, request, pk):
         link = _card_link_staff_link(request, pk)
@@ -2972,7 +3197,7 @@ class AccountingCategoriesView(APIView):
 class TransferTargetChurchesView(APIView):
     """Busca igrejas ativas como destino de transferência (exclui a própria)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -2992,7 +3217,7 @@ class TransferTargetChurchesView(APIView):
 class MemberTransferView(APIView):
     """Transferências emitidas pela igreja ativa (lista) e emissão."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def _church(self, request):
         church = request.user.church
@@ -3025,7 +3250,7 @@ class MemberTransferView(APIView):
 class IncomingMemberTransfersView(APIView):
     """Transferências recebidas pela igreja ativa (entrada)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3038,7 +3263,7 @@ class IncomingMemberTransfersView(APIView):
 class ReceiveMemberTransferView(APIView):
     """Recebe uma transferência pendente e cria o membro no rol."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3054,7 +3279,7 @@ class ReceiveMemberTransferView(APIView):
 class CancelMemberTransferView(APIView):
     """Cancela uma transferência pendente (somente a igreja de origem)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3074,7 +3299,7 @@ class MemberDeclarationView(APIView):
     (Secretaria/Pastor/Admin).
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request, pk):
         church = request.user.church
@@ -3098,7 +3323,7 @@ class MemberDeclarationView(APIView):
 class MemberDocumentsView(APIView):
     """Listagem e upload de documentos de um membro da igreja ativa."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def _church(self, request):
         church = request.user.church
@@ -3143,7 +3368,7 @@ class MemberDocumentsView(APIView):
 class MemberDocumentDetailView(APIView):
     """Exclusão de um documento (restrito à igreja do membro)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def delete(self, request, pk):
         church = request.user.church
@@ -3160,7 +3385,7 @@ class MemberDocumentDetailView(APIView):
 class MemberDocumentDownloadView(APIView):
     """Download autenticado de um documento da igreja ativa."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request, pk):
         church = request.user.church
@@ -3191,7 +3416,7 @@ class MemberReportPdfView(APIView):
     padrão; `?status=INACTIVE` para inativos), no padrão xhtml2pdf.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3217,7 +3442,7 @@ class CalendarPublicLinkView(APIView):
     GET retorna o hash atual, gerando-o caso não exista ainda.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3240,7 +3465,7 @@ class CalendarPublicLinkRegenerateView(APIView):
     Regenerar invalida a URL antiga que já estiver divulgada.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         church = request.user.church
@@ -3264,7 +3489,7 @@ class ChurchMemberFormLinkView(APIView):
     POST → regenera o hash (invalida o link antigo divulgado).
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3302,7 +3527,7 @@ class MemberFormCompletionLinkView(APIView):
     POST → regenera o hash e invalida o link anterior.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def _get_member(self, request, pk):
         church = request.user.church
@@ -3331,7 +3556,7 @@ class MemberFormCompletionLinkView(APIView):
 class MemberQrRegenerateView(APIView):
     """Regera o código curto do QR de um membro."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3349,7 +3574,7 @@ class MemberQrRegenerateView(APIView):
 class MemberLocationsView(APIView):
     """Pontos dos membros, com geolocalização persistida a partir do endereço."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -3460,7 +3685,7 @@ class MemberLocationsView(APIView):
 
 
 class MemberGeocodeView(APIView):
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         church = request.user.church
@@ -3476,7 +3701,7 @@ class MemberGeocodeView(APIView):
 
 
 class ChurchGeocodeView(APIView):
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         church = request.user.church
@@ -3487,7 +3712,7 @@ class ChurchGeocodeView(APIView):
 
 
 class MemberLocationsGeocodeView(APIView):
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request):
         church = request.user.church
@@ -3645,6 +3870,7 @@ class PublicMemberFormView(APIView):
                 'card_theme': church.card_theme,
             },
             'church_contact': {
+                'cnpj': church.cnpj or '',
                 'pastor_name': church.pastor_name,
                 'phone': church.phone,
                 'street': church.street,
@@ -3653,22 +3879,26 @@ class PublicMemberFormView(APIView):
                 'city': church.city,
                 'state': church.state,
             },
+            'leader_area_options': [
+                {'id': area.id, 'name': area.name}
+                for area in MinistryArea.objects.filter(church=church).order_by('name')
+            ],
         }
         if resolved['member'] is not None:
             meta['member_name'] = resolved['member'].name
             meta['card_number'] = resolved['member'].card_number or ''
             meta['qr_hash'] = resolved['member'].qr_hash or None
             if resolved['mode'] == 'completion':
-                meta['prefill'] = PublicMemberFormPrefillSerializer(
-                    resolved['member'],
-                ).data
+                meta['prefill'] = resolved['member']
         return Response(PublicMemberFormSerializer(meta).data)
 
     def post(self, request, hash):
         resolved = self._resolve(hash)
         if resolved is None:
             raise NotFound('Formulário não encontrado.')
-        serializer = PublicSubmissionSerializer(data=request.data)
+        serializer = PublicSubmissionSerializer(
+            data=request.data, context={'church': resolved['church']},
+        )
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data['data']
         if resolved['mode'] == 'completion':
@@ -3788,18 +4018,6 @@ class GrowthGroupMaterialViewSet(viewsets.ModelViewSet):
         elif active == '0':
             qs = qs.filter(is_active=False)
         return qs.order_by('-created_at')
-
-    def create(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().partial_update(request, *args, **kwargs)
 
     def get_serializer_context(self):
         ctx = super().get_serializer_context()
@@ -3921,6 +4139,19 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
         ctx['church'] = self.request.user.church
         return ctx
 
+    @staticmethod
+    def _reminder_url(group, month, year):
+        """Link wa.me para cobrar o check-in; `None` sem telefone válido."""
+        leader = group.leader
+        if leader is None or not services.normalize_whatsapp_phone(leader.phone):
+            return None
+        first_name = (leader.name.split() or [''])[0]
+        return services.build_whatsapp_url(
+            leader.phone,
+            f'Olá, {first_name}! Ainda não recebemos o check-in do '
+            f'{group.name} de {month:02d}/{year}. Pode registrar?',
+        )
+
     @action(detail=False, methods=['get'])
     def summary(self, request):
         church = request.user.church
@@ -3936,6 +4167,18 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 pass
         groups = GrowthGroup.objects.filter(church=church, is_active=True).order_by('weekday', 'name')
         reports = GrowthGroupMeetingReport.objects.filter(church=church, meeting_date__year=y, meeting_date__month=m).select_related('group').prefetch_related('attendances')
+        role = request.user.get_role_for(church)
+        if role == 'LIDER_GC' and not is_admin(request.user):
+            own = resolve_own_member(request.user)
+            if own is None:
+                return Response({'month': f'{y:04d}-{m:02d}', 'results': []})
+            groups = groups.filter(leader=own)
+            reports = reports.filter(group__leader=own)
+        # O link com o telefone do líder só é gerado para quem acompanha todos os GCs
+        can_remind = is_admin(request.user) or role in (
+            'PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER_GERAL_GC',
+        )
+        groups = groups.select_related('leader')
         by_group = {}
         for r in reports:
             by_group.setdefault(r.group_id, []).append(r)
@@ -3944,10 +4187,18 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
             gr = by_group.get(g.id, [])
             present_total = 0
             visitors_total = 0
+            realized_count = 0
+            realized_present_total = 0
+            realized_visitors_total = 0
             last_date = None
             for r in gr:
-                present_total += sum(1 for a in r.attendances.all() if a.present)
+                present_count = sum(1 for a in r.attendances.all() if a.present)
+                present_total += present_count
                 visitors_total += (r.visitors_count or 0)
+                if r.status == GrowthGroupMeetingReport.Status.REALIZADO:
+                    realized_count += 1
+                    realized_present_total += present_count
+                    realized_visitors_total += (r.visitors_count or 0)
                 if last_date is None or r.meeting_date > last_date:
                     last_date = r.meeting_date
             results.append({
@@ -3957,8 +4208,15 @@ class GrowthGroupMeetingReportViewSet(viewsets.ModelViewSet):
                 'reports_count': len(gr),
                 'present_total': present_total,
                 'visitors_total': visitors_total,
+                'realized_count': realized_count,
+                'realized_present_total': realized_present_total,
+                'present_average': round(realized_present_total / realized_count, 1) if realized_count else 0,
+                'visitor_average': round(realized_visitors_total / realized_count, 1) if realized_count else 0,
                 'last_report_date': last_date,
                 'sent': len(gr) > 0,
+                'reminder_whatsapp_url': (
+                    self._reminder_url(g, m, y) if can_remind and not gr else None
+                ),
             })
         return Response({'month': f'{y:04d}-{m:02d}', 'results': results})
 
@@ -4001,18 +4259,6 @@ class GrowthGroupNoticeViewSet(viewsets.ModelViewSet):
         own = resolve_own_member(request.user)
         obj._my_reads = GrowthGroupNoticeRead.objects.filter(notice=obj, member=own).exists() if own else False
         return Response(self.get_serializer(obj).data)
-
-    def create(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().create(request, *args, **kwargs)
-
-    def update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().update(request, *args, **kwargs)
-
-    def partial_update(self, request, *args, **kwargs):
-        self._coerce_attendances(request)
-        return super().partial_update(request, *args, **kwargs)
 
     def get_serializer_context(self):
         ctx = super().get_serializer_context()
@@ -4090,7 +4336,7 @@ class MemberSubmissionsView(APIView):
     quando `?paginate=1`.
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
     pagination_class = None
 
     def get(self, request):
@@ -4121,7 +4367,7 @@ class MemberSubmissionsView(APIView):
 class MemberSubmissionReviewView(APIView):
     """Aprova ou rejeita uma submissão (aplica os dados ou arquiva)."""
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO', 'LIDER')]
 
     def post(self, request, pk):
         submission = MemberSubmission.objects.filter(
@@ -4176,12 +4422,16 @@ class MemberSubmissionReviewView(APIView):
             return
         member_kwargs = {k: v for k, v in data.items() if k in (
             'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-            'born_in_city', 'born_in_state', 'profession',
+            'born_in_city', 'born_in_state', 'profession', 'gender',
+            'ministerial_role', 'administrative_role',
+            'is_leader', 'leader_area_other',
             'education_level', 'marital_status', 'marriage_date',
             'father_name', 'mother_name', 'church_entry',
             'church_entry_other', 'street', 'number', 'complement',
             'neighborhood', 'city', 'state', 'cep', 'notes',
         )}
+        if 'leader_area' in data:
+            member_kwargs['leader_area_id'] = data['leader_area']
         if photo_file is not None:
             member_kwargs['photo'] = photo_file
         submission.member = Member.objects.create(
@@ -4220,6 +4470,50 @@ class MemberSubmissionReviewView(APIView):
                     # FILHO sem escolha explícita: mantém o vínculo para foto,
                     # mas não cria a relação recíproca ambígua.
                     pass
+
+
+class MemberSubmissionUpdateView(APIView):
+    """Edita os dados de uma submissão pendente sem concluir a revisão."""
+
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'TESOUREIRO')]
+
+    def _update(self, request, pk):
+        submission = MemberSubmission.objects.filter(
+            pk=pk, church=request.user.church
+        ).first()
+        if submission is None:
+            raise NotFound('Submissão não encontrada.')
+        if submission.status != MemberSubmission.Status.PENDING:
+            return Response(
+                {'detail': ['Somente submissões pendentes podem ser editadas.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        payload = request.data
+        if not isinstance(payload, dict):
+            return Response(
+                {'data': ['Dados inválidos.']},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        inner = payload.get('data', payload)
+        serializer = PublicSubmissionSerializer(
+            data={'data': inner},
+            context={'church': request.user.church},
+        )
+        serializer.is_valid(raise_exception=True)
+        submission.data = serializer.validated_data['data']
+        submission.save(update_fields=['data', 'updated_at'])
+        context = {
+            'member_analysis_index': services.build_member_analysis_index(
+                Member.objects.filter(church=request.user.church).exclude(is_sentinel=True)
+            )
+        }
+        return Response(MemberSubmissionSerializer(submission, context=context).data)
+
+    def patch(self, request, pk):
+        return self._update(request, pk)
+
+    def put(self, request, pk):
+        return self._update(request, pk)
 
 
 class BirthdayMembersView(APIView):
@@ -4285,7 +4579,7 @@ class SecretaryActionsView(APIView):
     carteirinha a vencer (janela de 30 dias, mesma dos alertas).
     """
 
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
 
     def get(self, request):
         church = request.user.church
@@ -4332,8 +4626,9 @@ class AlertsView(APIView):
         role = request.user.get_role_for(church)
         include_loans = (
             request.user.is_staff
-            or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA')
+            or role in ('PASTOR', 'ADMIN_TECNICO', 'SECRETARIA', 'LIDER')
         )
+        include_library_loans = include_loans
         # A secretaria acompanha todos os visitantes da igreja; o membro comum
         # recebe SLA crítico e "sem responsável" só dos próprios visitantes,
         # para não ser inundado por redistribuições alheias.
@@ -4345,6 +4640,7 @@ class AlertsView(APIView):
             church,
             include_loans=include_loans,
             visitor_scope=True,
+            include_library_loans=include_library_loans,
         )
         alerts = self._scope_visitor_alerts(alerts, request, sees_all_visitors)
         sees_card_links = (
@@ -4723,7 +5019,7 @@ class CertificateTemplateViewSet(OptionalPaginationMixin, viewsets.ModelViewSet)
     """
 
     serializer_class = CertificateTemplateSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -4753,7 +5049,7 @@ class EcclesiasticalCertificateViewSet(OptionalPaginationMixin, viewsets.ModelVi
     """
 
     serializer_class = EcclesiasticalCertificateSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -4858,7 +5154,7 @@ class PastoralVisitViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = PastoralVisitSerializer
-    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'INTERCESSAO')]
+    permission_classes = [IsChurchRole('PASTOR', 'SECRETARIA', 'INTERCESSAO', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -5036,7 +5332,7 @@ class PrayerRequestViewSet(viewsets.ModelViewSet):
     """
 
     serializer_class = PrayerRequestSerializer
-    permission_classes = [IsChurchRole('INTERCESSAO', 'PASTOR', 'SECRETARIA')]
+    permission_classes = [IsChurchRole('INTERCESSAO', 'PASTOR', 'SECRETARIA', 'LIDER')]
     pagination_class = None
 
     def get_queryset(self):
@@ -5220,7 +5516,7 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
     """CRUD das classes de EBD da igreja ativa (Secretaria/Pastor/Professor EBD)."""
 
     serializer_class = SundaySchoolClassSerializer
-    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD')]
+    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -5232,14 +5528,95 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
         church = self.request.user.church
         if church is None:
             return SundaySchoolClass.objects.none()
+        today = timezone.localdate()
+        try:
+            year = int(self.request.query_params.get('year') or today.year)
+            month = int(self.request.query_params.get('month') or today.month)
+        except (TypeError, ValueError):
+            year, month = today.year, today.month
+        month_sessions = SundaySchoolSession.objects.filter(
+            sunday_school_class=OuterRef('pk'),
+            date__year=year,
+            date__month=month,
+        )
+        month_att = SundaySchoolAttendance.objects.filter(
+            session__sunday_school_class=OuterRef('pk'),
+            session__date__year=year,
+            session__date__month=month,
+        )
         return SundaySchoolClass.objects.filter(church=church).annotate(
             enrollment_count=Count(
-                'enrollments', filter=Q(enrollments__is_active=True),
+                'enrollments', filter=Q(enrollments__is_active=True), distinct=True,
+            ),
+            month_sessions_count=Coalesce(
+                Subquery(
+                    month_sessions.values('sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+            month_present_count=Coalesce(
+                Subquery(
+                    month_att.filter(is_present=True)
+                    .values('session__sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+            month_total_count=Coalesce(
+                Subquery(
+                    month_att.values('session__sunday_school_class')
+                    .annotate(c=Count('id')).values('c')[:1],
+                    output_field=IntegerField(),
+                ),
+                0,
+            ),
+        ).annotate(
+            month_presence_percent=Case(
+                When(
+                    month_total_count__gt=0,
+                    then=ExpressionWrapper(
+                        100.0 * F('month_present_count') / F('month_total_count'),
+                        output_field=FloatField(),
+                    ),
+                ),
+                default=0.0,
+                output_field=FloatField(),
             ),
         ).order_by('name')
 
     def perform_create(self, serializer):
         serializer.save(church=self.request.user.church)
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        church = request.user.church
+        if church is None:
+            return Response({'active_classes': 0, 'enrolled_total': 0, 'present_today': 0})
+        today = timezone.localdate()
+        try:
+            year = int(request.query_params.get('year') or today.year)
+            month = int(request.query_params.get('month') or today.month)
+        except (TypeError, ValueError):
+            year, month = today.year, today.month
+        classes_qs = SundaySchoolClass.objects.filter(church=church)
+        active_classes = classes_qs.filter(is_active=True).count()
+        enrolled_total = SundaySchoolEnrollment.objects.filter(
+            sunday_school_class__church=church, is_active=True,
+        ).count()
+        present_today = SundaySchoolAttendance.objects.filter(
+            session__sunday_school_class__church=church,
+            session__date__year=year,
+            session__date__month=month,
+            is_present=True,
+        ).count()
+        return Response({
+            'active_classes': active_classes,
+            'enrolled_total': enrolled_total,
+            'present_today': present_today,
+        })
 
     @action(detail=True, methods=['get', 'post', 'patch', 'delete'], url_path='students')
     def students(self, request, pk=None):
@@ -5253,7 +5630,16 @@ class SundaySchoolClassViewSet(viewsets.ModelViewSet):
         """
         sunday_class = self.get_object()
         if request.method == 'GET':
-            qs = sunday_class.enrollments.select_related('member', 'sunday_school_class')
+            qs = sunday_class.enrollments.select_related('member', 'sunday_school_class').annotate(
+                total_sessions=Count('attendances', distinct=True),
+                present_count=Count(
+                    'attendances', filter=Q(attendances__is_present=True), distinct=True,
+                ),
+                last_presence_date=Max(
+                    'attendances__session__date',
+                    filter=Q(attendances__is_present=True),
+                ),
+            )
             search = (request.query_params.get('q') or '').strip()
             if search:
                 qs = qs.filter(
@@ -5330,7 +5716,7 @@ class SundaySchoolSessionViewSet(viewsets.ModelViewSet):
     """Aulas EBD: lista por classe/data, prepara a folha de chamada e salva."""
 
     serializer_class = SundaySchoolSessionSerializer
-    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD')]
+    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD', 'LIDER')]
     pagination_class = None
 
     def get_serializer_context(self):
@@ -5369,6 +5755,13 @@ class SundaySchoolSessionViewSet(viewsets.ModelViewSet):
         class_id = self.request.query_params.get('class_id')
         if class_id:
             qs = qs.filter(sunday_school_class_id=class_id)
+        year = self.request.query_params.get('year')
+        month = self.request.query_params.get('month')
+        if year and month:
+            try:
+                qs = qs.filter(date__year=int(year), date__month=int(month))
+            except (TypeError, ValueError):
+                pass
         return qs
 
     def list(self, request, *args, **kwargs):
@@ -5495,7 +5888,7 @@ class SundaySchoolSessionViewSet(viewsets.ModelViewSet):
 class SundaySchoolMonthlyReportView(APIView):
     """Relatório mensal de EBD (matriz aluno × domingos + totais por classe)."""
 
-    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD')]
+    permission_classes = [IsChurchRole('SECRETARIA', 'PASTOR', 'PROFESSOR_EBD', 'LIDER')]
 
     def get(self, request):
         church = request.user.church

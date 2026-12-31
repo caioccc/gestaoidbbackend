@@ -2,7 +2,7 @@ from django.urls import path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from . import viewsets
+from . import member_verification, viewsets
 
 router = DefaultRouter()
 router.register('churches', viewsets.ChurchViewSet, basename='church')
@@ -26,6 +26,11 @@ router.register('pastoral-visits', viewsets.PastoralVisitViewSet, basename='past
 router.register('prayer-requests', viewsets.PrayerRequestViewSet, basename='prayer-request')
 router.register('sunday-school/classes', viewsets.SundaySchoolClassViewSet, basename='sunday-school-class')
 router.register('sunday-school/sessions', viewsets.SundaySchoolSessionViewSet, basename='sunday-school-session')
+
+router.register(
+    'consultation-links', member_verification.ConsultationLinkViewSet,
+    basename='consultation-link',
+)
 
 urlpatterns = [
     path('login/', viewsets.LoginView.as_view(), name='login'),
@@ -68,6 +73,11 @@ urlpatterns = [
         'churches/<int:church_pk>/users/<int:membership_pk>/',
         viewsets.ChurchUserDetailView.as_view(),
         name='church-user-detail',
+    ),
+    path(
+        'churches/<int:church_pk>/users/<int:membership_pk>/permissions/',
+        viewsets.MembershipPermissionsView.as_view(),
+        name='church-user-permissions',
     ),
     path(
         'churches/<int:church_pk>/members/',
@@ -281,6 +291,11 @@ urlpatterns = [
         'member-submissions/',
         viewsets.MemberSubmissionsView.as_view(),
         name='member-submissions',
+    ),
+    path(
+        'member-submissions/<int:pk>/',
+        viewsets.MemberSubmissionUpdateView.as_view(),
+        name='member-submission-update',
     ),
     path(
         'member-submissions/<int:pk>/review/',

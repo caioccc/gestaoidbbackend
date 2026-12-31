@@ -189,6 +189,8 @@ class CardLinkPublicTests(TestCase):
         self.assertEqual(self._confirm('2012-09-03').status_code, 404)
 
     def test_adult_confirmation_only_accepts_titular_dob(self):
+        self.church.cnpj = '26.179.257/0001-46'
+        self.church.save(update_fields=['cnpj'])
         token = self._token_from(self._create_adult_link())
         self._exchange(token)
 
@@ -206,6 +208,10 @@ class CardLinkPublicTests(TestCase):
         self.assertNotIn('notes', json.dumps(right.json()))
         self.assertNotIn(token, json.dumps(right.json()))
         cards = right.json()['cards']
+        self.assertEqual(
+            right.json()['church']['cnpj'],
+            '26.179.257/0001-46',
+        )
         self.assertEqual([card['label'] for card in cards], ['TITULAR'])
         self.assertEqual(cards[0]['member']['name'], self.adult.name)
         self.assertEqual(cards[0]['member']['cpf'], '11122233344')

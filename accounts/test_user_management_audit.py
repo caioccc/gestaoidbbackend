@@ -4,6 +4,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from accounts.factories import (
+    make_member,
     make_church,
     make_congregation,
     make_user,
@@ -93,6 +94,46 @@ class UserManagementAuditTests(TestCase):
         self.assertEqual(event.role_after, ChurchMembership.Role.TESOUREIRO)
         self.assertEqual(event.actor, self.tecnico)
 
+    def test_member_link_change_is_audited(self):
+        member = make_member(self.congregation, name='Membro Associado')
+        membership = ChurchMembership.objects.get(
+            user=self.membro, church=self.congregation,
+        )
+        response = self._client(self.tecnico).patch(
+            self._detail_url(membership),
+            {'member': member.id},
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        event = self._last_event(AuditEvent.Action.USER_MEMBER_LINK_CHANGED)
+        self.assertEqual(event.entity_type, AuditEvent.EntityType.MEMBERSHIP)
+        self.assertEqual(event.entity_id, membership.id)
+        self.assertEqual(event.metadata['member_before'], None)
+        self.assertEqual(event.metadata['member_after'], member.id)
+        self.assertEqual(event.actor, self.tecnico)
+
+    def test_member_link_on_user_creation_is_audited(self):
+        member = make_member(self.congregation, name='Professor EBD')
+        response = self._client(self.tecnico).post(
+            self._list_url(),
+            {
+                'email': 'professor@exemplo.invalid',
+                'name': 'Professor EBD',
+                'role': 'PROFESSOR_EBD',
+                'member': member.id,
+                'password': 'S3nh@forte',
+                'password2': 'S3nh@forte',
+            },
+            format='json',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        event = self._last_event(AuditEvent.Action.USER_MEMBER_LINK_CHANGED)
+        self.assertEqual(event.metadata['member_before'], None)
+        self.assertEqual(event.metadata['member_after'], member.id)
+        self.assertEqual(event.actor, self.tecnico)
+
     def test_removal_records_role_before(self):
         membership = ChurchMembership.objects.get(
             user=self.membro, church=self.congregation,
@@ -141,7 +182,11 @@ class UserManagementAuditTests(TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
-        event = self._last_event(AuditEvent.Action.USER_MANAGEMENT_DENIED)
+        events = AuditEvent.objects.filter(
+            action=AuditEvent.Action.USER_MANAGEMENT_DENIED,
+        )
+        self.assertTrue(events.exists(), response.data)
+        event = events.latest('id')
         self.assertEqual(event.result, AuditEvent.Result.DENIED)
         self.assertEqual(event.entity_id, membership.id)
         self.assertEqual(event.requested_role, ChurchMembership.Role.MEMBRO)

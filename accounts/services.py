@@ -23,7 +23,9 @@ from urllib.parse import unquote
 
 PUBLIC_MEMBER_EDIT_FIELDS = (
     'name', 'phone', 'email', 'birth_date', 'baptism_date', 'cpf', 'rg',
-    'born_in_city', 'born_in_state', 'profession', 'education_level',
+    'born_in_city', 'born_in_state', 'profession', 'gender',
+    'ministerial_role', 'administrative_role', 'is_leader',
+    'leader_area', 'leader_area_other', 'education_level',
     'marital_status', 'marriage_date', 'father_name', 'mother_name',
     'church_entry', 'church_entry_other', 'street', 'number', 'complement',
     'neighborhood', 'city', 'state', 'cep', 'latitude', 'longitude',
@@ -509,9 +511,11 @@ def apply_public_member_data(member, data, clear_photo_when_empty=False):
     for field in PUBLIC_MEMBER_EDIT_FIELDS:
         if field in values and field not in (
             'name', 'photo', 'relatives', 'latitude', 'longitude',
-            'location_source',
+            'location_source', 'leader_area',
         ):
             setattr(member, field, values[field])
+    if 'leader_area' in values:
+        member.leader_area_id = values['leader_area'] or None
     if values.get('name'):
         member.name = values['name'].strip()
     coords = valid_member_coordinates(
@@ -1191,7 +1195,10 @@ def visitor_waiting_days(visitor, today=None):
     return max((today - entered).days, 0)
 
 
-def compute_church_alerts(church, today=None, include_loans=False, visitor_scope=None):
+def compute_church_alerts(
+    church, today=None, include_loans=False, visitor_scope=None,
+    include_library_loans=False,
+):
     """Alerta computado da igreja ativa: aniversários e validade da carteirinha.
 
     Devolve lista de dicionários (já serializáveis):
@@ -1384,6 +1391,33 @@ def compute_church_alerts(church, today=None, include_loans=False, visitor_scope
                 'loan_id': loan.id,
                 'item_id': loan.item_id,
                 'item_name': loan.item.name,
+            'borrower_name': loan.borrower_display,
+            'date': loan.expected_return.isoformat(),
+        })
+
+    if include_library_loans and church is not None:
+        from library.models import BookLoan
+
+        open_book_loans = (
+            BookLoan.objects.filter(church=church, returned_at__isnull=True)
+            .select_related('book', 'member')
+        )
+        for loan in open_book_loans:
+            if loan.expected_return == today:
+                alert_type = 'library_loan_return_today'
+            elif loan.expected_return < today:
+                alert_type = 'library_loan_return_overdue'
+            elif loan.expected_return <= today + datetime.timedelta(
+                days=ALERT_UPCOMING_DAYS - 1,
+            ):
+                alert_type = 'library_loan_return_soon'
+            else:
+                continue
+            alerts.append({
+                'type': alert_type,
+                'loan_id': loan.id,
+                'book_id': loan.book_id,
+                'book_title': loan.book.title,
                 'borrower_name': loan.borrower_display,
                 'date': loan.expected_return.isoformat(),
             })
@@ -2917,6 +2951,9 @@ AUDIT_METADATA_ALLOWED_KEYS = frozenset({
     'source_activity_id',
     'include_people',
     'skipped_count',
+    'member_id',
+    'member_before',
+    'member_after',
 })
 
 
@@ -3108,3 +3145,119 @@ def can_manage_user_account(actor, church, target_user) -> bool:
         church=church,
         role__in=PROTECTED_MEMBERSHIP_ROLES,
     ).exists()
+
+
+# ---------------------------------------------------------------------------
+# Permissões por módulo/ação (overrides por vínculo)
+# ---------------------------------------------------------------------------
+
+def get_membership_permissions(membership, *, actor=None):
+    """Retorna catálogo com default/override/efetivo para o vínculo."""
+    from .models import UserModulePermission
+    from .permission_catalog import catalog, default_for_role
+    from .permissions import is_admin
+
+    role = membership.role
+    # Admin geral não tem membership; aqui tratamos por papel do vínculo.
+    overrides = {
+        row.code: row.allowed
+        for row in UserModulePermission.objects.filter(membership=membership).only('code', 'allowed')
+    }
+    items = []
+    for item in catalog():
+        code = item['code']
+        default_allowed = default_for_role(code, role, is_admin=False)
+        override = overrides.get(code)
+        effective = default_allowed if override is None else bool(override)
+        items.append({
+            **item,
+            'default_allowed': default_allowed,
+            'override': override,
+            'effective': effective,
+        })
+    return items
+
+
+def effective_permissions_map(user, church):
+    """Mapa {code: bool} efetivo para o usuário na igreja ativa."""
+    from .models import ChurchMembership, UserModulePermission
+    from .permission_catalog import ALL_CODES, default_for_role
+    from .permissions import is_admin
+
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return {code: False for code in ALL_CODES}
+    if is_admin(user):
+        return {code: True for code in ALL_CODES}
+    if church is None:
+        return {code: False for code in ALL_CODES}
+    role = user.get_role_for(church)
+    # se não há vínculo local, sem permissões
+    if role is None:
+        return {code: False for code in ALL_CODES}
+    membership = ChurchMembership.objects.filter(user=user, church=church).first()
+    overrides = {}
+    if membership is not None:
+        overrides = {
+            row.code: row.allowed
+            for row in UserModulePermission.objects.filter(membership=membership).only('code', 'allowed')
+        }
+    result = {}
+    for code in ALL_CODES:
+        default_allowed = default_for_role(code, role, is_admin=False)
+        override = overrides.get(code)
+        result[code] = default_allowed if override is None else bool(override)
+    return result
+
+
+def set_membership_permissions(membership, overrides, *, actor=None):
+    """Aplica overrides. overrides é lista de {code, allowed}.
+
+    Apenas códigos do catálogo são aceitos. Enviar allowed == default remove override.
+    """
+    from .models import UserModulePermission
+    from .permission_catalog import ALL_CODES, default_for_role
+
+    valid_codes = set(ALL_CODES)
+    role = membership.role
+    seen = set()
+    for item in overrides:
+        code = item.get('code')
+        if code not in valid_codes or code in seen:
+            continue
+        seen.add(code)
+        allowed = bool(item.get('allowed'))
+        default_allowed = default_for_role(code, role, is_admin=False)
+        if allowed == default_allowed:
+            UserModulePermission.objects.filter(membership=membership, code=code).delete()
+        else:
+            UserModulePermission.objects.update_or_create(
+                membership=membership,
+                code=code,
+                defaults={'allowed': allowed, 'updated_by': actor},
+            )
+    return get_membership_permissions(membership, actor=actor)
+
+
+def user_has_capability(user, church, code: str) -> bool:
+    """Checagem pontual (usa mapa efetivo)."""
+    from .permission_catalog import default_for_role
+    from .permissions import is_admin
+
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return False
+    if is_admin(user):
+        return True
+    if church is None:
+        return False
+    role = user.get_role_for(church)
+    if role is None:
+        return False
+    from .models import ChurchMembership, UserModulePermission
+    membership = ChurchMembership.objects.filter(user=user, church=church).first()
+    default_allowed = default_for_role(code, role, is_admin=False)
+    if membership is None:
+        return default_allowed
+    override = UserModulePermission.objects.filter(membership=membership, code=code).values_list('allowed', flat=True).first()
+    if override is None:
+        return default_allowed
+    return bool(override)

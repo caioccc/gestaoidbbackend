@@ -110,6 +110,7 @@ class Church(models.Model):
     )
     pastor_name = models.CharField("Pastor Responsável", max_length=150, blank=True)
     treasurer_name = models.CharField("Tesoureiro Responsável", max_length=150, blank=True)
+    cnpj = models.CharField("CNPJ", max_length=18, blank=True, default='')
     phone = models.CharField("Telefone / WhatsApp", max_length=20, blank=True)
 
     # Regras contábeis da congregação.
@@ -297,9 +298,12 @@ class ChurchMembership(models.Model):
         LOUVOR = 'LOUVOR', 'Líder de Louvor & Música'
         MUSICO = 'MUSICO', 'Músico / Voluntário'
         PROFESSOR_EBD = 'PROFESSOR_EBD', 'Professor(a) de EBD'
+        PROFESSOR_CFO = 'PROFESSOR_CFO', 'Professor(a) do CFO'
+        LIDER_CFO = 'LIDER_CFO', 'Líder do CFO'
         ADMIN_TECNICO = 'ADMIN_TECNICO', 'Administrador(a) Técnico(a)'
         LIDER_GERAL_GC = 'LIDER_GERAL_GC', 'Líder Geral de GCs'
         LIDER_GC = 'LIDER_GC', 'Líder de GC Específico'
+        LIDER = 'LIDER', 'Líder'
 
     user = models.ForeignKey(
         'User',
@@ -370,6 +374,14 @@ class MinistryArea(models.Model):
         verbose_name='Igreja',
     )
     name = models.CharField('Nome', max_length=100)
+    image = models.FileField(
+        'Imagem/Logo',
+        storage=media_storage,
+        upload_to=church_upload_to('ministry_areas'),
+        max_length=255,
+        null=True,
+        blank=True,
+    )
     created_at = models.DateTimeField('Criado em', auto_now_add=True)
 
     class Meta:
@@ -408,6 +420,10 @@ class Member(models.Model):
         BATISMO = 'BATISMO', 'Batismo'
         RECONCILIACAO = 'RECONCILIACAO', 'Reconciliação'
         TRANSFERENCIA = 'TRANSFERENCIA', 'Carta de Transferência'
+        ECC = 'ECC', 'ECC'
+        CONVITE = 'CONVITE', 'Convite'
+        EJC = 'EJC', 'EJC'
+        GC = 'GC', 'GC'
         OUTRO = 'OUTRO', 'Outro'
 
     class MaritalStatus(models.TextChoices):
@@ -426,6 +442,33 @@ class Member(models.Model):
         SUPERIOR_INCOMPLETO = 'SUPERIOR_INCOMPLETO', 'Ensino Superior Incompleto'
         SUPERIOR = 'SUPERIOR', 'Ensino Superior'
         POS_GRADUACAO = 'POS_GRADUACAO', 'Pós-graduação'
+
+    class Gender(models.TextChoices):
+        MASCULINO = 'M', 'Masculino'
+        FEMININO = 'F', 'Feminino'
+
+    class MinisterialRole(models.TextChoices):
+        MEMBRO = 'MEMBRO', 'Membro'
+        AUXILIAR = 'AUXILIAR', 'Auxiliar'
+        DIACONO = 'DIACONO', 'Diácono'
+        DIACONISA = 'DIACONISA', 'Diaconisa'
+        MISSIONARIO = 'MISSIONARIO', 'Missionário(a)'
+        EVANGELISTA = 'EVANGELISTA', 'Evangelista'
+        PASTOR = 'PASTOR', 'Pastor'
+        PASTORA = 'PASTORA', 'Pastora'
+        BISPO = 'BISPO', 'Bispo'
+
+    class AdministrativeRole(models.TextChoices):
+        PRESIDENTE = 'PRESIDENTE', 'Presidente'
+        VICE_PRESIDENTE = 'VICE_PRESIDENTE', 'Vice Presidente'
+        SECRETARIO = 'SECRETARIO', 'Secretário(a)'
+        TESOUREIRO = 'TESOUREIRO', 'Tesoureiro(a)'
+        CONSELHO_FISCAL = 'CONSELHO_FISCAL', 'Conselho Fiscal'
+        CONSELHO_GERAL = 'CONSELHO_GERAL', 'Conselho Geral'
+        SUPERINTENDENTE_NACIONAL = 'SUPERINTENDENTE_NACIONAL', 'Superintendente Nacional'
+        SUPERVISOR_REGIONAL = 'SUPERVISOR_REGIONAL', 'Supervisor Regional'
+        DIRETOR = 'DIRETOR', 'Diretor(a)'
+        COORDENADOR = 'COORDENADOR', 'Coordenador(a)'
 
     class GeocodeStatus(models.TextChoices):
         PENDING = 'PENDING', 'Pendente'
@@ -462,6 +505,37 @@ class Member(models.Model):
     )
     profession = models.CharField(
         'Profissão / Ocupação', max_length=100, blank=True,
+    )
+    gender = models.CharField(
+        'Gênero',
+        max_length=1,
+        choices=Gender.choices,
+        blank=True,
+    )
+    ministerial_role = models.CharField(
+        'Cargo Ministerial',
+        max_length=20,
+        choices=MinisterialRole.choices,
+        default=MinisterialRole.MEMBRO,
+        blank=True,
+    )
+    administrative_role = models.CharField(
+        'Cargo Administrativo',
+        max_length=30,
+        choices=AdministrativeRole.choices,
+        blank=True,
+    )
+    is_leader = models.BooleanField('Líder de área/departamento', default=False)
+    leader_area = models.ForeignKey(
+        MinistryArea,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='leaders',
+        verbose_name='Área de liderança',
+    )
+    leader_area_other = models.CharField(
+        'Área de liderança (outra)', max_length=100, blank=True,
     )
     education_level = models.CharField(
         'Escolaridade',
@@ -1852,7 +1926,7 @@ class GrowthGroupMaterial(models.Model):
         YOUTUBE = 'YOUTUBE', 'YouTube'
 
     MAX_SIZES = {
-        'PDF': 15 * 1024 * 1024,
+        'PDF': 10 * 1024 * 1024,
         'IMAGE': 8 * 1024 * 1024,
         'VIDEO': 50 * 1024 * 1024,
     }
@@ -2904,6 +2978,48 @@ class MinutesStorage(FileSystemStorage):
 minutes_storage = MinutesStorage()
 
 
+
+
+class UserModulePermission(models.Model):
+    """Override de permissao por modulo/acao para um vinculo (usuario+igreja).
+
+    Ausencia = usa o padrao do perfil. Registro = override explicito.
+    """
+
+    membership = models.ForeignKey(
+        ChurchMembership,
+        on_delete=models.CASCADE,
+        related_name='permission_overrides',
+        verbose_name='Vinculo',
+    )
+    code = models.CharField('Codigo da permissao', max_length=80)
+    allowed = models.BooleanField('Permitido', default=True)
+    updated_by = models.ForeignKey(
+        'User',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='permission_overrides_updated',
+        verbose_name='Atualizado por',
+    )
+    updated_at = models.DateTimeField('Atualizado em', auto_now=True)
+
+    class Meta:
+        verbose_name = 'Permissao de usuario'
+        verbose_name_plural = 'Permissoes de usuario'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['membership', 'code'],
+                name='unique_membership_permission_code',
+            )
+        ]
+        indexes = [
+            models.Index(fields=['membership', 'code']),
+        ]
+
+    def __str__(self):
+        state = 'allow' if self.allowed else 'deny'
+        return f'{self.membership_id}:{self.code}:{state}'
 class ChurchMinutes(models.Model):
     """Ata de reunião/assembleia da igreja, com link público por hash."""
 
@@ -3009,6 +3125,7 @@ class AuditEvent(models.Model):
     class Action(models.TextChoices):
         USER_CREATED = 'USER_CREATED', 'Usuário criado'
         USER_ROLE_CHANGED = 'USER_ROLE_CHANGED', 'Papel alterado'
+        USER_MEMBER_LINK_CHANGED = 'USER_MEMBER_LINK_CHANGED', 'Membro associado ao usuário'
         USER_REMOVED = 'USER_REMOVED', 'Vínculo removido'
         USER_PASSWORD_RESET = 'USER_PASSWORD_RESET', 'Senha redefinida'
         USER_MANAGEMENT_DENIED = 'USER_MANAGEMENT_DENIED', 'Gestão negada'
@@ -3176,3 +3293,23 @@ class AuditEvent(models.Model):
 
     def delete(self, *args, **kwargs):
         raise TypeError('AuditEvent é append-only: não pode ser excluído.')
+
+
+class ConsultationLink(models.Model):
+    """Portal de consulta configurável por igreja."""
+
+    church = models.ForeignKey(
+        Church, on_delete=models.CASCADE, related_name='consultation_links',
+    )
+    category = models.CharField(
+        max_length=14,
+        choices=[('CPF', 'CPF'), ('ANTECEDENTES', 'Antecedentes'), ('OUTRO', 'Outro')],
+        default='OUTRO',
+    )
+    title = models.CharField(max_length=120)
+    description = models.CharField(max_length=200, blank=True)
+    url = models.URLField(max_length=500)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['category', 'id']
