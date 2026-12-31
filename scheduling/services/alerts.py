@@ -16,6 +16,7 @@ from datetime import timezone as datetime_timezone
 from django.utils import timezone
 
 from scheduling.models import (
+    AbsenceNotice,
     Activity,
     ActivityDepartment,
     ActivityOrderItem,
@@ -209,6 +210,20 @@ def photo_url_for(collaborator, request=None):
     return member_photo_url(collaborator.member, request)
 
 
+def absence_notice_id(entry):
+    """ID do aviso de ausência ligado ao alvo (ou None), sem o motivo."""
+    notice = getattr(entry, '_absence_notice', None)
+    return notice.id if notice is not None else None
+
+
+def absence_has_reason(entry):
+    """Se há motivo registrado para o aviso; o texto nunca é exposto aqui."""
+    notice = getattr(entry, '_absence_notice', None)
+    return bool(
+        notice is not None and (notice.reason_text or '').strip(),
+    )
+
+
 def _person_row(
     entry, confirmation_required, request=None, user=None,
     can_update_status=None,
@@ -250,6 +265,8 @@ def _person_row(
         'can_update_status': can_update_status,
         'substituted_by_name': entry.substituted_by_name or '',
         'replaces_name': replaces_name,
+        'absence_notice_id': absence_notice_id(entry),
+        'has_reason': absence_has_reason(entry),
     }
 
 
@@ -277,6 +294,8 @@ def _group_assignment_row(
         'state_label': GROUP_STATE_LABELS[state],
         'source': assignment.source,
         'can_update_status': can_update_status,
+        'absence_notice_id': absence_notice_id(assignment),
+        'has_reason': absence_has_reason(assignment),
     }
 
 
@@ -304,6 +323,8 @@ def _department_assignment_row(
         'state_label': GROUP_STATE_LABELS[state],
         'source': assignment.source,
         'can_update_status': can_update_status,
+        'absence_notice_id': absence_notice_id(assignment),
+        'has_reason': absence_has_reason(assignment),
     }
 
 
@@ -642,6 +663,14 @@ def _department_row(
     }
 
 
+def _safe_absence_notice(entry):
+    """Aviso de ausência do alvo via JOIN, ou None quando não há."""
+    try:
+        return entry.absence_notice
+    except AbsenceNotice.DoesNotExist:
+        return None
+
+
 def _load_context(activities):
     """Carrega escalas, vagas, participações e funções de culto em lote."""
     activities = list(activities)
@@ -659,6 +688,7 @@ def _load_context(activities):
         'position__department',
         'position__team',
         'scale_section__department',
+        'absence_notice',
     ).prefetch_related(
         'substituted_originals__collaborator__member',
     ).order_by('id')
@@ -679,11 +709,13 @@ def _load_context(activities):
         scale_id__in=scale_ids,
     ).select_related(
         'team', 'scale_section__department', 'scale__activity',
+        'absence_notice',
     ).order_by('id')
     department_assignments = DepartmentAssignment.objects.filter(
         scale_id__in=scale_ids,
     ).select_related(
         'department', 'scale_section__department', 'scale__activity',
+        'absence_notice',
     ).order_by('id')
     scale_group_orders = ScaleGroupOrder.objects.filter(
         scale_id__in=scale_ids,
@@ -722,6 +754,16 @@ def _load_context(activities):
         order_items_by_scale[item.scale_id].append(item)
 
     participations_by_position = _participations_by_position(participations)
+
+    # Anexa o aviso de ausência (somente id e se há motivo) para a
+    # interface abrir o motivo sob demanda; o texto nunca entra no payload.
+    # O aviso já vem no JOIN (select_related), sem consulta extra.
+    for participation in participations:
+        participation._absence_notice = _safe_absence_notice(participation)
+    for assignment in group_assignments:
+        assignment._absence_notice = _safe_absence_notice(assignment)
+    for assignment in department_assignments:
+        assignment._absence_notice = _safe_absence_notice(assignment)
 
     pending_acks_latest = {}
     pending_acks_active = {}

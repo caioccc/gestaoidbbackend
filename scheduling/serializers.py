@@ -20,10 +20,15 @@ from scheduling.models import (
     CollaboratorFunction,
     Department,
     DepartmentFunction,
+    DepartmentRole,
+    LegacyAssignment,
+    LegacyScale,
     Participation,
     Scale,
     ScaleSection,
+    SchedulingSettings,
     Sector,
+    SectorRole,
     Team,
     TeamRole,
 )
@@ -1683,3 +1688,220 @@ class RotationSuggestionRequestSerializer(serializers.Serializer):
     items = RotationSuggestionItemSerializer(
         many=True, allow_empty=True, max_length=50,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Configurações da igreja (US5) e escopos (US6) e legado (US7)
+# --------------------------------------------------------------------------- #
+def settings_payload(settings):
+    """Representação da configuração da igreja; nunca expõe outra igreja."""
+    return {
+        'pdf_columns': settings.pdf_columns or [],
+        'verse': settings.verse,
+        'verse_reference': settings.verse_reference,
+        'verse_translation': settings.verse_translation,
+        'footer_message': settings.footer_message,
+        'contact_text': settings.contact_text,
+        'confirmation_required_default': (
+            settings.confirmation_required_default
+        ),
+        'updated_at': _iso_utc(settings.updated_at),
+    }
+
+
+class SettingsSerializer(serializers.Serializer):
+    """Validação de GET/PATCH /settings/ (colunas, textos e default)."""
+
+    pdf_columns = serializers.ListField(
+        child=serializers.DictField(), required=False,
+    )
+    verse = serializers.CharField(
+        required=False, allow_blank=True, max_length=2000,
+        trim_whitespace=True,
+    )
+    verse_reference = serializers.CharField(
+        required=False, allow_blank=True, max_length=100,
+        trim_whitespace=True,
+    )
+    verse_translation = serializers.CharField(
+        required=False, allow_blank=True, max_length=50,
+        trim_whitespace=True,
+    )
+    footer_message = serializers.CharField(
+        required=False, allow_blank=True, max_length=500,
+        trim_whitespace=True,
+    )
+    contact_text = serializers.CharField(
+        required=False, allow_blank=True, max_length=255,
+        trim_whitespace=True,
+    )
+    confirmation_required_default = serializers.BooleanField(required=False)
+
+    def validate_pdf_columns(self, value):
+        from scheduling.services.exports import KNOWN_COLUMN_LABELS
+
+        normalized = []
+        seen = set()
+        for index, item in enumerate(value):
+            if not isinstance(item, dict):
+                raise serializers.ValidationError(
+                    'Cada coluna do PDF deve ser um objeto.',
+                )
+            key = item.get('key')
+            if key not in KNOWN_COLUMN_LABELS:
+                raise serializers.ValidationError(
+                    'Coluna do PDF inválida.',
+                )
+            if key in seen:
+                raise serializers.ValidationError(
+                    'Coluna do PDF repetida.',
+                )
+            seen.add(key)
+            visible = item.get('visible', True)
+            if not isinstance(visible, bool):
+                raise serializers.ValidationError(
+                    'Valor inválido para a visibilidade da coluna.',
+                )
+            order = item.get('order', index)
+            if isinstance(order, bool) or not isinstance(order, int):
+                raise serializers.ValidationError(
+                    'Ordem de coluna inválida.',
+                )
+            normalized.append({
+                'key': key,
+                'label': KNOWN_COLUMN_LABELS[key],
+                'visible': visible,
+                'order': order,
+            })
+        normalized.sort(key=lambda entry: (entry['order'], entry['key']))
+        return normalized
+
+
+def _validate_scope_user(user, church):
+    """Pessoa ativa da igreja ativa (vínculo ou igreja principal)."""
+    if user is None:
+        raise serializers.ValidationError(
+            'Pessoa inválida para a igreja ativa.',
+        )
+    belongs = (
+        user.church_id == church.id
+        or user.church_memberships.filter(church=church).exists()
+    )
+    if not user.is_active or not belongs:
+        raise serializers.ValidationError(
+            'Pessoa inválida para a igreja ativa.',
+        )
+
+
+class DepartmentRoleSerializer(serializers.ModelSerializer):
+    department_name = serializers.CharField(
+        source='department.name', read_only=True,
+    )
+    user_name = serializers.CharField(source='user.name', read_only=True)
+    role_label = serializers.CharField(source='get_role_display', read_only=True)
+
+    class Meta:
+        model = DepartmentRole
+        fields = [
+            'id', 'department', 'department_name', 'user', 'user_name',
+            'role', 'role_label', 'is_active',
+        ]
+        read_only_fields = ['id']
+
+    def validate_department(self, value):
+        church = get_active_church(self.context['request'])
+        if value.church_id != church.id or value.deleted_at is not None:
+            raise serializers.ValidationError(
+                'Departamento inválido para a igreja ativa.',
+            )
+        return value
+
+    def validate_user(self, value):
+        church = get_active_church(self.context['request'])
+        _validate_scope_user(value, church)
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        instance = self.instance
+        department = attrs.get(
+            'department', instance.department if instance else None,
+        )
+        user = attrs.get('user', instance.user if instance else None)
+        role = attrs.get('role', instance.role if instance else None)
+        if department is not None and user is not None and role is not None:
+            existing = DepartmentRole.objects.filter(
+                department=department, user=user, role=role,
+            )
+            if instance is not None:
+                existing = existing.exclude(pk=instance.pk)
+            if existing.exists():
+                raise serializers.ValidationError(
+                    {'role': 'Este papel já está atribuído a esta pessoa.'},
+                )
+        return attrs
+
+
+class SectorRoleSerializer(serializers.ModelSerializer):
+    sector_name = serializers.CharField(source='sector.name', read_only=True)
+    user_name = serializers.CharField(source='user.name', read_only=True)
+    role_label = serializers.CharField(source='get_role_display', read_only=True)
+
+    class Meta:
+        model = SectorRole
+        fields = [
+            'id', 'sector', 'sector_name', 'user', 'user_name',
+            'role', 'role_label', 'is_active',
+        ]
+        read_only_fields = ['id']
+
+    def validate_sector(self, value):
+        church = get_active_church(self.context['request'])
+        if value.church_id != church.id:
+            raise serializers.ValidationError(
+                'Setor inválido para a igreja ativa.',
+            )
+        return value
+
+    def validate_user(self, value):
+        church = get_active_church(self.context['request'])
+        _validate_scope_user(value, church)
+        return value
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        instance = self.instance
+        sector = attrs.get('sector', instance.sector if instance else None)
+        user = attrs.get('user', instance.user if instance else None)
+        role = attrs.get('role', instance.role if instance else None)
+        if sector is not None and user is not None and role is not None:
+            existing = SectorRole.objects.filter(
+                sector=sector, user=user, role=role,
+            )
+            if instance is not None:
+                existing = existing.exclude(pk=instance.pk)
+            if existing.exists():
+                raise serializers.ValidationError(
+                    {'role': 'Este papel já está atribuído a esta pessoa.'},
+                )
+        return attrs
+
+
+class LegacyAssignmentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LegacyAssignment
+        fields = [
+            'id', 'ministry_name', 'role_name', 'user_name', 'status', 'notes',
+        ]
+
+
+class LegacyScaleSerializer(serializers.ModelSerializer):
+    time = serializers.TimeField(format='%H:%M', allow_null=True)
+    assignments = LegacyAssignmentSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = LegacyScale
+        fields = [
+            'id', 'date', 'time', 'theme', 'is_published',
+            'created_by_name', 'imported_at', 'assignments',
+        ]

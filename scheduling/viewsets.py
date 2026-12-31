@@ -55,10 +55,13 @@ from scheduling.models import (
     DepartmentRole,
     ExportSnapshot,
     GroupAssignment,
+    LegacyScale,
     Participation,
     Scale,
     ScaleGroupOrder,
+    SchedulingSettings,
     Sector,
+    SectorRole,
     Team,
     TeamRole,
 )
@@ -105,6 +108,7 @@ from scheduling.serializers import (
     CollaboratorWriteSerializer,
     DepartmentDetailSerializer,
     DepartmentFunctionSerializer,
+    DepartmentRoleSerializer,
     DepartmentSummarySerializer,
     DepartmentAssignmentStatusSerializer,
     DepartmentTeamSerializer,
@@ -115,6 +119,7 @@ from scheduling.serializers import (
     GroupOrderWriteSerializer,
     ImportCommitRequestSerializer,
     ImportPreviewRequestSerializer,
+    LegacyScaleSerializer,
     MyScheduleItemSerializer,
     OverviewSerializer,
     ParticipationStatusSerializer,
@@ -124,8 +129,12 @@ from scheduling.serializers import (
     ScaleCopyWriteSerializer,
     ScaleSerializer,
     ScaleWriteSerializer,
+    SectorRoleSerializer,
     SectorSerializer,
+    SettingsSerializer,
+    absence_notice_reason_payload,
     get_active_church,
+    settings_payload,
 )
 from scheduling.services import audit
 from scheduling.services.activity_time import activity_has_occurred
@@ -145,6 +154,7 @@ from scheduling.services.alerts import (
 from scheduling.services.calendar import month_range, month_start_from_value
 from scheduling.services.exports import (
     build_export,
+    build_my_schedule_export,
     build_pdf,
     build_preview_payload,
     build_text,
@@ -2910,3 +2920,407 @@ class SectorViewSet(viewsets.ReadOnlyModelViewSet):
         return Sector.objects.filter(
             church=church, is_active=True,
         ).order_by('name')
+
+
+# --------------------------------------------------------------------------- #
+# US5 — motivo da ausência e configurações da igreja
+# --------------------------------------------------------------------------- #
+class AbsenceNoticeReasonView(APIView):
+    """Motivo da ausência somente para quem gerencia o escopo (US5).
+
+    A leitura e a negativa são auditadas sem o texto do motivo. Só devolve
+    `id`, `reason_text` e `has_reason`; nunca loga o conteúdo.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, pk):
+        church = get_active_church(request)
+        notice = (
+            AbsenceNotice.objects.filter(
+                Q(participation__scale__activity__church=church)
+                | Q(group_assignment__scale__activity__church=church)
+                | Q(department_assignment__scale__activity__church=church),
+                pk=pk,
+            )
+            .select_related(
+                'participation__scale__activity__church',
+                'participation__scale_section__department__church',
+                'participation__position__department__church',
+                'participation__position__activity',
+                'participation__position__function__team',
+                'participation__position__team',
+                'group_assignment__scale__activity__church',
+                'group_assignment__scale_section__department__church',
+                'group_assignment__team__department__church',
+                'department_assignment__scale__activity__church',
+                'department_assignment__scale_section__department__church',
+                'department_assignment__department__church',
+            )
+            .first()
+        )
+        if notice is None:
+            raise Http404
+        payload = absence_notice_reason_payload(
+            notice, request.user, request=request,
+        )
+        return Response({
+            'id': payload['id'],
+            'reason_text': payload['reason_text'],
+            'has_reason': payload['has_reason'],
+        })
+
+
+class SettingsView(APIView):
+    """Configuração da igreja (US5): leitura e edição pela gestão da igreja."""
+
+    permission_classes = [IsAuthenticated]
+
+    def _require_management(self, request):
+        church = get_active_church(request)
+        if not can_manage_church_activities(request.user, church):
+            audit.record_event(
+                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                result=AuditEvent.Result.DENIED,
+                actor=request.user,
+                church=church,
+                entity_type=AuditEvent.EntityType.SCOPE,
+                metadata={'reason_code': 'scope_denied'},
+                request=request,
+            )
+            raise ScopeDenied()
+        return church
+
+    def get(self, request):
+        church = self._require_management(request)
+        settings = SchedulingSettings.for_church(church)
+        return Response(settings_payload(settings))
+
+    def patch(self, request):
+        church = self._require_management(request)
+        serializer = SettingsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        settings = SchedulingSettings.for_church(church)
+        for field, value in serializer.validated_data.items():
+            setattr(settings, field, value)
+        settings.updated_by = request.user
+        settings.save()
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_UPDATED,
+            actor=request.user,
+            church=church,
+            entity_type=AuditEvent.EntityType.CHURCH,
+            entity_id=church.id,
+            metadata={'source': 'settings'},
+            request=request,
+        )
+        return Response(settings_payload(settings))
+
+
+# --------------------------------------------------------------------------- #
+# US6 — escopos de departamento e setor
+# --------------------------------------------------------------------------- #
+class _ScopeRoleViewSet(viewsets.ModelViewSet):
+    """CRUD de escopos (DepartmentRole/SectorRole) pela gestão da igreja.
+
+    Ninguém altera o próprio escopo (nem ADMIN); toda negação e toda mudança
+    são auditadas sem PII.
+    """
+
+    permission_classes = [IsAuthenticated]
+    pagination_class = None
+    scope_type = ''
+    church_path = ''
+    model = None
+
+    def _record_denied(self, request, church, *, entity_id=None):
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+            result=AuditEvent.Result.DENIED,
+            actor=request.user,
+            church=church,
+            entity_type=AuditEvent.EntityType.SCOPE,
+            entity_id=entity_id,
+            metadata={'reason_code': 'scope_denied'},
+            request=request,
+        )
+
+    def _require_manager(self, request):
+        church = get_active_church(request)
+        if not can_manage_church_activities(request.user, church):
+            self._record_denied(request, church)
+            raise ScopeDenied()
+        return church
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        self._church = self._require_manager(request)
+
+    def get_queryset(self):
+        queryset = self.model.objects.filter(
+            **{f'{self.church_path}__church': self._church},
+        ).select_related(self.church_path, 'user').order_by('id')
+        raw = self.request.query_params.get(self.church_path)
+        if raw:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError({
+                    self.church_path: 'Informe um valor válido.',
+                }) from exc
+            queryset = queryset.filter(**{f'{self.church_path}_id': value})
+        return queryset
+
+    def _role_church(self, role):
+        return getattr(role, self.church_path).church
+
+    def _record_changed(self, request, role, reason_code):
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
+            actor=request.user,
+            church=self._role_church(role),
+            entity_type=AuditEvent.EntityType.SCOPE,
+            entity_id=role.pk,
+            metadata={
+                'scope_type': self.scope_type,
+                'reason_code': reason_code,
+            },
+            request=request,
+        )
+
+    def perform_create(self, serializer):
+        target_user = serializer.validated_data.get('user')
+        if target_user is not None and target_user.pk == self.request.user.pk:
+            self._record_denied(self.request, self._church)
+            raise ScopeDenied()
+        role = serializer.save()
+        self._record_changed(self.request, role, 'role_granted')
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        target_user = serializer.validated_data.get(
+            'user', instance.user,
+        )
+        if (
+            instance.user_id == self.request.user.pk
+            or target_user.pk == self.request.user.pk
+        ):
+            self._record_denied(
+                self.request, self._church, entity_id=instance.pk,
+            )
+            raise ScopeDenied()
+        role = serializer.save()
+        self._record_changed(self.request, role, 'role_updated')
+
+    def perform_destroy(self, instance):
+        if instance.user_id == self.request.user.pk:
+            self._record_denied(
+                self.request, self._church, entity_id=instance.pk,
+            )
+            raise ScopeDenied()
+        role_id = instance.pk
+        church = self._role_church(instance)
+        instance.delete()
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_SCOPE_CHANGED,
+            actor=self.request.user,
+            church=church,
+            entity_type=AuditEvent.EntityType.SCOPE,
+            entity_id=role_id,
+            metadata={
+                'scope_type': self.scope_type,
+                'reason_code': 'role_revoked',
+            },
+            request=self.request,
+        )
+
+
+class DepartmentRoleViewSet(_ScopeRoleViewSet):
+    serializer_class = DepartmentRoleSerializer
+    model = DepartmentRole
+    scope_type = 'department'
+    church_path = 'department'
+
+
+class SectorRoleViewSet(_ScopeRoleViewSet):
+    serializer_class = SectorRoleSerializer
+    model = SectorRole
+    scope_type = 'sector'
+    church_path = 'sector'
+
+
+class ScopeUsersView(APIView):
+    """Pessoas ativas da igreja ativa para conceder escopos (sem PII)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        church = get_active_church(request)
+        if not can_manage_church_activities(request.user, church):
+            audit.record_event(
+                action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+                result=AuditEvent.Result.DENIED,
+                actor=request.user,
+                church=church,
+                entity_type=AuditEvent.EntityType.SCOPE,
+                metadata={'reason_code': 'scope_denied'},
+                request=request,
+            )
+            raise ScopeDenied()
+        users = (
+            User.objects.filter(
+                Q(church_memberships__church=church) | Q(church=church),
+                is_active=True,
+            )
+            .distinct()
+            .order_by('name', 'id')
+        )
+        return Response([
+            {'id': user.id, 'name': user.name or 'Usuário sem nome'}
+            for user in users
+        ])
+
+
+# --------------------------------------------------------------------------- #
+# US7 — exportação pessoal e histórico legado
+# --------------------------------------------------------------------------- #
+class MyScheduleExportView(APIView):
+    """Exporta a própria escala em texto e dados para PDF/imagem (US7)."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        church = get_active_church(request)
+        data = build_my_schedule_export(
+            church, request.user, request=request,
+        )
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_EXPORTED,
+            actor=request.user,
+            church=church,
+            entity_type=AuditEvent.EntityType.EXPORT,
+            metadata={
+                'source': 'my_schedule',
+                'channel': 'personal',
+                'count': len(data['participations']),
+            },
+            request=request,
+        )
+        return Response({
+            'text': data['text'],
+            'version': data['version'],
+            'updated_at': data['updated_at'],
+            'official_url': data['official_url'],
+            'church_name': data['church_name'],
+            'logo_url': data['logo_url'],
+            'participations': data['participations'],
+        })
+
+
+class LegacyViewSet(viewsets.ReadOnlyModelViewSet):
+    """Histórico legado somente leitura, restrito à igreja ativa (US7)."""
+
+    permission_classes = [IsAuthenticated]
+    pagination_class = None
+    serializer_class = LegacyScaleSerializer
+
+    def _deny(self, request, church, entity_id=None):
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_ACCESS_DENIED,
+            result=AuditEvent.Result.DENIED,
+            actor=request.user,
+            church=church,
+            entity_type=AuditEvent.EntityType.SCOPE,
+            entity_id=entity_id,
+            metadata={'reason_code': 'scope_denied'},
+            request=request,
+        )
+
+    def _visible_department_names(self, request, church):
+        if can_read_church(request.user, church):
+            return None
+        names = list(
+            get_visible_departments(request.user, church).values_list(
+                'name', flat=True,
+            ),
+        )
+        if not names:
+            self._deny(request, church)
+            raise ScopeDenied()
+        return names
+
+    def _department_from_query(self, request, church, raw):
+        try:
+            department_id = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError({
+                'department': 'Informe um departamento válido.',
+            }) from exc
+        department = Department.objects.filter(
+            pk=department_id, church=church, deleted_at__isnull=True,
+        ).first()
+        if department is None:
+            self._deny(request, church, entity_id=department_id)
+            raise ScopeDenied()
+        if not can_read_church(request.user, church):
+            if not get_visible_departments(
+                request.user, church,
+            ).filter(pk=department.id).exists():
+                self._deny(request, church, entity_id=department.id)
+                raise ScopeDenied()
+        return department
+
+    def get_queryset(self):
+        request = self.request
+        church = get_active_church(request)
+        names = self._visible_department_names(request, church)
+        queryset = (
+            LegacyScale.objects.filter(church=church)
+            .prefetch_related('assignments')
+            .order_by('-date', '-id')
+        )
+        raw_department = request.query_params.get('department')
+        if raw_department:
+            department = self._department_from_query(
+                request, church, raw_department,
+            )
+            queryset = queryset.filter(
+                assignments__ministry_name__iexact=department.name,
+            ).distinct()
+        elif names is not None:
+            queryset = queryset.filter(
+                assignments__ministry_name__in=names,
+            ).distinct()
+        raw_month = request.query_params.get('month')
+        if raw_month:
+            try:
+                start = month_start_from_value(raw_month)
+            except ValueError as exc:
+                raise ValidationError({
+                    'month': 'Informe o mês no formato AAAA-MM.',
+                }) from exc
+            queryset = queryset.filter(
+                date__year=start.year, date__month=start.month,
+            )
+        return queryset
+
+    def retrieve(self, request, *args, **kwargs):
+        church = get_active_church(request)
+        legacy = (
+            LegacyScale.objects.filter(pk=kwargs.get('pk'), church=church)
+            .prefetch_related('assignments')
+            .first()
+        )
+        if legacy is None:
+            raise Http404
+        names = self._visible_department_names(request, church)
+        if names is not None:
+            visible = {name.strip().lower() for name in names}
+            matched = any(
+                (assignment.ministry_name or '').strip().lower() in visible
+                for assignment in legacy.assignments.all()
+            )
+            if not matched:
+                self._deny(request, church, entity_id=legacy.id)
+                raise ScopeDenied()
+        return Response(self.get_serializer(legacy).data)

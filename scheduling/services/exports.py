@@ -885,3 +885,130 @@ def record_export(
         request=request,
     )
     return snapshot
+
+
+def my_schedule_rows(user, church):
+    """Participações publicadas da própria pessoa, em todos os departamentos."""
+    from accounts.models import Member
+    from scheduling.models import Participation, Scale
+
+    member_ids = Member.objects.filter(
+        user=user, church=church,
+    ).values_list('id', flat=True)
+    participations = (
+        Participation.objects.filter(
+            scale__activity__church=church,
+            scale__status=Scale.Status.PUBLISHED,
+            scale__activity__status=Activity.Status.ACTIVE,
+            collaborator__member_id__in=member_ids,
+            collaborator__is_active=True,
+        )
+        .select_related(
+            'scale__activity',
+            'scale',
+            'position__department',
+            'position__function',
+            'position__team',
+            'confirmed_by',
+        )
+        .order_by(
+            'scale__activity__occurrence_date',
+            'scale__activity__start_time',
+            'id',
+        )
+    )
+    rows = []
+    scales = []
+    for participation in participations:
+        activity = participation.scale.activity
+        position = participation.position
+        scales.append(participation.scale)
+        rows.append({
+            'participation': participation.id,
+            'status': participation.status,
+            'status_label': participation.get_status_display(),
+            'source': participation.source,
+            'confirmed_at': iso_utc(participation.confirmed_at),
+            'activity': activity.id,
+            'activity_title': activity.title,
+            'date': activity.occurrence_date.isoformat(),
+            'start_time': (
+                activity.start_time.strftime('%H:%M')
+                if activity.start_time else None
+            ),
+            'end_time': (
+                activity.end_time.strftime('%H:%M')
+                if activity.end_time else None
+            ),
+            'location': activity.location,
+            'department_name': position.department.name,
+            'function_name': (
+                position.function.name
+                if position.function_id else position.function_name
+            ),
+            'team_name': (
+                position.team.name if position.team_id
+                else position.team_name
+            ),
+        })
+    return rows, scales
+
+
+def _my_schedule_date_label(row):
+    raw_date = date.fromisoformat(row['date'])
+    label = f'{WEEKDAYS_PT[raw_date.weekday()]}, {raw_date:%d/%m}'
+    if row['start_time']:
+        label += f' · {row["start_time"]}'
+    return label
+
+
+def build_my_schedule_text(data):
+    """Texto curto e respeitoso da própria escala, sem PII de terceiros."""
+    lines = [
+        '*MINHA ESCALA*',
+        f'Versão {data["version"]}',
+        f'Atualizado em {data["updated_at_label"]}',
+        '',
+    ]
+    if not data['participations']:
+        lines.extend(['Você ainda não tem escalas publicadas.', ''])
+    for row in data['participations']:
+        lines.append(f'*{_my_schedule_date_label(row)} — {row["activity_title"]}*')
+        role = f'{row["department_name"]} · {row["function_name"]}'
+        if row['team_name']:
+            role += f' · {row["team_name"]}'
+        lines.append(role)
+        lines.append(f'Situação: {row["status_label"]}')
+        if row['location']:
+            lines.append(f'Onde: {row["location"]}')
+        lines.append('')
+    lines.append(f'Versão oficial: {data["official_url"]}')
+    lines.append(f'Atualizado em {data["updated_at_label"]}')
+    return '\n'.join(lines)
+
+
+def build_my_schedule_export(church, user, request=None):
+    """Dados, texto e identidade da exportação pessoal (US7)."""
+    rows, scales = my_schedule_rows(user, church)
+    updated_at = max(
+        (scale.updated_at for scale in scales if scale.updated_at),
+        default=None,
+    )
+    updated_at_dt = (
+        timezone.now() if updated_at is None else updated_at
+    )
+    version = max([1] + [scale.version for scale in scales])
+    official_url = django_settings.FRONTEND_URL.rstrip('/') + '/escalas'
+    data = {
+        'version': version,
+        'updated_at': iso_utc(updated_at_dt),
+        'updated_at_label': timezone.localtime(updated_at_dt).strftime(
+            '%d/%m/%Y às %H:%M',
+        ),
+        'official_url': official_url,
+        'church_name': church.name,
+        'logo_url': logo_url_for(church, request),
+        'participations': rows,
+    }
+    data['text'] = build_my_schedule_text(data)
+    return data
