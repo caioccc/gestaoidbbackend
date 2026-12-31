@@ -2,7 +2,7 @@ from django.urls import path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from . import member_verification, viewsets
+from . import features, member_verification, viewsets
 
 router = DefaultRouter()
 router.register('churches', viewsets.ChurchViewSet, basename='church')
@@ -136,6 +136,11 @@ urlpatterns = [
             {'get': 'retrieve', 'put': 'update', 'patch': 'partial_update', 'delete': 'destroy'}
         ),
         name='church-ministry-areas-detail',
+    ),
+    path(
+        'churches/<int:pk>/features/',
+        features.ChurchFeaturesView.as_view(),
+        name='church-features',
     ),
     path(
         'churches/<int:pk>/profile/',

@@ -115,10 +115,11 @@ class ChurchSerializer(serializers.ModelSerializer):
             'pastor_name', 'treasurer_name', 'cnpj', 'phone',
             'cep', 'street', 'number', 'neighborhood', 'city', 'state',
             'latitude', 'longitude', 'status', 'created_at', 'updated_at',
-            'pastoral_prebenda_percent',
+            'pastoral_prebenda_percent', 'disabled_features',
         ]
         read_only_fields = [
             'id', 'status', 'is_approved', 'created_at', 'updated_at',
+            'disabled_features',
         ]
 
     def validate_cnpj(self, value):

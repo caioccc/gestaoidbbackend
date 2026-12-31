@@ -207,6 +207,7 @@ class Church(models.Model):
     )
 
     status = models.CharField("Status", max_length=20, choices=STATUS_CHOICES, default='PENDING')
+    disabled_features = models.JSONField('Módulos desativados', default=list, blank=True)
     created_at = models.DateTimeField("Cadastrado em", auto_now_add=True)
     updated_at = models.DateTimeField("Atualizado em", auto_now=True)
 
