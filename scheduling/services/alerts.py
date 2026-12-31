@@ -845,7 +845,7 @@ def _event_attention(activity, department_rows, service_roles):
         return []
     attention = []
     required = sum(row['required'] for row in department_rows)
-    if required == 0:
+    if required == 0 and not service_roles:
         attention.append('Escala ainda não montada.')
     for role in service_roles:
         if not service_role_has_responsible(role):

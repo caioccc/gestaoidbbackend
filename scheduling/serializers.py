@@ -1356,7 +1356,7 @@ class ScaleOrderItemWriteSerializer(serializers.Serializer):
 
 class ScaleWriteSerializer(serializers.Serializer):
     departments = ScaleDepartmentWriteSerializer(
-        many=True, allow_empty=False,
+        many=True, allow_empty=True,
     )
     service_roles = ScaleServiceRoleWriteSerializer(
         many=True, required=False,

@@ -38,7 +38,7 @@ from scheduling.models import (
     Team,
 )
 from scheduling.permissions import (
-    can_manage_church_activities,
+    can_edit_activity_service_roles,
     get_activity_scale_scope,
 )
 from scheduling.services import audit
@@ -217,7 +217,9 @@ def _load_scope_sections(source_activity, source_scale, scope):
     return rows
 
 
-def _source_has_content(source_activity, source_scale, scope, actor):
+def _source_has_content(
+    source_activity, source_scale, scope, can_manage_roles,
+):
     rows = _load_scope_sections(source_activity, source_scale, scope)
     if any(
         row['positions'] or row['groups'] or row['department_assignments']
@@ -225,15 +227,15 @@ def _source_has_content(source_activity, source_scale, scope, actor):
     ):
         return True
     return bool(
-        can_manage_church_activities(actor, source_activity.church)
+        can_manage_roles
         and source_activity.service_roles.exists()
     )
 
 
-def _latest_previous(target_activity, actor, scope):
+def _latest_previous(target_activity, actor, scope, can_manage_roles):
     for candidate in _previous_activities(target_activity):
         if _source_has_content(
-            candidate, candidate.scale, scope, actor,
+            candidate, candidate.scale, scope, can_manage_roles,
         ):
             return candidate
     return None
@@ -620,8 +622,8 @@ def _evaluate_source(
                 department.id in dest['department_assignments']
             )
 
-    can_manage_roles = can_manage_church_activities(
-        actor, source_activity.church,
+    can_manage_roles = can_edit_activity_service_roles(
+        actor, target_activity,
     )
     service_roles = []
     service_role_skips = []
@@ -833,9 +835,11 @@ def copy_preview(
 ):
     _validate_destination(target_activity)
     scope = _resolve_scope(actor, target_activity)
-    previous = _latest_previous(target_activity, actor, scope)
-    can_manage_roles = can_manage_church_activities(
-        actor, target_activity.church,
+    can_manage_roles = can_edit_activity_service_roles(
+        actor, target_activity,
+    )
+    previous = _latest_previous(
+        target_activity, actor, scope, can_manage_roles,
     )
     if source_ref in (None, '', 'latest'):
         source = previous
@@ -897,13 +901,18 @@ def _scope_totals(source_activity, source_scale, scope):
 def copy_candidates(target_activity, actor, month=None):
     _validate_destination(target_activity)
     scope = _resolve_scope(actor, target_activity)
-    latest = _latest_previous(target_activity, actor, scope)
+    can_manage_roles = can_edit_activity_service_roles(
+        actor, target_activity,
+    )
+    latest = _latest_previous(
+        target_activity, actor, scope, can_manage_roles,
+    )
     results = []
     for activity in _previous_activities(target_activity):
         if month and activity.occurrence_date.strftime('%Y-%m') != month:
             continue
         if not _source_has_content(
-            activity, activity.scale, scope, actor,
+            activity, activity.scale, scope, can_manage_roles,
         ):
             continue
         positions, people = _scope_totals(
@@ -1236,8 +1245,8 @@ def copy_scale(
     _validate_destination(target_activity)
     scope = _resolve_scope(actor, target_activity)
     source_scale = _source_scale_for(source_activity, target_activity)
-    can_manage_roles = can_manage_church_activities(
-        actor, target_activity.church,
+    can_manage_roles = can_edit_activity_service_roles(
+        actor, target_activity,
     )
     evaluation = _evaluate_source(
         source_activity, source_scale, target_activity, actor, scope,

@@ -72,6 +72,7 @@ from scheduling.permissions import (
     can_reorder_activity_groups,
     can_manage_participation,
     can_manage_pending_acknowledgment,
+    can_edit_activity_service_roles,
     can_manage_schedule,
     can_manage_scale,
     can_manage_team,
@@ -532,8 +533,8 @@ class ActivityViewSet(viewsets.GenericViewSet):
             self.request.user, activity,
         )
         payload['can_manage_all_scale'] = coordinator
-        payload['can_manage_service_roles'] = can_manage_church_activities(
-            self.request.user, activity.church,
+        payload['can_manage_service_roles'] = (
+            can_edit_activity_service_roles(self.request.user, activity)
         )
         payload['can_reorder_groups'] = can_reorder_activity_groups(
             self.request.user, activity,
@@ -621,15 +622,22 @@ class ActivityViewSet(viewsets.GenericViewSet):
 
     def partial_update(self, request, pk=None):
         activity = self.get_object()
-        require_activity_manage(request.user, activity, request)
-        if (
-            'service_roles' in request.data
-            and not can_manage_church_activities(
-                request.user, activity.church,
+        if can_manage_church_activities(request.user, activity.church):
+            require_activity_manage(request.user, activity, request)
+        else:
+            fields = (
+                set(request.data.keys())
+                if hasattr(request.data, 'keys') else set()
             )
-        ):
-            _record_activity_denied(request.user, activity, request)
-            raise ScopeDenied()
+            allowed_fields = fields == {'service_roles'}
+            if (
+                not allowed_fields
+                or not can_edit_activity_service_roles(
+                    request.user, activity,
+                )
+            ):
+                _record_activity_denied(request.user, activity, request)
+                raise ScopeDenied()
         _require_activity_not_occurred(activity)
         serializer = ActivityWriteSerializer(
             activity,
@@ -722,6 +730,12 @@ class ActivityViewSet(viewsets.GenericViewSet):
             department_ids=department_ids,
             request=request,
         )
+        if (
+            'service_roles' in data
+            and not can_edit_activity_service_roles(request.user, activity)
+        ):
+            _record_activity_denied(request.user, activity, request)
+            raise ScopeDenied()
         _require_activity_not_occurred(activity)
         try:
             payload = scale_service.save_scale(

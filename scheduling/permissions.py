@@ -401,7 +401,10 @@ def require_scale_manage(user, activity, department_ids=None, request=None):
 
     `department_ids` é o conjunto de departamentos que a requisição pretende
     alterar. Todos precisam estar no escopo de gestão do usuário (pleno ou de
-    grupo). A validação fina de cada vaga/grupo é feita no serviço de escala.
+    grupo). Lista vazia é aceita para quem tem escopo de escala (remover os
+    departamentos do próprio escopo); a remoção só desmonta a escala quando
+    nada mais resta (ver `save_scale`). A validação fina de cada vaga/grupo é
+    feita no serviço de escala.
     """
     allowed = can_manage_scale(user, activity)
     active_church = _active_church(user)
@@ -415,14 +418,13 @@ def require_scale_manage(user, activity, department_ids=None, request=None):
                     deleted_at__isnull=True,
                 ).values_list('id', flat=True),
             )
-            allowed = bool(department_ids) and set(department_ids).issubset(
-                church_departments,
-            )
+            allowed = set(department_ids).issubset(church_departments)
     elif department_ids is not None and active_church is not None:
         scope = get_team_manage_scope(user, active_church)
-        allowed = bool(department_ids) and all(
-            department_id in scope
-            for department_id in department_ids
+        requested = set(department_ids)
+        allowed = (
+            (bool(requested) or can_manage_scale(user, activity))
+            and requested.issubset(set(scope.keys()))
         )
     if not allowed:
         _record_activity_denied(user, activity, request)
@@ -671,7 +673,8 @@ def can_reorder_activity_groups(user, activity):
     if is_admin(user) or can_manage_church_activities(user, active_church):
         return True
     roles = ActivityServiceRole.objects.filter(
-        activity=activity, name__iexact='Dirigente',
+        Q(name__iexact='Dirigente') | Q(name__iexact='Dirigente do culto'),
+        activity=activity,
     ).select_related('member', 'department', 'team')
     for role in roles:
         if role.member_id and role.member.user_id == user.id:
@@ -681,6 +684,70 @@ def can_reorder_activity_groups(user, activity):
         if role.team_id and can_manage_team(user, role.team):
             return True
     return False
+
+
+def _activity_linked_department_ids(activity):
+    """Departamentos ligados à atividade (vínculo, vaga, seção ou função)."""
+    return (
+        set(
+            ActivityDepartment.objects.filter(activity=activity).values_list(
+                'department_id', flat=True,
+            )
+        )
+        | set(
+            ActivityPosition.objects.filter(activity=activity).values_list(
+                'department_id', flat=True,
+            )
+        )
+        | set(
+            ScaleSection.objects.filter(scale__activity=activity).values_list(
+                'department_id', flat=True,
+            )
+        )
+        | set(
+            ActivityServiceRole.objects.filter(
+                activity=activity, department__isnull=False,
+            ).values_list('department_id', flat=True)
+        )
+    )
+
+
+def can_edit_activity_service_roles(user, activity):
+    """Quem pode editar as funções de culto de uma atividade (D3).
+
+    Gestão da igreja (ADMIN, Secretaria, Admin Técnico, Pastor), coordenação
+    da atividade, quem dirige o culto (Dirigente/Dirigente do culto
+    designado) e a liderança plena de departamento ligado à atividade. A
+    liderança de grupo fica de fora.
+    """
+    if (
+        activity is None
+        or user is None
+        or not getattr(user, 'is_authenticated', False)
+    ):
+        return False
+    active_church = _active_church(user)
+    if active_church is None or activity.church_id != active_church.id:
+        return False
+    if (
+        is_admin(user)
+        or can_manage_church_activities(user, active_church)
+        or is_activity_scale_coordinator(user, activity)
+        or can_reorder_activity_groups(user, activity)
+    ):
+        return True
+    department_ids = _activity_linked_department_ids(activity)
+    if not department_ids:
+        return False
+    departments = Department.objects.filter(
+        id__in=department_ids,
+        church=active_church,
+        deleted_at__isnull=True,
+    )
+    return any(
+        can_manage_schedule(user, department)
+        for department in departments
+    )
 
 
 def can_view_reason(user, absence_notice):

@@ -501,10 +501,6 @@ def save_scale(
         })
 
     departments_payload = data.get('departments') or []
-    if not departments_payload:
-        raise ValidationError({
-            'departments': 'Informe ao menos um departamento na escala.',
-        })
 
     department_ids = [item['department'].id for item in departments_payload]
     if len(set(department_ids)) != len(department_ids):
@@ -524,88 +520,123 @@ def save_scale(
     _check_time_conflicts(activity, collaborators)
     _check_duplicate_people(departments_payload)
 
+    created = False
+    skipped_empty = False
+    dismantled = False
+    dismantled_scale_id = None
     with transaction.atomic():
         scale = Scale.objects.filter(activity=activity).first()
         created = scale is None
-        pre_order_rows = [] if created else list(
-            ActivityOrderItem.objects.filter(scale=scale).order_by(
-                'sort_order', 'id',
-            )
-        )
-        pre_keys = []
-        if not created:
-            pre_positions, pre_groups, pre_roles = _current_order_inputs(
-                activity, scale,
-            )
-            pre_items = compute_moment_order(
-                scale,
-                positions=pre_positions,
-                group_assignments=pre_groups,
-                service_roles=pre_roles,
-                order_rows=pre_order_rows,
-            )
-            pre_keys = [_order_key(item) for item in pre_items]
-        if created:
-            scale = Scale.objects.create(
-                activity=activity,
-                created_by=actor,
-                updated_by=actor,
-            )
+        has_payload_roles = bool(data.get('service_roles'))
+        if (
+            created
+            and not departments_payload
+            and not has_payload_roles
+            and not activity.service_roles.exists()
+        ):
+            # Nada a montar: não cria escala vazia (a atividade continua
+            # como "Escala não montada").
+            skipped_empty = True
+            scale = None
         else:
-            if scale.status == Scale.Status.PUBLISHED:
-                scale.version += 1
-            scale.updated_by = actor
-        if not partial or 'notes' in data:
-            scale.notes = data.get('notes', '')
-        scale.save()
+            pre_order_rows = [] if created else list(
+                ActivityOrderItem.objects.filter(scale=scale).order_by(
+                    'sort_order', 'id',
+                )
+            )
+            pre_keys = []
+            if not created:
+                pre_positions, pre_groups, pre_roles = _current_order_inputs(
+                    activity, scale,
+                )
+                pre_items = compute_moment_order(
+                    scale,
+                    positions=pre_positions,
+                    group_assignments=pre_groups,
+                    service_roles=pre_roles,
+                    order_rows=pre_order_rows,
+                )
+                pre_keys = [_order_key(item) for item in pre_items]
+            if created:
+                scale = Scale.objects.create(
+                    activity=activity,
+                    created_by=actor,
+                    updated_by=actor,
+                )
+            else:
+                if scale.status == Scale.Status.PUBLISHED:
+                    scale.version += 1
+                scale.updated_by = actor
+            if not partial or 'notes' in data:
+                scale.notes = data.get('notes', '')
+            scale.save()
 
-        processed_sections = _sync_sections(
-            scale, activity, departments_payload, scope,
-            actor=actor, request=request,
-        )
-        for department_payload in departments_payload:
-            ActivityDepartment.objects.get_or_create(
-                activity=activity,
-                department=department_payload['department'],
+            processed_sections = _sync_sections(
+                scale, activity, departments_payload, scope,
+                actor=actor, request=request,
             )
-        if not partial:
-            _remove_sections_outside_payload(
-                scale, scope, processed_sections,
+            for department_payload in departments_payload:
+                ActivityDepartment.objects.get_or_create(
+                    activity=activity,
+                    department=department_payload['department'],
+                )
+            if not partial:
+                _remove_sections_outside_payload(
+                    scale, scope, processed_sections,
+                )
+                _remove_orphan_department_links(
+                    activity, scope,
+                    {item['department'].id for item in departments_payload},
+                )
+            if 'service_roles' in data:
+                _sync_service_roles(
+                    activity, data.get('service_roles') or [],
+                )
+            _sync_moment_order(
+                activity,
+                scale,
+                actor,
+                requested=data.get('moment_order'),
+                pre_order_rows=pre_order_rows,
+                pre_keys=pre_keys,
             )
-            _remove_orphan_department_links(
-                activity, scope, {item['department'].id for item in departments_payload},
-            )
-        if 'service_roles' in data:
-            _sync_service_roles(
-                activity, data.get('service_roles') or [],
-            )
-        _sync_moment_order(
-            activity,
-            scale,
-            actor,
-            requested=data.get('moment_order'),
-            pre_order_rows=pre_order_rows,
-            pre_keys=pre_keys,
-        )
+            if not _scale_has_content(activity, scale):
+                dismantled_scale_id = scale.id
+                scale.delete()
+                scale = None
+                dismantled = True
 
-    metadata = {
-        'source': 'app',
-        'count': sum(
-            len(item['positions']) for item in departments_payload
-        ),
-    }
-    audit.record_event(
-        action=(
-            AuditEvent.Action.SCHEDULE_CREATED
-            if created else AuditEvent.Action.SCHEDULE_UPDATED
-        ),
-        actor=actor,
-        church=activity.church,
-        entity_type=AuditEvent.EntityType.SCHEDULE,
-        entity_id=scale.id,
-        metadata=metadata,
-        request=request,
-    )
+    if skipped_empty:
+        pass
+    elif dismantled:
+        audit.record_event(
+            action=AuditEvent.Action.SCHEDULE_UPDATED,
+            actor=actor,
+            church=activity.church,
+            entity_type=AuditEvent.EntityType.SCHEDULE,
+            entity_id=dismantled_scale_id,
+            metadata={'source': 'app', 'reason_code': 'scale_dismantled'},
+            request=request,
+        )
+    else:
+        metadata = {
+            'source': 'app',
+            'count': sum(
+                len(item['positions']) for item in departments_payload
+            ),
+        }
+        audit.record_event(
+            action=(
+                AuditEvent.Action.SCHEDULE_CREATED
+                if created else AuditEvent.Action.SCHEDULE_UPDATED
+            ),
+            actor=actor,
+            church=activity.church,
+            entity_type=AuditEvent.EntityType.SCHEDULE,
+            entity_id=scale.id,
+            metadata=metadata,
+            request=request,
+        )
     pending_service.refresh_pending_acknowledgment(
         activity, request=request,
     )
@@ -620,6 +651,17 @@ def save_scale(
         team_scope=payload_scope or None,
         can_manage=True,
         request=request,
+    )
+
+
+def _scale_has_content(activity, scale):
+    """Há seção, vaga, grupo, departamento responsável ou função de culto."""
+    return (
+        scale.sections.exists()
+        or ActivityPosition.objects.filter(activity=activity).exists()
+        or GroupAssignment.objects.filter(scale=scale).exists()
+        or DepartmentAssignment.objects.filter(scale=scale).exists()
+        or activity.service_roles.exists()
     )
 
 
@@ -1239,11 +1281,8 @@ def _delete_position(position):
 
 def _remove_orphan_department_links(activity, scope, kept_department_ids):
     """Remove vínculos de departamento que saíram da escala."""
-    for department_id, team_scope in scope.items():
-        if (
-            department_id in kept_department_ids
-            or team_scope is not None
-        ):
+    for department_id in scope:
+        if department_id in kept_department_ids:
             continue
         if ActivityPosition.objects.filter(
             activity=activity, department_id=department_id,
