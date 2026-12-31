@@ -376,6 +376,7 @@ def _service_role_row(role, presentation_order=None):
         'assigned_member_name': (
             role.assigned_member.name if role.assigned_member_id else ''
         ),
+        'assigned_manual_name': role.assigned_manual_name,
         'manual_name': role.manual_name,
         'notes': role.notes,
     }
@@ -889,6 +890,7 @@ def _validate_service_roles(church, service_roles):
                 'service_roles': 'O departamento não pertence à igreja ativa.',
             })
         assigned_member = role.get('assigned_member')
+        assigned_manual_name = (role.get('assigned_manual_name') or '').strip()
         if assigned_member is not None:
             if department is None:
                 raise ValidationError({
@@ -900,6 +902,21 @@ def _validate_service_roles(church, service_roles):
             if assigned_member.church_id != church.id:
                 raise ValidationError({
                     'service_roles': 'A pessoa à frente não pertence à igreja.',
+                })
+        if assigned_manual_name:
+            if department is None:
+                raise ValidationError({
+                    'service_roles': (
+                        'O nome da pessoa à frente só pode ser indicado '
+                        'quando a função é exercida por um departamento.'
+                    ),
+                })
+            if assigned_member is not None:
+                raise ValidationError({
+                    'service_roles': (
+                        'Informe a pessoa à frente pelo cadastro ou pelo '
+                        'nome, não os dois.'
+                    ),
                 })
 
 
@@ -1373,6 +1390,9 @@ def _sync_service_roles(activity, service_roles):
             'team': role.get('team'),
             'department': role.get('department'),
             'assigned_member': role.get('assigned_member'),
+            'assigned_manual_name': (
+                role.get('assigned_manual_name') or ''
+            ).strip(),
             'manual_name': (role.get('manual_name') or '').strip(),
             'notes': role.get('notes', ''),
             'in_worship_order': role.get(

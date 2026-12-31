@@ -199,8 +199,13 @@ def service_role_label(service_role):
     """
     if service_role.department_id:
         label = f'Departamento · {service_role.department.name}'
+        responsible_name = ''
         if service_role.assigned_member_id:
-            label += f' ({service_role.assigned_member.name})'
+            responsible_name = service_role.assigned_member.name
+        elif (service_role.assigned_manual_name or '').strip():
+            responsible_name = service_role.assigned_manual_name.strip()
+        if responsible_name:
+            label += f' ({responsible_name})'
         return label
     if service_role.member_id:
         return service_role.member.name
@@ -240,6 +245,8 @@ def service_role_is_visitor(service_role):
             service_role.assigned_member.lifecycle_stage
             == Member.LifecycleStage.VISITOR
         )
+    if (service_role.assigned_manual_name or '').strip():
+        return True
     return bool(
         (service_role.manual_name or '').strip()
         and not service_role.member_id
@@ -988,6 +995,7 @@ def _build_row(activity, context, department_ids=None, request=None):
                 role.assigned_member.name
                 if role.assigned_member_id else ''
             ),
+            'assigned_manual_name': role.assigned_manual_name,
             'team': (
                 role.team.name if role.team_id else role.team_name
             ),
@@ -1232,6 +1240,9 @@ def _overview_activity(row):
                 'target_type': role['target_type'],
                 'department_name': role['department_name'],
                 'assigned_member_name': role['assigned_member_name'],
+                'assigned_manual_name': role.get(
+                    'assigned_manual_name', '',
+                ),
                 'member_id': role.get('member_id'),
                 'team_id': role.get('team_id'),
                 'department_id': role.get('department_id'),
@@ -1439,6 +1450,9 @@ def build_activity_detail(activity, department_ids=None, request=None):
                 'target_type': role['target_type'],
                 'department_name': role['department_name'],
                 'assigned_member_name': role['assigned_member_name'],
+                'assigned_manual_name': role.get(
+                    'assigned_manual_name', '',
+                ),
                 'member_id': role.get('member_id'),
                 'team_id': role.get('team_id'),
                 'department_id': role.get('department_id'),

@@ -749,6 +749,14 @@ class ActivityServiceRole(models.Model):
         'Nome manual', max_length=150, blank=True, default='',
         help_text='Para pessoa sem cadastro no diretório.',
     )
+    assigned_manual_name = models.CharField(
+        'Nome manual da pessoa à frente', max_length=150, blank=True,
+        default='',
+        help_text=(
+            'Opcional quando a função é exercida por departamento; pessoa '
+            'sem cadastro no diretório indicada para estar à frente.'
+        ),
+    )
     notes = models.TextField('Observações', blank=True, default='')
     in_worship_order = models.BooleanField(
         'Participa da ordem do culto',

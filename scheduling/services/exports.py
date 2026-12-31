@@ -282,6 +282,9 @@ def _export_activity(row):
                 'target_type': role['target_type'],
                 'department_name': role['department_name'],
                 'assigned_member_name': role['assigned_member_name'],
+                'assigned_manual_name': role.get(
+                    'assigned_manual_name', '',
+                ),
                 'notes': role.get('notes', ''),
                 'presentation_order': role.get('presentation_order'),
             }
@@ -528,7 +531,11 @@ def _role_target(role):
         return {
             'type': 'department',
             'department': role.get('department_name') or '',
-            'person': role.get('assigned_member_name') or '',
+            'person': (
+                role.get('assigned_member_name')
+                or role.get('assigned_manual_name')
+                or ''
+            ),
         }
     if target_type == 'TEAM':
         person = role.get('person') or ''

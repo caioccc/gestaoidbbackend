@@ -18,6 +18,7 @@ from .viewsets import (
     OverviewView,
     ParticipationViewSet,
     SectorViewSet,
+    ServiceRolePeopleView,
     TeamViewSet,
 )
 
@@ -43,6 +44,11 @@ router.register(
 urlpatterns = [
     path('health/', HealthView.as_view(), name='health'),
     path('overview/', OverviewView.as_view(), name='overview'),
+    path(
+        'service-role-people/',
+        ServiceRolePeopleView.as_view(),
+        name='service-role-people',
+    ),
     path('my-schedule/', MyScheduleView.as_view(), name='my-schedule'),
     path(
         'absence-notices/',

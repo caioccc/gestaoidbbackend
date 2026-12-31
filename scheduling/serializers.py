@@ -209,6 +209,9 @@ class OverviewServiceRoleSerializer(serializers.Serializer):
     target_type = serializers.CharField()
     department_name = serializers.CharField(allow_blank=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
+    assigned_manual_name = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     notes = serializers.CharField(allow_blank=True, required=False)
     presentation_order = serializers.IntegerField(
         allow_null=True, required=False,
@@ -372,6 +375,9 @@ class ActivityServiceRoleSerializer(serializers.Serializer):
     target_type = serializers.CharField(allow_blank=True)
     department_name = serializers.CharField(allow_blank=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
+    assigned_manual_name = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     member_id = serializers.IntegerField(allow_null=True, required=False)
     team_id = serializers.IntegerField(allow_null=True, required=False)
     team_name = serializers.CharField(
@@ -526,6 +532,9 @@ class ExportServiceRoleSerializer(serializers.Serializer):
     target_type = serializers.CharField(allow_blank=True)
     department_name = serializers.CharField(allow_blank=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
+    assigned_manual_name = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     notes = serializers.CharField(allow_blank=True, required=False, default='')
     presentation_order = serializers.IntegerField(
         allow_null=True, required=False,
@@ -597,6 +606,9 @@ class ScaleServiceRoleWriteSerializer(serializers.Serializer):
     )
     assigned_member = serializers.PrimaryKeyRelatedField(
         queryset=Member.objects.all(), required=False, allow_null=True,
+    )
+    assigned_manual_name = serializers.CharField(
+        required=False, allow_blank=True, default='', max_length=150,
     )
     manual_name = serializers.CharField(
         required=False, allow_blank=True, default='',
@@ -742,6 +754,9 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
                     ),
                 })
             assigned_member = role.get('assigned_member')
+            assigned_manual_name = (
+                role.get('assigned_manual_name') or ''
+            ).strip()
             if assigned_member is not None:
                 if department is None:
                     raise serializers.ValidationError({
@@ -756,9 +771,25 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
                             'A pessoa à frente não pertence à igreja ativa.'
                         ),
                     })
+            if assigned_manual_name:
+                if department is None:
+                    raise serializers.ValidationError({
+                        'service_roles': (
+                            'O nome da pessoa à frente só pode ser indicado '
+                            'quando a função é exercida por um departamento.'
+                        ),
+                    })
+                if assigned_member is not None:
+                    raise serializers.ValidationError({
+                        'service_roles': (
+                            'Informe a pessoa à frente pelo cadastro ou pelo '
+                            'nome, não os dois.'
+                        ),
+                    })
             item = dict(role)
             item['name'] = name
             item['team_name'] = team_name
+            item['assigned_manual_name'] = assigned_manual_name
             item['manual_name'] = (role.get('manual_name') or '').strip()
             item['notes'] = role.get('notes', '')
             validated.append(item)
@@ -781,6 +812,9 @@ class ActivityWriteSerializer(serializers.ModelSerializer):
                 'team_name': role.get('team_name', ''),
                 'department': role.get('department'),
                 'assigned_member': role.get('assigned_member'),
+                'assigned_manual_name': role.get(
+                    'assigned_manual_name', '',
+                ),
                 'manual_name': role.get('manual_name', ''),
                 'notes': role.get('notes', ''),
                 'in_worship_order': role.get(
@@ -1454,6 +1488,9 @@ class ScaleServiceRoleSerializer(serializers.Serializer):
     department_name = serializers.CharField(allow_blank=True)
     assigned_member = serializers.IntegerField(allow_null=True)
     assigned_member_name = serializers.CharField(allow_blank=True)
+    assigned_manual_name = serializers.CharField(
+        allow_blank=True, required=False, default='',
+    )
     manual_name = serializers.CharField(allow_blank=True)
     notes = serializers.CharField(allow_blank=True)
     presentation_order = serializers.IntegerField(

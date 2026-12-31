@@ -137,6 +137,7 @@ from scheduling.services.alerts import (
     build_overview,
     iso_utc,
     load_activity_rows,
+    member_photo_url,
 )
 from scheduling.services.calendar import month_range, month_start_from_value
 from scheduling.services.exports import (
@@ -483,6 +484,57 @@ class OverviewView(APIView):
             request=request,
         )
         return Response(OverviewSerializer(payload).data)
+
+
+class ServiceRolePeopleView(APIView):
+    """Busca leve de pessoas da igreja para funções de culto (B4/D4).
+
+    Somente para quem pode editar as funções de culto da atividade: membros
+    ativos da igreja (inclusive visitantes cadastrados), resposta mínima
+    (`id`, `name`, `photo_url`, `is_visitor`), limite de 20. O termo de busca
+    nunca é registrado em auditoria ou logs.
+    """
+
+    permission_classes = [IsAuthenticated]
+    MAX_RESULTS = 20
+
+    def get(self, request):
+        church = get_active_church(request)
+        raw_activity = request.query_params.get('activity')
+        if not raw_activity or not re.fullmatch(r'[0-9]+', raw_activity):
+            raise ValidationError({
+                'activity': 'Informe a atividade.',
+            })
+        activity = Activity.objects.filter(
+            pk=int(raw_activity), church=church,
+        ).first()
+        if activity is None:
+            raise Http404
+        if not can_edit_activity_service_roles(request.user, activity):
+            _record_activity_denied(request.user, activity, request)
+            raise ScopeDenied()
+        search = (request.query_params.get('search') or '').strip()
+        members = Member.objects.filter(
+            church=church,
+            status=Member.Status.ACTIVE,
+            is_sentinel=False,
+        )
+        if search:
+            members = members.filter(name__icontains=search)
+        members = members.order_by('name', 'id')[:self.MAX_RESULTS]
+        rows = [
+            {
+                'id': member.id,
+                'name': member.name,
+                'photo_url': member_photo_url(member, request),
+                'is_visitor': (
+                    member.lifecycle_stage
+                    == Member.LifecycleStage.VISITOR
+                ),
+            }
+            for member in members
+        ]
+        return Response(rows)
 
 
 class ActivityViewSet(viewsets.GenericViewSet):

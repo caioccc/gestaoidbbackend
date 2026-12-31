@@ -1015,6 +1015,7 @@ def _role_action(target_activity, row, include_people):
             'team_name': role.team_name,
             'department': role.department,
             'assigned_member': role.assigned_member,
+            'assigned_manual_name': role.assigned_manual_name,
             'manual_name': role.manual_name,
         })
     else:
@@ -1024,6 +1025,7 @@ def _role_action(target_activity, row, include_people):
             'team_name': role.team_name,
             'department': role.department,
             'assigned_member': None,
+            'assigned_manual_name': '',
             'manual_name': '',
         })
     return fields
